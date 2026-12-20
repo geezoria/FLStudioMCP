@@ -44,29 +44,39 @@ def band_spectrum(path: str | os.PathLike) -> dict[str, Any]:
     import soundfile as sf
     from scipy import signal
 
+    p = Path(path)
+    if p.is_file() and p.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
     min_sec = _attr("MIN_SPECTRUM_SECONDS", MIN_SPECTRUM_SECONDS)
-    with sf.SoundFile(str(path)) as src:
-        rate, frames = src.samplerate, src.frames
-        if not frames or rate < 8000:
-            raise ValueError(f"Expected nonempty audio at 8 kHz or above: {path}")
-        if frames < max(256, int(min_sec * rate)):
-            raise ValueError(f"Audio is too short for a spectral fit ({frames / rate:.3f} s; need at least "
-                             f"{min_sec:g} s): {path}")
-        nper = min(32768, 2 ** int(math.ceil(math.log2(rate / 2))))
-        if frames < nper:
-            nper = max(256, 2 ** int(math.floor(math.log2(max(frames, 256)))))
-        acc = None
-        weight = 0
-        freqs = None
-        for x in src.blocks(blocksize=max(nper * 8, rate * 10), dtype="float64", always_2d=True):
-            mono = np.nan_to_num(x.mean(axis=1), nan=0.0, posinf=0.0, neginf=0.0)
-            if len(mono) < nper:
-                if acc is not None:
-                    continue
-                mono = np.pad(mono, (0, nper - len(mono)))
-            freqs, psd = signal.welch(mono, fs=rate, nperseg=nper, detrend=False)
-            acc = psd * len(mono) if acc is None else acc + psd * len(mono)
-            weight += len(mono)
+    try:
+        with sf.SoundFile(str(path)) as src:
+            rate, frames = src.samplerate, src.frames
+            if not frames or rate < 8000:
+                raise ValueError(f"Expected nonempty audio at 8 kHz or above: {path}")
+            if frames < max(256, int(min_sec * rate)):
+                raise ValueError(f"Audio is too short for a spectral fit ({frames / rate:.3f} s; need at least "
+                                 f"{min_sec:g} s): {path}")
+            nper = min(32768, 2 ** int(math.ceil(math.log2(rate / 2))))
+            if frames < nper:
+                nper = max(256, 2 ** int(math.floor(math.log2(max(frames, 256)))))
+            acc = None
+            weight = 0
+            freqs = None
+            for x in src.blocks(blocksize=max(nper * 8, rate * 10), dtype="float64", always_2d=True):
+                if not np.isfinite(x).all():
+                    raise ValueError("Audio contains non-finite (NaN/Inf) samples")
+                if x.shape[1] > 2:
+                    x = loudness.downmix_to_stereo(x, keep_mono=True)
+                mono = x.mean(axis=1)
+                if len(mono) < nper:
+                    if acc is not None:
+                        continue
+                    mono = np.pad(mono, (0, nper - len(mono)))
+                freqs, psd = signal.welch(mono, fs=rate, nperseg=nper, detrend=False)
+                acc = psd * len(mono) if acc is None else acc + psd * len(mono)
+                weight += len(mono)
+    except sf.LibsndfileError as exc:
+        raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
     if acc is None or not weight:
         raise ValueError(f"No audio frames in {path}")
     psd = acc / weight
@@ -174,20 +184,37 @@ def _read_audio(path: str | os.PathLike):
     import numpy as np
     import soundfile as sf
 
+    p = Path(path)
+    if p.is_file() and p.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
     max_sec = _attr("MAX_ANALYSIS_SECONDS", MAX_ANALYSIS_SECONDS)
-    with sf.SoundFile(str(path)) as src:
-        rate = src.samplerate
-        if not src.frames or rate < 4000:
-            raise ValueError(f"Expected nonempty audio at 4 kHz or above: {path}")
-        if src.frames > max_sec * rate:
-            raise ValueError(f"Audio exceeds the {max_sec:g} second analysis limit: {path}")
-        data = np.empty((src.frames, min(2, src.channels)), dtype=np.float32)
-        offset = 0
-        for block in src.blocks(blocksize=65536, dtype="float32", always_2d=True):
-            data[offset:offset + len(block)] = np.nan_to_num(
-                block[:, :2], copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-            offset += len(block)
-    return data[:offset], rate
+    try:
+        with sf.SoundFile(str(path)) as src:
+            rate = src.samplerate
+            if not src.frames or rate < 4000:
+                raise ValueError(f"Expected nonempty audio at 4 kHz or above: {path}")
+            max_frames = int(math.floor(max_sec * rate))
+            if src.frames > max_frames:
+                raise ValueError(f"Audio exceeds the {max_sec:g} second analysis limit: {path}")
+            chunks: list[Any] = []
+            total = 0
+            for block in src.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                if block.size == 0:
+                    continue
+                if not np.isfinite(block).all():
+                    raise ValueError("Audio contains non-finite (NaN/Inf) samples")
+                if total + len(block) > max_frames:
+                    raise ValueError(f"Audio exceeds the {max_sec:g} second analysis limit: {path}")
+                if block.shape[1] > 2:
+                    block = loudness.downmix_to_stereo(block, keep_mono=True).astype(np.float32, copy=False)
+                chunks.append(np.ascontiguousarray(block, dtype=np.float32))
+                total += len(block)
+    except sf.LibsndfileError as exc:
+        raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
+    if not chunks or total == 0:
+        raise ValueError(f"Expected nonempty audio at 4 kHz or above: {path}")
+    data = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    return data, rate
 
 
 def _marker_time(marker: Any) -> tuple[float, str | None]:
@@ -200,9 +227,12 @@ def _marker_time(marker: Any) -> tuple[float, str | None]:
 
 
 def section_bounds(duration: float, *, markers: Sequence[Any] | None = None, bpm: float | None = None,
-                   bars_per_section: int = 8, beats_per_bar: int = 4,
+                   bars_per_section: int = 8, beats_per_bar: float = 4.0,
                    labels: Sequence[str] | None = None) -> list[dict[str, Any]]:
     """Split ``duration`` seconds into sections by marker start times or by bars at ``bpm``."""
+    if isinstance(duration, bool):
+        raise ValueError("duration must be a positive finite number")
+    duration = _finite(duration, "duration")
     if duration <= 0:
         raise ValueError("Audio has no duration")
     starts: list[tuple[float, str | None]] = []
@@ -221,12 +251,22 @@ def section_bounds(duration: float, *, markers: Sequence[Any] | None = None, bpm
         if not starts or starts[0][0] > 0.05:
             starts.insert(0, (0.0, "start"))
     elif bpm is not None:
+        if isinstance(bpm, bool):
+            raise ValueError("bpm must be a number between 20 and 400")
         bpm = _finite(bpm, "bpm")
         if not 20 <= bpm <= 400:
             raise ValueError("bpm must be between 20 and 400")
-        if int(bars_per_section) < 1 or int(beats_per_bar) < 1:
-            raise ValueError("bars_per_section and beats_per_bar must be >= 1")
-        length = int(bars_per_section) * int(beats_per_bar) * 60.0 / bpm
+        if isinstance(bars_per_section, bool):
+            raise ValueError("bars_per_section must be >= 1")
+        bars_val = _finite(bars_per_section, "bars_per_section")
+        if int(bars_val) < 1:
+            raise ValueError("bars_per_section must be >= 1")
+        if isinstance(beats_per_bar, bool):
+            raise ValueError("beats_per_bar must be a finite number >= 0.25")
+        bpb = _finite(beats_per_bar, "beats_per_bar")
+        if bpb < 0.25:
+            raise ValueError(f"beats_per_bar must be a finite number >= 0.25, got {beats_per_bar!r}")
+        length = int(bars_val) * bpb * 60.0 / bpm
         count = max(1, int(math.ceil(duration / length - 1e-9)))
         if count > 1 and duration - (count - 1) * length < 0.25 * length:
             count -= 1  # fold a short tail into the last section
@@ -307,16 +347,17 @@ def _analyze_array(x, rate: int, bounds: list[dict[str, Any]], envelope_hop_sec:
             for i in range(0, len(ctx), block_size):
                 # Overlap the FIR support to avoid artificial peaks at block edges.
                 left = max(0, i - 16)
-                up = signal.resample_poly(ctx[left:i + block_size + 16], 4, 1, axis=0)
+                up = signal.resample_poly(ctx[left:i + block_size + 16], 4, 1, axis=0, padtype="edge")
                 start = 4 * (i - left)
                 tp = max(tp, float(np.abs(up[start:start + 4 * block_size]).max()))
         tp_db = 20 * math.log10(tp) if tp > 1e-10 else None
         crest = peak_db - rms if peak_db is not None and rms is not None else None
-        left, right = seg[:, 0], seg[:, -1]
-        lr = float(np.dot(left, right))
-        ll_rr = float(np.dot(left, left) + np.dot(right, right))
-        mid, side = max(0.0, ll_rr + 2 * lr), max(0.0, ll_rr - 2 * lr)
-        width = math.sqrt(side / mid) if mid > 1e-20 else None
+        left_ch, right_ch = seg[:, 0].astype(np.float64), seg[:, -1].astype(np.float64)
+        mid_vec = left_ch + right_ch
+        side_vec = left_ch - right_ch
+        mid_sq = float(np.dot(mid_vec, mid_vec))
+        side_sq = float(np.dot(side_vec, side_vec))
+        width = math.sqrt(side_sq / mid_sq) if mid_sq > 1e-12 * max(side_sq, 1.0) else None
         low_corr = corr(low[a:b, 0], low[a:b, -1])
         mono = seg.mean(axis=1)
         centroid = None
@@ -406,7 +447,7 @@ def _contrast(sections: list[dict[str, Any]]) -> tuple[dict[str, Any], list[str]
 
 
 def analyze_sections(path: str | os.PathLike, *, markers: Sequence[Any] | None = None,
-                     bpm: float | None = None, bars_per_section: int = 8, beats_per_bar: int = 4,
+                     bpm: float | None = None, bars_per_section: int = 8, beats_per_bar: float = 4.0,
                      labels: Sequence[str] | None = None, reference_path: str | os.PathLike | None = None,
                      reference_markers: Sequence[Any] | None = None, reference_bpm: float | None = None,
                      reference_labels: Sequence[str] | None = None,

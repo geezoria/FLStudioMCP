@@ -103,6 +103,10 @@ def _validate_num(name: str, value: Any, lo: float, hi: float) -> float:
 
 def _read_wav_stdlib_stereo(path: Path) -> tuple[Any, int]:
     np, _ = _require_dsp()
+    from .loudness import downmix_to_stereo
+
+    if path.is_file() and path.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
     try:
         with wave.open(str(path), "rb") as wf:
             ch = wf.getnchannels()
@@ -110,8 +114,8 @@ def _read_wav_stdlib_stereo(path: Path) -> tuple[Any, int]:
             sr = wf.getframerate()
             n_frames = min(wf.getnframes(), int(sr * MAX_ANALYSIS_SEC) if sr > 0 else 0)
             raw = wf.readframes(n_frames)
-    except (wave.Error, EOFError) as exc:
-        raise ValueError(f"Could not decode {path.name}: {exc}") from exc
+    except (wave.Error, EOFError, OSError) as exc:
+        raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
 
     if sr < 4000 or ch < 1 or not raw:
         raise ValueError(f"Invalid or empty WAV audio in {path.name}")
@@ -132,21 +136,22 @@ def _read_wav_stdlib_stereo(path: Path) -> tuple[Any, int]:
 
     usable = len(data) - (len(data) % ch)
     arr = data[:usable].reshape(-1, ch)
-    if ch == 1:
-        stereo = np.repeat(arr, 2, axis=1)
-    else:
-        stereo = arr[:, :2]
+    stereo = downmix_to_stereo(arr, keep_mono=False) if ch != 2 else arr
     return np.ascontiguousarray(stereo, dtype=np.float64), int(sr)
 
 
 def _load_stereo_audio(audio_path: str | os.PathLike[str]) -> tuple[Any, int]:
     """Decode WAV/FLAC/OGG/MP3 (and FL Studio Ogg-in-WAV) into float64 `(frames, 2)`."""
     np, _ = _require_dsp()
+    from .loudness import downmix_to_stereo
+
     if not isinstance(audio_path, (str, os.PathLike)) or not str(audio_path).strip():
         raise ValueError("audio_path must be a file path")
     path = Path(audio_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Audio file not found: {path}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
 
     try:
         import soundfile as sf
@@ -157,32 +162,35 @@ def _load_stereo_audio(audio_path: str | os.PathLike[str]) -> tuple[Any, int]:
         source: Any = str(path)
         try:
             info = sf.info(source)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             from .sample_library import _extract_embedded_ogg
 
             ogg = _extract_embedded_ogg(path)
             if ogg is None:
                 if path.suffix.lower() == ".wav":
                     return _read_wav_stdlib_stereo(path)
-                raise ValueError(f"Could not decode audio file: {path.name}")
+                raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
             source = io.BytesIO(ogg)
-            info = sf.info(source)
+            try:
+                info = sf.info(source)
+            except Exception as ogg_exc:  # noqa: BLE001
+                raise ValueError(f"Could not decode audio file '{path}': {ogg_exc}") from ogg_exc
             source.seek(0)
         sr = int(info.samplerate)
         if sr < 4000:
             raise ValueError(f"Audio sample rate too low ({sr} Hz) in {path.name}")
         limit = int(sr * MAX_ANALYSIS_SEC)
-        with sf.SoundFile(source) as fh:
-            n_read = min(fh.frames, limit) if fh.frames > 0 else limit
-            arr = fh.read(n_read, dtype="float64", always_2d=True)
+        try:
+            with sf.SoundFile(source) as fh:
+                n_read = min(fh.frames, limit) if fh.frames > 0 else limit
+                arr = fh.read(n_read, dtype="float64", always_2d=True)
+        except sf.LibsndfileError as exc:
+            raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
         if arr.size == 0:
             raise ValueError(f"Audio file contains zero frames: {path.name}")
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Audio contains non-finite (NaN/Inf) samples: {path.name}")
-        if arr.shape[1] == 1:
-            stereo = np.repeat(arr, 2, axis=1)
-        else:
-            stereo = arr[:, :2]
+        stereo = downmix_to_stereo(arr, keep_mono=False) if arr.shape[1] != 2 else arr
         stereo = np.ascontiguousarray(stereo, dtype=np.float64)
         stereo[np.abs(stereo) < 1e-30] = 0.0
         return stereo, sr

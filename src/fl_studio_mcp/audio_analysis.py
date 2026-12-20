@@ -22,7 +22,7 @@ from typing import Any
 # imported lazily inside the functions that need them, so importing this module
 # (e.g. when the MCP server registers the audio tools) does not require them.
 
-from .voice_to_midi import Note, transcribe_monophonic, transcribe_polyphonic
+from .voice_to_midi import Note, _load_mono_audio, transcribe_monophonic, transcribe_polyphonic
 
 log = logging.getLogger("fl_studio_mcp.audio_analysis")
 
@@ -74,9 +74,7 @@ class AudioAnalysis:
 
 def load_audio(path: str | Path, target_sr: int = 22050) -> tuple[Any, int]:
     """Load any audio file (WAV/MP3/FLAC/OGG) as mono float32 (numpy array)."""
-    import librosa
-    y, sr = librosa.load(str(path), sr=target_sr, mono=True)
-    return y, sr
+    return _load_mono_audio(path, target_sr=target_sr)
 
 
 def _fallback_onset_tempo(onset_env: Any, onsets_sec: list[float], *, sr: int, hop_length: int = 512) -> float:

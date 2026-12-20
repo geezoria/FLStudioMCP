@@ -19,16 +19,21 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-
 # Never print: this module may run as a child of the stdio MCP server.
 log = logging.getLogger(__name__)
+
+try:
+    import numpy as np
+except ImportError as e:
+    logging.basicConfig()
+    log.error('numpy not installed: %s. Run: pip install "flmcp-studio[audio]"', e)
+    sys.exit(1)
 
 try:
     import dearpygui.dearpygui as dpg
 except Exception as e:
     logging.basicConfig()
-    log.error("Dear PyGui not installed: %s. Run: pip install dearpygui", e)
+    log.error('Dear PyGui not installed: %s. Run: pip install "flmcp-studio[gui]"', e)
     sys.exit(1)
 
 try:
@@ -36,7 +41,7 @@ try:
     import soundfile as sf
 except Exception as e:
     logging.basicConfig()
-    log.error("sounddevice/soundfile missing: %s", e)
+    log.error('sounddevice/soundfile missing: %s. Run: pip install "flmcp-studio[audio]"', e)
     sys.exit(1)
 
 from .file_bridge import stage_and_run

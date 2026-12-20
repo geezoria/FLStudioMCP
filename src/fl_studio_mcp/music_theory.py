@@ -824,7 +824,7 @@ def _enrich_chord_for_style(ch: dict[str, Any], style: str) -> dict[str, Any]:
     """Enrich plain triad/7th chords with idiomatic extensions when a rich style is explicitly requested."""
     if style not in ("neo_soul", "jazz", "film", "cinematic", "quartal"):
         return ch
-    q = str(ch["quality"])
+    q = str(ch.get("quality") or "")
     if style == "neo_soul":
         upgrade = {
             "maj": "maj9",
@@ -873,23 +873,58 @@ def voice_lead_progression(
     if eff_style not in VOICING_STYLES:
         raise ValueError(f"unknown voicing style: {style!r}; valid: {', '.join(VOICING_STYLES)}")
 
+    if isinstance(center_midi, bool) or not isinstance(center_midi, int):
+        raise ValueError(f"center_midi must be an integer, got {center_midi!r}")
     eff_center = parse_root(root) if root is not None else int(center_midi)
     if isinstance(chords, str) or (
-        isinstance(chords, (list, tuple)) and chords and isinstance(chords[0], str)
+        isinstance(chords, (list, tuple)) and chords and all(isinstance(c, str) for c in chords)
     ):
         resolved_chords = resolve_progression(chords, eff_center, scale)
-    else:
+    elif isinstance(chords, (list, tuple)):
         resolved_chords = list(chords)
+    else:
+        raise ValueError(
+            f"chords must be a chord progression string or sequence of chord symbols/dicts, got {type(chords).__name__}"
+        )
 
     if not resolved_chords:
         return []
+
+    for idx, ch in enumerate(resolved_chords):
+        if not isinstance(ch, dict):
+            raise ValueError(
+                f"Chord entry at index {idx} must be a dict with 'root_pc', 'bass_pc', and 'intervals' "
+                f"(or pass chord symbol strings), got {type(ch).__name__}"
+            )
+        missing = [k for k in ("root_pc", "bass_pc", "intervals") if k not in ch]
+        if missing:
+            raise ValueError(
+                f"Chord dict at index {idx} is missing required key(s): {', '.join(missing)}. "
+                "Expected keys 'root_pc', 'bass_pc', and 'intervals' (e.g. from parse_chord / resolve_progression)."
+            )
+        for pc_key in ("root_pc", "bass_pc"):
+            pc_val = ch[pc_key]
+            if isinstance(pc_val, bool) or not isinstance(pc_val, int):
+                raise ValueError(f"Chord dict at index {idx} key {pc_key!r} must be an int pitch class, got {pc_val!r}")
+        raw_ivs = ch["intervals"]
+        if not isinstance(raw_ivs, (list, tuple)) or not raw_ivs:
+            raise ValueError(f"Chord dict at index {idx} key 'intervals' must be a non-empty sequence of ints")
+        for iv in raw_ivs:
+            if isinstance(iv, bool) or not isinstance(iv, int):
+                raise ValueError(f"Chord dict at index {idx} key 'intervals' entries must be ints, got {iv!r}")
 
     styled_chords = [_enrich_chord_for_style(ch, eff_style) for ch in resolved_chords]
 
     if not voice_lead:
         voicings: list[list[int]] = []
         for ch in styled_chords:
-            notes = sorted({int(ch["root_midi"]) + iv for iv in ch["intervals"]})
+            raw_rm = ch.get("root_midi")
+            root_midi = (
+                int(raw_rm)
+                if raw_rm is not None and not isinstance(raw_rm, bool)
+                else ((eff_center // 12) * 12 + (int(ch["root_pc"]) % 12))
+            )
+            notes = sorted({root_midi + iv for iv in ch["intervals"]})
             if int(ch["bass_pc"]) != int(ch["root_pc"]):
                 b_midi = _place_bass_below(int(ch["bass_pc"]), notes[0])
                 notes = [b_midi, *notes]

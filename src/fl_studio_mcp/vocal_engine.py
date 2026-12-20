@@ -492,11 +492,19 @@ def _shortest_semitones(source_pc: int, target_pc: int) -> int:
 
 def _load_audio_mono(audio_path: str | Path) -> tuple[Any, int]:
     """Load an audio file as mono float64 numpy array + native sample rate."""
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError(
+            'Vocal audio analysis requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     path = Path(audio_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Audio file not found: {path}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
 
     samples = None
     rate = 0
@@ -610,8 +618,14 @@ def _parabolic_peak_hz(freqs: Any, mag_power: Any, peak_idx: int) -> float:
 def measure_vocal_sibilance(audio_path: str | Path) -> dict[str, Any]:
     """Measure vocal sibilance (4–10 kHz), dominant sibilance peak frequency, crest factor,
     and dynamic range, returning calibrated de-esser and compressor recommendations."""
-    import numpy as np
-    from scipy import signal
+    try:
+        import numpy as np
+        from scipy import signal
+    except ImportError as exc:
+        raise RuntimeError(
+            'Vocal sibilance measurement requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     mono, sr = _load_audio_mono(audio_path)
     nyquist = sr / 2.0
@@ -1167,8 +1181,14 @@ def measure_vocal_balance(
 ) -> dict[str, Any]:
     """Compare vocal short-term LUFS and 1–4 kHz presence against the beat/instrumental,
     returning exact vocal fader shift (dB) and instrumental pocket carve frequency."""
-    import numpy as np
-    from scipy import signal
+    try:
+        import numpy as np
+        from scipy import signal
+    except ImportError as exc:
+        raise RuntimeError(
+            'Vocal balance measurement requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     style_key = _validate_style(style)
     preset = VOCAL_STYLES[style_key]
@@ -1391,7 +1411,13 @@ def plan_acapella_match(
 
     proj_key_norm, proj_pc, proj_scale_norm = _parse_key_and_scale(project_key, project_scale)
 
-    analysis = audio_analysis.analyze_audio(acapella_path, extract_melody=False)
+    try:
+        analysis = audio_analysis.analyze_audio(acapella_path, extract_melody=False)
+    except ImportError as exc:
+        raise RuntimeError(
+            'Acapella BPM/key analysis requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`, `librosa`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
     detected_bpm = float(analysis.tempo_bpm or 0.0)
     acap_key, acap_pc, acap_scale = _parse_key_and_scale(analysis.key_root, analysis.key_scale)
 

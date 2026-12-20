@@ -96,7 +96,7 @@ def register(tools: ToolRegistrar) -> None:
         except Exception:
             return {"ok": False,
                     "error": "Dear PyGui not installed. Install with: "
-                             "pip install \"flmcp-studio[gui]\" (or [audio])."}
+                             "pip install \"flmcp-studio[gui]\"."}
         import subprocess
         import sys as _sys
         try:
@@ -319,6 +319,28 @@ def register(tools: ToolRegistrar) -> None:
         """
         import time as _t
 
+        if isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(float(bpm)) or float(bpm) <= 0.0:
+            raise ValueError(f"bpm must be a positive finite number, got {bpm!r}")
+        bpm = float(bpm)
+        if isinstance(duration_sec, bool) or not isinstance(duration_sec, (int, float)) or not math.isfinite(float(duration_sec)) or float(duration_sec) <= 0.0:
+            raise ValueError(f"duration_sec must be a positive finite number, got {duration_sec!r}")
+        duration_sec = float(duration_sec)
+        if isinstance(min_note_sec, bool) or not isinstance(min_note_sec, (int, float)) or not math.isfinite(float(min_note_sec)) or float(min_note_sec) < 0.0:
+            raise ValueError(f"min_note_sec must be a non-negative finite number, got {min_note_sec!r}")
+        min_note_sec = float(min_note_sec)
+        if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)) or not math.isfinite(float(min_confidence)):
+            raise ValueError(f"min_confidence must be a finite number, got {min_confidence!r}")
+        min_confidence = float(min_confidence)
+        if quantize_grid_sec is not None:
+            if (
+                isinstance(quantize_grid_sec, bool)
+                or not isinstance(quantize_grid_sec, (int, float))
+                or not math.isfinite(float(quantize_grid_sec))
+                or float(quantize_grid_sec) <= 0.0
+            ):
+                raise ValueError(f"quantize_grid_sec must be a positive finite number, got {quantize_grid_sec!r}")
+            quantize_grid_sec = float(quantize_grid_sec)
+
         err = _check_deps(polyphonic, need_mic=True)
         if err:
             return {"ok": False, "error": err}
@@ -428,16 +450,43 @@ def register(tools: ToolRegistrar) -> None:
         single-step mic capture. Pure Python (no `[audio]` extra required). Pass a channel
         and pattern to select the destination, or use the open Piano Roll.
         """
+        if isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(float(bpm)) or float(bpm) <= 0.0:
+            raise ValueError(f"bpm must be a positive finite number, got {bpm!r}")
+        bpm = float(bpm)
+        if quantize_grid_sec is not None:
+            if (
+                isinstance(quantize_grid_sec, bool)
+                or not isinstance(quantize_grid_sec, (int, float))
+                or not math.isfinite(float(quantize_grid_sec))
+                or float(quantize_grid_sec) <= 0.0
+            ):
+                raise ValueError(f"quantize_grid_sec must be a positive finite number, got {quantize_grid_sec!r}")
+            quantize_grid_sec = float(quantize_grid_sec)
         if scale_root and scale and scale not in SCALE_INTERVALS:
             return {"ok": False,
                     "error": f"unknown scale '{scale}'; choose from "
                              f"{list(SCALE_INTERVALS.keys())}"}
-        typed = [Note(midi=int(n["midi"]),
-                      start_sec=float(n["start_sec"]),
-                      duration_sec=float(n["duration_sec"]),
-                      velocity=float(n.get("velocity", 0.8)),
-                      confidence=float(n.get("confidence", 1.0)))
-                 for n in notes]
+        typed: list[Note] = []
+        for idx, n in enumerate(notes):
+            if not isinstance(n, dict):
+                raise ValueError(f"notes[{idx}] must be a dict, got {type(n).__name__}")
+            raw_midi = n.get("midi")
+            if isinstance(raw_midi, bool) or not isinstance(raw_midi, (int, float)) or not math.isfinite(float(raw_midi)):
+                raise ValueError(f"notes[{idx}].midi must be a finite integer, got {raw_midi!r}")
+            raw_start = n.get("start_sec")
+            raw_dur = n.get("duration_sec")
+            raw_vel = n.get("velocity", 0.8)
+            raw_conf = n.get("confidence", 1.0)
+            for fname, fval in (("start_sec", raw_start), ("duration_sec", raw_dur), ("velocity", raw_vel), ("confidence", raw_conf)):
+                if isinstance(fval, bool) or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
+                    raise ValueError(f"notes[{idx}].{fname} must be a finite number, got {fval!r}")
+            typed.append(Note(
+                midi=int(raw_midi),
+                start_sec=float(raw_start),
+                duration_sec=float(raw_dur),
+                velocity=float(raw_vel),
+                confidence=float(raw_conf),
+            ))
 
         if transpose_semitones:
             typed = transpose(typed, transpose_semitones)

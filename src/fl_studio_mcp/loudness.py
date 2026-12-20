@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 from typing import Any
 
 BANDS = (("Sub", 20, 60, 40), ("Bass", 60, 250, 120), ("Low-Mid", 250, 500, 350),
@@ -99,68 +100,159 @@ def _gated(power, relative_lu):
     return absolute[absolute >= np.mean(absolute) * 10 ** (relative_lu/10)]
 
 
+def downmix_to_stereo(data: Any, *, keep_mono: bool = False, normalize: str = "constant") -> Any:
+    """Fold multichannel audio to stereo without dropping Center/LFE/Surround channels.
+
+    * Mono (1D or `(N, 1)`): returned as `(N, 1)` when ``keep_mono=True`` else duplicated to `(N, 2)`.
+    * Stereo (`(N, 2)`): returned unchanged.
+    * 5.1 Surround (`(N, 6)` in standard `[L, R, C, LFE, Ls, Rs]` order): gain-normalized
+      ITU-R BS.775 fold-down (`L' = L + 0.7071*C + 0.5*LFE + 0.7071*Ls`,
+      `R' = R + 0.7071*C + 0.5*LFE + 0.7071*Rs`).
+    * Arbitrary `> 2` channels: gain-normalized even/odd fold-down (with any final unpaired
+      odd channel folded symmetrically into both L and R at `-3 dB` / `0.7071`).
+    * ``normalize="constant"`` (default, safe for block streaming) divides by the L1 weight sum;
+      ``normalize="peak"`` preserves unity L/R gain when peak `<= 1.0` and scales down only if clipping.
+    """
+    import numpy as np
+
+    if normalize not in ("constant", "peak"):
+        raise ValueError(f"normalize must be 'constant' or 'peak', got {normalize!r}")
+    arr = np.asarray(data)
+    out_dtype = arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float64
+    if arr.ndim == 1:
+        if keep_mono:
+            return arr[:, None]
+        return np.column_stack((arr, arr)).astype(out_dtype, copy=False)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D audio array, got shape {arr.shape}")
+    ch = int(arr.shape[1])
+    if ch < 1:
+        raise ValueError("Audio array must have at least 1 channel")
+    if ch == 1:
+        return arr if keep_mono else np.repeat(arr, 2, axis=1)
+    if ch == 2:
+        return arr
+
+    work = arr.astype(np.float64, copy=False)
+    c_w = 1.0 / math.sqrt(2.0)  # 0.70710678... (-3.01 dB)
+    if ch == 6:
+        # ITU-R BS.775 5.1 fold-down: [L, R, C, LFE, Ls, Rs]
+        lfe_w = 0.5
+        s_w = c_w
+        left = work[:, 0] + c_w * work[:, 2] + lfe_w * work[:, 3] + s_w * work[:, 4]
+        right = work[:, 1] + c_w * work[:, 2] + lfe_w * work[:, 3] + s_w * work[:, 5]
+        norm = 1.0 + c_w + lfe_w + s_w
+    elif ch % 2 == 0:
+        left = work[:, 0::2].sum(axis=1)
+        right = work[:, 1::2].sum(axis=1)
+        norm = float(ch // 2)
+    else:
+        n_pairs = ch // 2
+        left = work[:, 0 : ch - 1 : 2].sum(axis=1) + c_w * work[:, -1]
+        right = work[:, 1 : ch - 1 : 2].sum(axis=1) + c_w * work[:, -1]
+        norm = float(n_pairs) + c_w
+
+    stereo = np.column_stack((left, right))
+    if normalize == "constant":
+        stereo /= norm
+    elif stereo.size:
+        peak = float(np.max(np.abs(stereo)))
+        if peak > 1.0:
+            stereo /= peak
+    return stereo.astype(out_dtype, copy=False)
+
+
 def measure(path: str) -> dict:
-    """Measure mono/stereo programme audio in bounded blocks. Undefined values are JSON null."""
+    """Measure mono, stereo, or multichannel programme audio in bounded blocks. Undefined values are JSON null."""
     import numpy as np
     import soundfile as sf
     from scipy import signal
 
-    with sf.SoundFile(path) as source:
-        rate, channels, frames = source.samplerate, source.channels, source.frames
-        if channels not in (1, 2) or not frames or rate < 4000:
-            raise ValueError("Expected nonempty mono or stereo audio at 4 kHz or above")
-        hop = round(rate / 10)
-        k_filter = np.asarray(_k_filter(rate))
-        low_filter = signal.butter(4, 200, fs=rate, output="sos")
-        sub_filter = signal.butter(4, [20, 150], btype="bandpass", fs=rate, output="sos")
-        k_state = np.zeros((2, 2, channels))
-        low_state = np.zeros((len(low_filter), 2, channels))
-        sub_state = np.zeros((len(sub_filter), 2, channels))
-        sums = np.zeros((3, 2))
-        squares = np.zeros((3, 2))
-        products = np.zeros(3)
-        energy = []
-        bands = np.zeros(len(BANDS))
-        sample_peak = true_peak = total_power = 0.0
-        total_frames = 0
-        tail = np.empty((0, channels))
-        blocksize = hop * 20
-        for x in source.blocks(blocksize=blocksize, dtype="float64", always_2d=True):
-            if not np.isfinite(x).all():
-                raise ValueError("Audio contains non-finite samples")
-            total_frames += len(x)
-            sample_peak = max(sample_peak, float(np.abs(x).max()))
-            total_power += np.sum(x*x)
-            weighted, k_state = signal.sosfilt(k_filter, x, axis=0, zi=k_state)
-            power = np.sum(weighted*weighted, axis=1)
-            full = len(power) // hop * hop
-            energy.extend(power[:full].reshape(-1, hop).mean(axis=1))
-            low, low_state = signal.sosfilt(low_filter, x, axis=0, zi=low_state)
-            sub, sub_state = signal.sosfilt(sub_filter, x, axis=0, zi=sub_state)
-            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                for i, values in enumerate((x, low, sub)):
-                    lr = values[:, [0, -1]]
-                    lr_safe = np.where(np.abs(lr) < 1e-30, 0.0, lr)
-                    sums[i] += lr_safe.sum(axis=0)
-                    squares[i] += (lr_safe * lr_safe).sum(axis=0)
-                    products[i] += float(np.dot(lr_safe[:, 0], lr_safe[:, 1]))
+    p = Path(path)
+    if p.is_file() and p.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
 
-            # Include filter context on both sides of each internal block boundary.
-            joined = np.concatenate([tail, x])
-            up = signal.resample_poly(joined, 4, 1, axis=0)
-            left = max(0, len(tail) - 32)*4
-            is_last = len(x) < blocksize or source.tell() >= frames
-            right = len(up) if is_last else len(up) - 32 * 4
-            if right > left:
-                true_peak = max(true_peak, float(np.abs(up[left:right]).max()))
-            tail = joined[-64:]
-            size = min(16384, len(x))
-            freq, density = signal.welch(x, fs=rate, nperseg=size, axis=0, detrend=False)
-            ps = density.mean(axis=1) * (rate/size) * len(x)
-            for i, (_, lo, hi, _) in enumerate(BANDS):
-                bands[i] += ps[(freq >= lo) & (freq < hi)].sum()
+    try:
+        with sf.SoundFile(path) as source:
+            rate, source_channels, frames = source.samplerate, source.channels, source.frames
+            if source_channels < 1 or not frames or rate < 4000:
+                raise ValueError("Expected nonempty audio at 4 kHz or above")
+            channels = 2 if source_channels > 2 else source_channels
+            hop = round(rate / 10)
+            k_filter = np.asarray(_k_filter(rate))
+            low_filter = signal.butter(4, 200, fs=rate, output="sos")
+            sub_filter = signal.butter(4, [20, 150], btype="bandpass", fs=rate, output="sos")
+            k_state = np.zeros((2, 2, channels))
+            low_state = np.zeros((len(low_filter), 2, channels))
+            sub_state = np.zeros((len(sub_filter), 2, channels))
+            sums = np.zeros((3, 2))
+            squares = np.zeros((3, 2))
+            products = np.zeros(3)
+            mid_sq = 0.0
+            side_sq = 0.0
+            energy = []
+            bands = np.zeros(len(BANDS))
+            sample_peak = true_peak = total_power = 0.0
+            total_frames = 0
+            tail = np.empty((0, channels))
+            blocksize = hop * 20
+            for x in source.blocks(blocksize=blocksize, dtype="float64", always_2d=True):
+                if not np.isfinite(x).all():
+                    raise ValueError("Audio contains non-finite samples")
+                if source_channels > 2:
+                    x = downmix_to_stereo(x, keep_mono=True)
+                total_frames += len(x)
+                sample_peak = max(sample_peak, float(np.abs(x).max()))
+                total_power += np.sum(x*x)
+                weighted, k_state = signal.sosfilt(k_filter, x, axis=0, zi=k_state)
+                power = np.sum(weighted*weighted, axis=1)
+                full = len(power) // hop * hop
+                energy.extend(power[:full].reshape(-1, hop).mean(axis=1))
+                low, low_state = signal.sosfilt(low_filter, x, axis=0, zi=low_state)
+                sub, sub_state = signal.sosfilt(sub_filter, x, axis=0, zi=sub_state)
+                with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                    for i, values in enumerate((x, low, sub)):
+                        lr = values[:, [0, -1]]
+                        lr_safe = np.where(np.abs(lr) < 1e-30, 0.0, lr)
+                        sums[i] += lr_safe.sum(axis=0)
+                        squares[i] += (lr_safe * lr_safe).sum(axis=0)
+                        products[i] += float(np.dot(lr_safe[:, 0], lr_safe[:, 1]))
+                        if i == 0:
+                            mid_sq += float(np.sum((lr_safe[:, 0] + lr_safe[:, 1]) ** 2))
+                            side_sq += float(np.sum((lr_safe[:, 0] - lr_safe[:, 1]) ** 2))
+
+                # Include filter context on both sides of each internal block boundary.
+                is_first = len(tail) == 0
+                joined = np.concatenate([tail, x])
+                up = signal.resample_poly(joined, 4, 1, axis=0, padtype="edge")
+                # At true file boundaries only (not internal overlapping blocks), compare edge-
+                # padded and zero-padded 16-sample margins so neither DC/loop step jumps (+1.09 dB)
+                # nor DC-to-Nyquist/2 transitions (+0.38 dB) create false boundary Gibbs peaks.
+                margin_in = min(len(joined), 64)
+                margin_up = min(len(up), 16 * 4)
+                if is_first and margin_in > 0 and margin_up > 0:
+                    up_l = signal.resample_poly(joined[:margin_in], 4, 1, axis=0, padtype="constant")
+                    n_m = min(margin_up, len(up_l))
+                    up[:n_m] = np.where(np.abs(up_l[:n_m]) < np.abs(up[:n_m]), up_l[:n_m], up[:n_m])
+                left = max(0, len(tail) - 32)*4
+                is_last = len(x) < blocksize or source.tell() >= frames
+                if is_last and margin_in > 0 and margin_up > 0:
+                    up_r = signal.resample_poly(joined[-margin_in:], 4, 1, axis=0, padtype="constant")
+                    n_m = min(margin_up, len(up_r))
+                    up[-n_m:] = np.where(np.abs(up_r[-n_m:]) < np.abs(up[-n_m:]), up_r[-n_m:], up[-n_m:])
+                right = len(up) if is_last else len(up) - 32 * 4
+                if right > left:
+                    true_peak = max(true_peak, float(np.abs(up[left:right]).max()))
+                tail = joined[-64:]
+                size = min(16384, len(x))
+                freq, density = signal.welch(x, fs=rate, nperseg=size, axis=0, detrend=False)
+                ps = density.mean(axis=1) * (rate/size) * len(x)
+                for i, (_, lo, hi, _) in enumerate(BANDS):
+                    bands[i] += ps[(freq >= lo) & (freq < hi)].sum()
+    except sf.LibsndfileError as exc:
+        raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
     if not total_frames:
-        raise ValueError("Expected nonempty mono or stereo audio at 4 kHz or above")
+        raise ValueError("Expected nonempty audio at 4 kHz or above")
     frames = total_frames
 
     def lufs(power):
@@ -213,8 +305,7 @@ def measure(path: str) -> dict:
             lra = float(levels[1] - levels[0])
     rms = _db(total_power / (frames*channels))
     peak = _db(sample_peak**2)
-    mid = max(0.0, squares[0].sum() + 2*products[0])
-    side = max(0.0, squares[0].sum() - 2*products[0])
+    width_side_mid = math.sqrt(side_sq / mid_sq) if mid_sq > 1e-12 * max(side_sq, 1.0) else None
     band_report = {}
     for (name, lo, hi, _), power in zip(BANDS, bands):
         value = _db(power/frames) if rate/2 > lo else None
@@ -231,14 +322,14 @@ def measure(path: str) -> dict:
         "crest_db": peak-rms if peak is not None and rms is not None else None,
         "correlation": correlation(0),
         "low_end_correlation": correlation(1),
-        "width_side_mid": math.sqrt(side/mid) if mid > 0 else None,
+        "width_side_mid": width_side_mid,
         "dc_offset": dc_offset,
         "mono_loss_db": mono_loss_db,
         "low_end_mono_loss_db": low_end_mono_loss_db,
         "bands": band_report,
         "seconds": frames/rate,
         "sample_rate": rate,
-        "channels": channels,
+        "channels": source_channels,
     }
     compliance = delivery_compliance_check(result)
     result["delivery_compliance"] = {

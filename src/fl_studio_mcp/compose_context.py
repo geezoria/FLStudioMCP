@@ -94,6 +94,24 @@ def _extract_note_midi(n: dict[str, Any]) -> int:
     raise ValueError(f"Invalid note pitch {raw!r}; expected MIDI int 0..127 or note name like 'C4'")
 
 
+def _validate_beats_per_bar(beats_per_bar: Any) -> float:
+    if isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float)):
+        raise ValueError(f"beats_per_bar must be a finite number between 1 and 16, got {beats_per_bar!r}")
+    bpb = float(beats_per_bar)
+    if not math.isfinite(bpb) or not (1.0 <= bpb <= 16.0):
+        raise ValueError(f"beats_per_bar must be a finite number between 1 and 16, got {beats_per_bar!r}")
+    return bpb
+
+
+def _validate_ppq(ppq: Any) -> float:
+    if isinstance(ppq, bool) or not isinstance(ppq, (int, float)):
+        raise ValueError(f"ppq must be a positive finite number, got {ppq!r}")
+    val = float(ppq)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"ppq must be a positive finite number, got {ppq!r}")
+    return val
+
+
 def _extract_note_bar_coords(
     n: dict[str, Any],
     *,
@@ -103,8 +121,9 @@ def _extract_note_bar_coords(
     """Resolve `(time_bars, duration_bars)` from bar, tick, or beat note keys."""
     if not isinstance(n, dict):
         raise ValueError(f"Expected note dict, got {type(n).__name__}")
-    bpb = float(beats_per_bar)
-    ticks_per_bar = max(1.0, float(ppq) * bpb)
+    bpb = _validate_beats_per_bar(beats_per_bar)
+    ppq_f = _validate_ppq(ppq)
+    ticks_per_bar = max(1.0, ppq_f * bpb)
     try:
         if "time_bars" in n and n["time_bars"] is not None:
             t = float(n["time_bars"])
@@ -148,6 +167,8 @@ def normalize_notes(
     include_slides: bool = True,
 ) -> list[dict[str, Any]]:
     """Normalize heterogeneous Piano Roll / generator / FLP note dicts into canonical bar coordinates."""
+    bpb = _validate_beats_per_bar(beats_per_bar)
+    _validate_ppq(ppq)
     out: list[dict[str, Any]] = []
     for n in notes:
         if not isinstance(n, dict):
@@ -157,7 +178,7 @@ def normalize_notes(
         if not include_slides and n.get("slide"):
             continue
         midi = _extract_note_midi(n)
-        t, d = _extract_note_bar_coords(n, ppq=ppq, beats_per_bar=beats_per_bar)
+        t, d = _extract_note_bar_coords(n, ppq=ppq, beats_per_bar=bpb)
         raw_vel = n.get("velocity", 0.8)
         try:
             vel = float(0.8 if raw_vel is None else raw_vel)
@@ -1188,13 +1209,15 @@ def transfer_groove(
     muted notes and native per-note FL fields (`pan`, `release`, `fcut`, `fres`, `pitchofs`)
     in place, blending unmuted note timestamps cleanly toward `grid_pos + offset` to avoid double-swinging.
     """
-    if not 0.0 <= timing_strength <= 1.5:
+    if isinstance(timing_strength, bool) or not isinstance(timing_strength, (int, float)) or not math.isfinite(float(timing_strength)) or not 0.0 <= float(timing_strength) <= 1.5:
         raise ValueError("timing_strength must be between 0.0 and 1.5")
-    if not 0.0 <= velocity_strength <= 1.0:
+    if isinstance(velocity_strength, bool) or not isinstance(velocity_strength, (int, float)) or not math.isfinite(float(velocity_strength)) or not 0.0 <= float(velocity_strength) <= 1.0:
         raise ValueError("velocity_strength must be between 0.0 and 1.0")
-    steps = _steps_per_bar(beats_per_bar)
-    src = normalize_notes(source_notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
-    groove = extract_groove(src, beats_per_bar=beats_per_bar)
+    bpb = _validate_beats_per_bar(beats_per_bar)
+    _validate_ppq(ppq)
+    steps = _steps_per_bar(bpb)
+    src = normalize_notes(source_notes, ppq=ppq, beats_per_bar=bpb, include_slides=False)
+    groove = extract_groove(src, beats_per_bar=bpb)
     offsets = groove["offsets_bars"]
     vels = groove["velocities"]
     step = 1.0 / float(steps)

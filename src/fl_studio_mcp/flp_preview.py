@@ -3775,7 +3775,13 @@ def render_flp_preview(
     out_wav = _resolve_output_path(output_path, guarded_flp.stem, overwrite=overwrite)
     warnings: list[str] = list(graph["warnings"])
 
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError(
+            'FLP audio preview requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     ppq = int(graph["ppq"])
     tempo = float(graph["tempo"])

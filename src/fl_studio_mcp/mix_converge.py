@@ -150,6 +150,13 @@ class TargetSpec:
     bands_relative_db: dict[str, float]
 
 
+def _finite_opt(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
 def resolve_target(
     *,
     reference_path: str | None = None,
@@ -161,29 +168,38 @@ def resolve_target(
     """Resolve either a reference audio file or a built-in genre profile into a `TargetSpec`."""
     if reference_path is None and profile is None:
         profile = "streaming_pop"
-    if not math.isfinite(ceiling_dbtp) or not -6.0 <= ceiling_dbtp <= 0.0:
+    if isinstance(ceiling_dbtp, bool) or not isinstance(ceiling_dbtp, (int, float)) or not math.isfinite(ceiling_dbtp) or not -6.0 <= ceiling_dbtp <= 0.0:
         raise ValueError("ceiling_dbtp must be finite and between -6.0 and 0.0")
-    if target_lufs is not None and (not math.isfinite(target_lufs) or not -30.0 <= target_lufs <= -3.0):
+    if target_lufs is not None and (
+        isinstance(target_lufs, bool) or not isinstance(target_lufs, (int, float)) or not math.isfinite(target_lufs) or not -30.0 <= target_lufs <= -3.0
+    ):
         raise ValueError("target_lufs must be finite and between -30.0 and -3.0")
 
     if reference_path is not None:
         if measure_fn is None:
             from .loudness import measure as measure_fn
-        ref = measure_fn(reference_path)
-        ref_lufs = ref.get("integrated_lufs")
+        try:
+            ref = measure_fn(reference_path)
+        except ImportError as exc:
+            raise RuntimeError(
+                'Measuring a reference audio file requires optional `[audio]` dependencies '
+                '(`numpy`, `scipy`, `soundfile`). Install with: pip install "flmcp-studio[audio]"'
+            ) from exc
+        ref_lufs = _finite_opt(ref.get("integrated_lufs"))
         if ref_lufs is None:
             raise ValueError(f"Reference file appears silent or too short to measure LUFS: {reference_path}")
         bands: dict[str, float] = {}
         for bname, binfo in (ref.get("bands") or {}).items():
-            rel = binfo.get("relative_db")
-            if rel is not None and math.isfinite(rel):
-                bands[bname] = float(rel)
+            rel = _finite_opt((binfo or {}).get("relative_db")) if isinstance(binfo, dict) else None
+            if rel is not None:
+                bands[bname] = rel
+        ref_low_corr = _finite_opt(ref.get("low_end_correlation"))
         return TargetSpec(
             label=f"reference:{reference_path}",
             integrated_lufs=float(target_lufs if target_lufs is not None else ref_lufs),
             true_peak_ceiling_dbtp=float(ceiling_dbtp),
-            width_side_mid=ref.get("width_side_mid"),
-            low_end_min_correlation=max(0.45, float(ref.get("low_end_correlation") or 0.55)),
+            width_side_mid=_finite_opt(ref.get("width_side_mid")),
+            low_end_min_correlation=max(0.45, ref_low_corr if ref_low_corr is not None else 0.55),
             bands_relative_db=bands,
         )
 
@@ -204,15 +220,15 @@ def resolve_target(
 
 def score_measurement(measured: dict[str, Any], target: TargetSpec) -> dict[str, Any]:
     """Compute signed deltas and a scalar composite error score (lower is better; 0 = exact match)."""
-    lufs = measured.get("integrated_lufs")
-    tp = measured.get("true_peak_dbtp")
-    width = measured.get("width_side_mid")
-    low_corr = measured.get("low_end_correlation")
+    lufs = _finite_opt(measured.get("integrated_lufs"))
+    tp = _finite_opt(measured.get("true_peak_dbtp"))
+    width = _finite_opt(measured.get("width_side_mid"))
+    low_corr = _finite_opt(measured.get("low_end_correlation"))
 
-    lufs_delta = (float(lufs) - target.integrated_lufs) if lufs is not None else None
-    tp_excess = max(0.0, float(tp) - target.true_peak_ceiling_dbtp) if tp is not None else 0.0
+    lufs_delta = (lufs - target.integrated_lufs) if lufs is not None else None
+    tp_excess = max(0.0, tp - target.true_peak_ceiling_dbtp) if tp is not None else 0.0
     width_delta = (
-        float(width) - target.width_side_mid
+        width - target.width_side_mid
         if width is not None and target.width_side_mid is not None
         else None
     )
@@ -220,25 +236,26 @@ def score_measurement(measured: dict[str, Any], target: TargetSpec) -> dict[str,
     band_deltas: dict[str, float] = {}
     raw_bands = measured.get("bands") or {}
     for bname, tgt_rel in target.bands_relative_db.items():
-        m_rel = (raw_bands.get(bname) or {}).get("relative_db")
-        if m_rel is not None and math.isfinite(m_rel):
-            band_deltas[bname] = round(float(m_rel) - tgt_rel, 2)
+        b_entry = raw_bands.get(bname)
+        m_rel = _finite_opt(b_entry.get("relative_db")) if isinstance(b_entry, dict) else None
+        if m_rel is not None:
+            band_deltas[bname] = round(m_rel - tgt_rel, 2)
 
     # Composite scalar error: weighted LUFS error + mean tonal error + heavy penalty for TP clipping + stereo/mono issues.
     lufs_err = abs(lufs_delta) if lufs_delta is not None else 12.0
     tonal_err = (sum(abs(v) for v in band_deltas.values()) / len(band_deltas)) if band_deltas else 0.0
     width_err = abs(width_delta) * 4.0 if width_delta is not None else 0.0
-    mono_penalty = max(0.0, target.low_end_min_correlation - float(low_corr)) * 5.0 if low_corr is not None else 0.0
+    mono_penalty = max(0.0, target.low_end_min_correlation - low_corr) * 5.0 if low_corr is not None else 0.0
     tp_penalty = tp_excess * 4.0
 
     composite = round(lufs_err * 0.45 + tonal_err * 0.40 + width_err * 0.15 + tp_penalty + mono_penalty, 3)
     return {
         "composite_error": composite,
         "lufs_delta_db": round(lufs_delta, 2) if lufs_delta is not None else None,
-        "true_peak_dbtp": round(float(tp), 2) if tp is not None else None,
+        "true_peak_dbtp": round(tp, 2) if tp is not None else None,
         "true_peak_excess_db": round(tp_excess, 2),
         "width_delta": round(width_delta, 3) if width_delta is not None else None,
-        "low_end_correlation": round(float(low_corr), 3) if low_corr is not None else None,
+        "low_end_correlation": round(low_corr, 3) if low_corr is not None else None,
         "band_deltas_db": band_deltas,
     }
 
