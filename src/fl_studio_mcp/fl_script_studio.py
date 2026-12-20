@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time as _stdlib_time
 import types
 import unicodedata
@@ -215,6 +216,8 @@ _MAX_SIM_VOICES = 4096
 _MAX_SCRIPT_CHARS = 256_000
 _SIM_TIMEOUT_SEC = 5.0
 _MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
+_MAX_WORKER_STDERR_BYTES = 1024 * 1024
+_WORKER_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024  # Windows Job Object cap, per worker process
 _MAX_DIALOG_CHOICES = 64
 _MAX_DIALOG_STR_LEN = 256
 _MAX_DIALOG_VALUES = 512
@@ -2239,6 +2242,34 @@ _MATCH_NODES: tuple[type[ast.AST], ...] = tuple(
 )
 
 
+_VFX_LINEBREAK_TOKEN = "<linebreak>"
+_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
+# PEP 263 source-encoding declaration, as CPython's tokenizer matches it.
+_PEP263_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", re.ASCII)
+_UTF8_CODING_NAMES: frozenset[str] = frozenset({"utf-8", "utf8", "utf-8-sig"})
+
+
+def _has_linebreak_token(code: str) -> bool:
+    """True when source holds the `.fst` codec's newline token, which FL would decode into new lines."""
+    return _VFX_LINEBREAK_TOKEN in code.casefold()
+
+
+def _non_utf8_coding_declaration(code: str) -> str | None:
+    """Return a non-UTF-8 PEP 263 encoding declared in the first two lines, else None.
+
+    `ast.parse(str)` ignores the declaration, but a file loader honours it, so
+    ``# coding: raw_unicode_escape`` would make FL Studio run different code than was audited.
+    Leading blank lines are also skipped, in case something trims them before the file is read.
+    """
+    text = code.lstrip("\ufeff")
+    for source in (text, text.lstrip()):
+        for line in _LINE_SPLIT_RE.split(source, maxsplit=2)[:2]:
+            match = _PEP263_RE.match(line)
+            if match and match.group(1).lower().replace("_", "-") not in _UTF8_CODING_NAMES:
+                return match.group(1)
+    return None
+
+
 def validate_fl_script(
     code: str,
     *,
@@ -2269,6 +2300,28 @@ def validate_fl_script(
             "ok": False,
             "kind": norm_kind,
             "errors": ["Script source contains invalid Unicode surrogate code points."],
+            "warnings": [],
+            "entrypoints": [],
+            "controls_detected": [],
+        }
+    coding = _non_utf8_coding_declaration(code)
+    if coding is not None:
+        return {
+            "ok": False,
+            "kind": norm_kind,
+            "errors": [f"Forbidden source encoding declaration {coding[:64]!r}: FL scripts must be UTF-8."],
+            "warnings": [],
+            "entrypoints": [],
+            "controls_detected": [],
+        }
+    if norm_kind == "vfx" and _has_linebreak_token(code):
+        return {
+            "ok": False,
+            "kind": norm_kind,
+            "errors": [
+                f"Forbidden token {_VFX_LINEBREAK_TOKEN!r}: FL Studio decodes it into a newline inside "
+                "VFX Script presets, so the installed code would differ from the audited source."
+            ],
             "warnings": [],
             "entrypoints": [],
             "controls_detected": [],
@@ -3535,7 +3588,7 @@ def _run_piano_roll(req):
     except Exception as exc:
         return {
             "ok": False,
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": _short_error(exc),
             "input_count": len(raw_notes),
             "output_count": score.noteCount,
             "output_notes": [],
@@ -3553,6 +3606,10 @@ def _run_piano_roll(req):
         "dialog_title": form.title,
         "dialog_controls": form.snapshot_controls(),
     }
+
+
+def _short_error(exc):
+    return f"{type(exc).__name__}: {exc}"[:4096]
 
 
 def _run_vfx(req):
@@ -3782,7 +3839,7 @@ def _run_vfx(req):
     except Exception as exc:
         return {
             "ok": False,
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": _short_error(exc),
             "input_voices": normalized_inputs,
             "emitted_voices": emitted_log,
             "emitted_count": len(emitted_log),
@@ -3823,7 +3880,7 @@ def _main():
         encoded_bytes = json.dumps(res, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeEncodeError) as exc:
         encoded_bytes = json.dumps(
-            {"ok": False, "error": f"Non-finite or invalid UTF-8 simulation value: {exc}"},
+            {"ok": False, "error": f"Non-finite or invalid UTF-8 simulation value: {exc}"[:4096]},
             ensure_ascii=True,
             allow_nan=False,
         ).encode("utf-8")
@@ -3839,25 +3896,196 @@ _main()
 '''
 
 
+class _WindowsJob:
+    """Job Object that caps each worker process's memory and kills the whole tree when closed."""
+
+    _PROCESS_MEMORY = 0x0100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    _KILL_ON_JOB_CLOSE = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    _EXTENDED_LIMIT_INFORMATION = 9  # JobObjectExtendedLimitInformation
+    CREATE_SUSPENDED = 0x0004
+
+    def __init__(self, memory_limit: int) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _ExtendedLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimits),
+                ("IoInfo", ctypes.c_uint64 * 6),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        # Private library objects, so these prototypes don't leak into `ctypes.windll`.
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._ntdll = ctypes.WinDLL("ntdll")
+        k32 = self._kernel32
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        self._ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        self._ntdll.NtResumeProcess.restype = ctypes.c_long
+
+        self._handle: int | None = k32.CreateJobObjectW(None, None)
+        if not self._handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = _ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = self._PROCESS_MEMORY | self._KILL_ON_JOB_CLOSE
+        limits.ProcessMemoryLimit = memory_limit
+        if not k32.SetInformationJobObject(
+            self._handle, self._EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def confine_and_resume(self, process_handle: int) -> None:
+        """Assign a suspended process, then let it run, so no child of it can start outside the job."""
+        if not self._kernel32.AssignProcessToJobObject(self._handle, process_handle):
+            log.warning("script simulation: could not apply the worker memory limit")
+        status = self._ntdll.NtResumeProcess(process_handle)
+        if status < 0:
+            raise OSError(f"could not resume the simulation worker (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+
+    def terminate(self) -> None:
+        if self._handle:
+            self._kernel32.TerminateJobObject(self._handle, 1)
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle:
+            self._kernel32.CloseHandle(handle)
+
+
+def _create_worker_job() -> _WindowsJob | None:
+    """Create the worker's Job Object on Windows (best effort). POSIX workers use RLIMIT_AS instead."""
+    if sys.platform != "win32":
+        return None
+    try:
+        return _WindowsJob(_WORKER_MEMORY_LIMIT_BYTES)
+    except (AttributeError, ImportError, OSError):
+        log.warning("script simulation: Windows Job Object unavailable", exc_info=True)
+        return None
+
+
+def _run_confined_worker(cmd: list[str], stdin_data: bytes, *, timeout_sec: float) -> tuple[int, bytes, bytes]:
+    """Run `cmd`, killing it at the deadline or as soon as its output passes the byte caps.
+
+    Output is read in chunks while the worker runs, so this process never holds more than
+    the caps. Raises `subprocess.TimeoutExpired` or `RuntimeError` (output too large).
+    """
+    deadline = _stdlib_time.monotonic() + timeout_sec
+    job = _create_worker_job()
+    proc: subprocess.Popen[bytes] | None = None
+    overflow = threading.Event()
+    threads: list[threading.Thread] = []
+
+    def _kill() -> None:
+        if job is not None:
+            job.terminate()
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _feed(stream: Any) -> None:
+        try:
+            with stream:
+                stream.write(stdin_data)
+        except (OSError, ValueError):
+            pass  # the worker exited early; its exit code tells why
+
+    def _drain(stream: Any, buffer: bytearray, cap: int) -> None:
+        try:
+            with stream:
+                while chunk := stream.read1(65536):
+                    if len(buffer) + len(chunk) > cap:
+                        overflow.set()
+                        _kill()
+                        return
+                    buffer += chunk
+        except (OSError, ValueError):
+            pass
+
+    stdout, stderr = bytearray(), bytearray()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_clean_worker_env(),
+            creationflags=_WindowsJob.CREATE_SUSPENDED if job is not None else 0,
+        )
+        if job is not None:
+            job.confine_and_resume(int(proc._handle))  # type: ignore[attr-defined]
+        threads = [
+            threading.Thread(target=_feed, args=(proc.stdin,), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stdout, stdout, _MAX_WORKER_STDOUT_BYTES), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stderr, stderr, _MAX_WORKER_STDERR_BYTES), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        returncode = proc.wait(timeout=max(0.0, deadline - _stdlib_time.monotonic()))
+        for thread in threads:
+            thread.join(timeout=max(1.0, deadline - _stdlib_time.monotonic()))
+            if thread.is_alive():
+                raise subprocess.TimeoutExpired(cmd, timeout_sec)
+        if overflow.is_set():
+            raise RuntimeError("Simulation worker output exceeded size limit")
+        return returncode, bytes(stdout), bytes(stderr)
+    finally:
+        if proc is not None:
+            _kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                log.warning("script simulation: worker %s did not exit after being killed", proc.pid)
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(timeout=1.0)
+            if not threads:  # never handed to the reader threads, which close their own stream
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+        if job is not None:
+            job.close()
+
+
 def _run_isolated_simulation(payload: dict[str, Any], *, timeout_sec: float) -> dict[str, Any]:
     """Execute a validated script simulation inside an isolated ``python -I`` subprocess."""
     encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", _SIM_WORKER_CODE],
-        input=encoded,
-        capture_output=True,
-        text=False,
-        env=_clean_worker_env(),
-        timeout=timeout_sec,
-        check=False,
+    returncode, stdout, stderr = _run_confined_worker(
+        [sys.executable, "-I", "-c", _SIM_WORKER_CODE], encoded, timeout_sec=timeout_sec
     )
-    if len(proc.stdout) > _MAX_WORKER_STDOUT_BYTES:
-        raise RuntimeError("Simulation worker output exceeded size limit")
-    if proc.returncode != 0:
-        stderr_msg = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"Simulation worker exited with code {proc.returncode}: {stderr_msg[:300]}")
+    if returncode != 0:
+        stderr_msg = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Simulation worker exited with code {returncode}: {stderr_msg[:300]}")
     try:
-        parsed = json.loads(proc.stdout.decode("utf-8"))
+        parsed = json.loads(stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise RuntimeError(f"Simulation worker returned invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -4090,7 +4318,7 @@ def _encode_fl_varint(n: int) -> bytes:
     return bytes(out)
 
 
-_MAX_VFX_FST_BYTES = 2 * 1024 * 1024  # 2 MiB hard bound for .fst binary parsing
+_MAX_VFX_FST_BYTES = 2 * 1024 * 1024  # 2 MiB hard bound for .fst encoding and parsing
 
 
 def build_vfx_fst_bytes(code: str) -> bytes:
@@ -4109,12 +4337,21 @@ def build_vfx_fst_bytes(code: str) -> bytes:
         raise ValueError("VFX script source must not contain NUL bytes")
     if _has_surrogates(code):
         raise ValueError("VFX script source must not contain Unicode surrogates")
+    if _has_linebreak_token(code):
+        raise ValueError(
+            f"VFX script source must not contain the reserved {_VFX_LINEBREAK_TOKEN!r} token (decoded as a newline)"
+        )
     normalized = code.replace("\r\n", "\n").replace("\r", "\n")
-    encoded_src = normalized.replace("\n", "<linebreak>")
+    encoded_src = normalized.replace("\n", _VFX_LINEBREAK_TOKEN)
     ini_bytes = b"\xef\xbb\xbf" + f"[Script]\r\nSource={encoded_src}\r\n\r\n".encode("utf-8")
     inner = struct.pack("<I", len(ini_bytes)) + ini_bytes
     dt_body = _VFX_FST_PREFIX + b"\xd5" + _encode_fl_varint(len(inner)) + inner
-    return _VFX_FST_FLHD + b"FLdt" + struct.pack("<I", len(dt_body)) + dt_body
+    fst = _VFX_FST_FLHD + b"FLdt" + struct.pack("<I", len(dt_body)) + dt_body
+    if len(fst) > _MAX_VFX_FST_BYTES:
+        raise ValueError(
+            f"Encoded VFX Script .fst ({len(fst)} bytes) exceeds maximum allowed size ({_MAX_VFX_FST_BYTES} bytes)"
+        )
+    return fst
 
 
 def extract_vfx_fst_source(data: bytes) -> str:
@@ -4130,7 +4367,11 @@ def extract_vfx_fst_source(data: bytes) -> str:
         raise ValueError("Not a valid FL Studio .fst file (missing FLdt chunk)")
     dt_len = struct.unpack_from("<I", data, dt_pos + 4)[0]
     pos = dt_pos + 8
-    end = min(len(data), pos + dt_len)
+    end = pos + dt_len
+    if end > len(data):
+        raise ValueError(
+            f"VFX Script .fst truncated FLdt chunk (declares {dt_len} bytes, {len(data) - pos} available)"
+        )
     ini_payload: bytes | None = None
     plugin_name: str | None = None
     while pos < end:
@@ -4200,7 +4441,7 @@ def extract_vfx_fst_source(data: bytes) -> str:
     m = re.search(r"(?m)^Source=(.*)$", text)
     if m is None:
         raise ValueError("VFX Script .fst payload does not contain a [Script] Source= entry")
-    return m.group(1).rstrip("\r\n").replace("<linebreak>", "\n")
+    return m.group(1).rstrip("\r\n").replace(_VFX_LINEBREAK_TOKEN, "\n")
 
 
 def default_scripts_dir(kind: ScriptKind) -> Path:

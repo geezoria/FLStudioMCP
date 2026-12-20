@@ -5,6 +5,7 @@ name: Release
 #   2. server.json to the MCP Registry (GitHub OIDC, io.github.geezoria/*),
 #   3. a GitHub release with the wheel, the sdist and both Claude Desktop bundles
 #      (core `flmcp-X.Y.Z.mcpb` and full-audio `flmcp-audio-X.Y.Z.mcpb`).
+# Nothing is published until `build` (metadata, changelog) and `verify` (lint, tests) pass.
 
 on:
   push:
@@ -83,6 +84,18 @@ jobs:
               sys.exit(1)
           print(f"All release metadata matches tag {tag}")
           PY
+      - name: CHANGELOG.md has notes for this version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "::error::CHANGELOG.md has no notes under a '## [${VERSION}]' heading"
+            exit 1
+          fi
       - uses: astral-sh/setup-uv@v10.4.0
       - run: uv build
       - uses: actions/setup-node@v7
@@ -104,8 +117,28 @@ jobs:
           name: bundle
           path: bundle/
 
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - run: ruff check .
+      - run: python scripts/check_docs_sync.py
+      - name: Byte-compile FL-side scripts (FL bundles Python 3.12)
+        run: python -m py_compile fl_bridge/device_FLStudioMCP.py fl_bridge/piano_roll/ComposeWithLLM.pyscript
+      - run: pytest -q
+      - run: node --test tests/js/session_console.test.mjs
+
   pypi:
-    needs: build
+    needs: [build, verify]
     runs-on: ubuntu-latest
     environment:
       name: pypi

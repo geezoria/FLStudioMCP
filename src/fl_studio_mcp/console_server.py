@@ -230,6 +230,15 @@ class _ReusableBridgeProber:
 
 _BRIDGE_PROBER = _ReusableBridgeProber()
 
+
+def _tokens_equal(supplied: str, expected: str) -> bool:
+    """Constant-time token comparison that tolerates non-ASCII input (str operands would raise)."""
+    return hmac.compare_digest(
+        supplied.encode("utf-8", "surrogatepass"),
+        expected.encode("utf-8", "surrogatepass"),
+    )
+
+
 _TOKEN_LOG_RE = re.compile(r"(?i)token=[^&\s\"']+")
 _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -1379,8 +1388,12 @@ def _collect_mixer_tracks(
             raw = _MIXER_PROBER.probe(client, timeout)
         else:
             raw = client.call("mixer.allTracks", include_empty=False, layout=False)
-        tracks_raw = raw.get("tracks") if isinstance(raw, dict) else []
-        cleaned = session_console._sanitize_mixer_tracks(tracks_raw)
+        if not isinstance(raw, dict) or raw.get("ok") is False or not isinstance(raw.get("tracks"), (list, tuple)):
+            # A bridge failure is not an empty mixer: don't cache it, so the next poll retries.
+            reason = raw.get("error") if isinstance(raw, dict) else "no reply"
+            log.debug("console state: mixer.allTracks failed (%s)", reason or "reply has no track list")
+            return []
+        cleaned = session_console._sanitize_mixer_tracks(raw["tracks"])
         with _MIXER_CACHE_LOCK:
             _MIXER_CACHE = (now, cid, copy.deepcopy(cleaned))
         return cleaned
@@ -2209,7 +2222,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             len(tokens) != 1
             or not isinstance(tokens[0], str)
             or not tokens[0]
-            or not hmac.compare_digest(tokens[0], expected)
+            or not _tokens_equal(tokens[0], expected)
         ):
             self._send_json(403, {"ok": False, "error": "invalid_token"}, close_after=True)
             return False
@@ -2246,7 +2259,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
                 len(hdr_tokens) == 1
                 and isinstance(hdr_tokens[0], str)
                 and hdr_tokens[0]
-                and hmac.compare_digest(hdr_tokens[0], expected)
+                and _tokens_equal(hdr_tokens[0], expected)
             ):
                 return True
             self._send_json(403, {"ok": False, "error": "invalid_token"}, close_after=True)
@@ -2258,7 +2271,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
                 len(cookie_tokens) == 1
                 and isinstance(cookie_tokens[0], str)
                 and cookie_tokens[0]
-                and hmac.compare_digest(cookie_tokens[0], expected)
+                and _tokens_equal(cookie_tokens[0], expected)
             ):
                 return True
             self._send_json(403, {"ok": False, "error": "invalid_token"}, close_after=True)
@@ -2270,7 +2283,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             len(q_tokens) == 1
             and isinstance(q_tokens[0], str)
             and q_tokens[0]
-            and hmac.compare_digest(q_tokens[0], expected)
+            and _tokens_equal(q_tokens[0], expected)
         ):
             return True
         self._send_json(403, {"ok": False, "error": "invalid_token"}, close_after=True)
@@ -2533,7 +2546,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             payload = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             self._send_json(400, {"ok": False, "error": "invalid_json"})
             return
         if not isinstance(payload, dict):

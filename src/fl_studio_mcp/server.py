@@ -14,6 +14,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -136,8 +137,11 @@ def _is_non_blocking_setup(args: Any) -> bool:
     `self_test` pings the live bridge (and optionally tests the Piano Roll), and
     mutating setup actions write scripts/registry, so all of them stay serialized.
     """
-    if not isinstance(args, dict):
+    args = _readable_args(args)
+    if args is None:
         return True
+    if not isinstance(args, dict):
+        return False
     action = args.get("action")
     if action is None:
         return True
@@ -146,22 +150,66 @@ def _is_non_blocking_setup(args: Any) -> bool:
 
 def _is_non_blocking_memory_get(args: Any) -> bool:
     """`project_memory_get` skips the FL lock only when it can't touch FL (`auto_populate=False`)."""
+    args = _readable_args(args)
     return isinstance(args, dict) and args.get("auto_populate") is False
 
 
 def _is_non_blocking_match_reference(args: Any) -> bool:
     """`mixer_match_reference` skips the FL lock when comparing offline `mix_path` or `flp_path`."""
-    return isinstance(args, dict) and bool(args.get("mix_path") or args.get("flp_path"))
+    args = _readable_args(args)
+    if not isinstance(args, dict):
+        return False
+    # MCP 2 turns the string "null" into None for optional parameters, which means a live capture.
+    return any(
+        isinstance(value, str) and value.strip() not in ("", "null")
+        for value in (args.get("mix_path"), args.get("flp_path"))
+    )
+
+
+# The strings Pydantic v2 accepts for a `bool` field: the lock must read a flag as the tool will.
+_PYDANTIC_TRUE: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
+_PYDANTIC_FALSE: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
+
+# Stands in for arguments that can't be read. It isn't a dict, so each classifier fails closed.
+_UNREADABLE_ARGS = object()
 
 
 def _is_truthy_flag(raw: Any) -> bool:
-    if raw is True:
+    """True when Pydantic v2 could validate `raw` as `True`."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in _PYDANTIC_TRUE
+    if isinstance(raw, float):
+        return math.isfinite(raw) and raw != 0.0
+    return isinstance(raw, int) and raw != 0
+
+
+def _is_falsy_flag(raw: Any) -> bool:
+    """True when `raw` is certainly off. Values that are neither truthy nor falsy are ambiguous."""
+    if raw is None:
         return True
     if isinstance(raw, str):
-        return raw.strip().lower() in _TRUTHY
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw != 0
-    return False
+        return raw.strip().lower() in _PYDANTIC_FALSE
+    return isinstance(raw, (bool, int, float)) and raw == 0
+
+
+def _readable_args(raw: Any) -> Any:
+    """Arguments as the tool will see them: a dict, None when absent, or `_UNREADABLE_ARGS`.
+
+    MCP 2 decodes a JSON string passed for a dict parameter after this middleware runs, so
+    `args='{"commit": true}'` has to be decoded here too.
+    """
+    if raw is None or isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, RecursionError):
+            return _UNREADABLE_ARGS
+        if isinstance(parsed, dict):
+            return parsed
+    return _UNREADABLE_ARGS
 
 
 _FL_RENDERER_VALUES: frozenset[str] = frozenset({"fl", "fl_studio", "fl64", "osxfl"})
@@ -169,14 +217,17 @@ _FL_RENDERER_VALUES: frozenset[str] = frozenset({"fl", "fl_studio", "fl64", "osx
 
 def _is_non_blocking_delivery_pack(args: Any) -> bool:
     """`project_export_delivery_pack` skips the FL lock only for dry runs or pure-preview renders."""
-    if not isinstance(args, dict):
+    args = _readable_args(args)
+    if args is None:
         return True
+    if not isinstance(args, dict):
+        return False
     if "dry_run" in args:
         if _is_truthy_flag(args.get("dry_run")):
             return True
     else:
         # Compact router aliases (`apply=True` / `execute=True`) invert into `dry_run=False`.
-        if not (_is_truthy_flag(args.get("apply")) or _is_truthy_flag(args.get("execute"))):
+        if _is_falsy_flag(args.get("apply")) and _is_falsy_flag(args.get("execute")):
             return True
     stems_r = str(args.get("stems_renderer") or "auto").strip().lower()
     if stems_r in _FL_RENDERER_VALUES:
@@ -186,11 +237,10 @@ def _is_non_blocking_delivery_pack(args: Any) -> bool:
 
 def _is_non_blocking_arrange_song(args: Any) -> bool:
     """`project_arrange_song` skips the FL lock only when `commit` is falsy (preview only)."""
-    if not isinstance(args, dict):
+    args = _readable_args(args)
+    if args is None:
         return True
-    if _is_truthy_flag(args.get("commit")):
-        return False
-    return True
+    return isinstance(args, dict) and _is_falsy_flag(args.get("commit"))
 
 
 def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
@@ -210,7 +260,10 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
         return _is_non_blocking_delivery_pack(tool_args)
     if name == "project_arrange_song":
         return _is_non_blocking_arrange_song(tool_args)
-    if name in _ROUTER_PREFIXES and isinstance(tool_args, dict):
+    if name in _ROUTER_PREFIXES:
+        tool_args = _readable_args(tool_args)
+        if not isinstance(tool_args, dict):
+            return False
         raw_action = tool_args.get("action")
         if not isinstance(raw_action, str):
             return False
@@ -554,21 +607,22 @@ def build_app(
         tool_name = params.get("name") if ctx.method == "tools/call" else None
         tool_args = params.get("arguments") if ctx.method == "tools/call" else None
         pattern = None
-        if tool_name == "mixer_bulk" and isinstance(tool_args, dict):
-            pattern = tool_args.get("name_pattern")
+        bulk_args: Any = None
+        if tool_name == "mixer_bulk":
+            bulk_args = _readable_args(tool_args)
         elif tool_name == "fl_mixer" and isinstance(tool_args, dict):
             act = str(tool_args.get("action") or "").strip().lower()
-            inner_args = tool_args.get("args")
-            if act in {"bulk", "mixer_bulk"} and isinstance(inner_args, dict):
-                pattern = inner_args.get("name_pattern")
+            if act in {"bulk", "mixer_bulk"}:
+                bulk_args = _readable_args(tool_args.get("args"))
+        if isinstance(bulk_args, dict):
+            pattern = bulk_args.get("name_pattern")
         if isinstance(pattern, str):
             try:
                 compiled = _compile_bulk_pattern(pattern)
             except ValueError as exc:
                 err = f"ValueError: {exc}"
                 rec_name = "mixer_bulk" if tool_name == "fl_mixer" else tool_name
-                rec_args = tool_args.get("args") if tool_name == "fl_mixer" and isinstance(tool_args, dict) else tool_args
-                journal.record(rec_name, rec_args if isinstance(rec_args, dict) else {}, ok=False, error=err)
+                journal.record(rec_name, bulk_args, ok=False, error=err)
                 return CallToolResult(is_error=True, content=[TextContent(type="text", text=err)])
             token = _PREFLIGHT_BULK_PATTERN.set((pattern, compiled))
             try:
