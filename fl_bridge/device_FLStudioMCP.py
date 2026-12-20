@@ -128,8 +128,34 @@ COMMAND_FILE = SCRIPT_DIR / "mcp_command.json"
 RESPONSE_FILE = SCRIPT_DIR / "mcp_response.json"
 HEARTBEAT_FILE = SCRIPT_DIR / "mcp_heartbeat.json"
 LOG_FILE = SCRIPT_DIR / "fLMCP_log.txt"
-PR_REQUEST = SCRIPT_DIR.parent.parent / "Piano roll scripts" / "fLMCP_request.json"
-PR_STATE = SCRIPT_DIR.parent.parent / "Piano roll scripts" / "fLMCP_state.json"
+
+
+def _piano_roll_dir():
+    """Folder of the piano-roll request queue.
+
+    FLMCP_BRIDGE_DIR may point the bridge somewhere else, but the piano-roll
+    script and the server keep the queue in FL's own "Piano roll scripts" folder,
+    so look at their overrides first, then fall back to the bridge's grandparent.
+    """
+    env = getattr(os, "environ", None)
+    expandvars = getattr(getattr(os, "path", None), "expandvars", None)
+    if env is not None and hasattr(env, "get"):
+        try:
+            override = (env.get("FLMCP_PIANO_ROLL_DIR") or "").strip()
+            if override:
+                return Path(expandvars(override) if callable(expandvars) else override).expanduser()
+            user_data = (env.get("FLMCP_USER_DATA_DIR") or "").strip()
+            if user_data:
+                expanded = expandvars(user_data) if callable(expandvars) else user_data
+                return Path(expanded).expanduser() / "FL Studio" / "Settings" / "Piano roll scripts"
+        except Exception:
+            pass
+    return SCRIPT_DIR.parent.parent / "Piano roll scripts"
+
+
+PIANO_ROLL_DIR = _piano_roll_dir()
+PR_REQUEST = PIANO_ROLL_DIR / "fLMCP_request.json"
+PR_STATE = PIANO_ROLL_DIR / "fLMCP_state.json"
 
 
 # ----------------------------------------------------------------------------
@@ -142,6 +168,19 @@ _midi_wakes = 0
 _last_id = 0
 _last_heartbeat = float("-inf")
 _last_command = None
+
+
+def _new_session_nonce():
+    # Stdlib only: clock, pid and object address are enough to tell two controller
+    # instances apart (it is not a secret).
+    try:
+        pid = os.getpid()
+    except Exception:
+        pid = 0
+    return "%x-%x-%x" % (int(time.time() * 1000000), pid & 0xFFFFFF, id(object()) & 0xFFFFFF)
+
+
+_SESSION_NONCE = _new_session_nonce()
 _processing = False
 _pending_response = None
 _auto_jobs = []          # pending non-blocking automation jobs (see automation section)
@@ -277,8 +316,19 @@ def _read_command():
     return {}
 
 
+def _finite_json(value):
+    """Replace NaN/Infinity (not valid JSON) with None, recursively."""
+    if isinstance(value, float):
+        return value if (math.isfinite(value)) else None
+    if isinstance(value, dict):
+        return {k: _finite_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(v) for v in value]
+    return value
+
+
 def _write_json(path, data):
-    body = json.dumps(data, ensure_ascii=True, separators=(",", ":")) + "\n"
+    body = json.dumps(_finite_json(data), ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
     with open(path, "w", encoding="utf-8", newline="\n") as output:
         output.write(body)
 
@@ -304,6 +354,7 @@ def _bridge_status():
     return {
         "bridge_version": BRIDGE_VERSION,
         "protocol": PROTOCOL,
+        "session_nonce": _SESSION_NONCE,
         "api_version": _safe(lambda: general.getVersion()),
         "fl_version": fl_version if isinstance(fl_version, str) and fl_version else "unknown",
         "idle_calls": _idle_calls,
@@ -363,6 +414,9 @@ def _poll_command():
     request_id = request.get("id")
     if type(request_id) is not int or request_id <= _last_id:
         return
+    target = request.get("target_nonce")
+    if isinstance(target, str) and target and target != _SESSION_NONCE:
+        return  # aimed at another (e.g. pre-restart) controller instance
     _last_id = request_id  # Record before dispatch, even if writing the response fails.
     start = time.monotonic()
     if request.get("protocol") != PROTOCOL:
@@ -379,10 +433,13 @@ def _poll_command():
         response = _action_response(request)
     elapsed_ms = round((time.monotonic() - start) * 1000, 3)
     response["id"] = request_id
+    response["session_nonce"] = _SESSION_NONCE
     if "results" not in response:
         response["elapsed_ms"] = elapsed_ms
     try:
-        _pending_response = json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n"
+        _pending_response = json.dumps(
+            _finite_json(response), ensure_ascii=True, separators=(",", ":"), allow_nan=False
+        ) + "\n"
     except Exception as e:
         _pending_response = json.dumps({
             "id": request_id, "ok": False, "error": "cannot serialize response: %s" % e,
@@ -749,8 +806,13 @@ def h_transport_step_edit(p):
             "passthrough_notes": _STEP_EDIT_PASSTHROUGH}
 
 
+MAX_JOG_STEPS = 1000
+
+
 def h_transport_jog(p):
     steps = int(p.get("steps", 0))
+    if abs(steps) > MAX_JOG_STEPS:
+        raise ValueError("steps must be between -%d and %d, got %d" % (MAX_JOG_STEPS, MAX_JOG_STEPS, steps))
     fpt = _fpt("FPT_Jog")
     if fpt is None:
         return {"ok": False, "error": "midi.FPT_Jog not available"}
@@ -3758,7 +3820,7 @@ _HANDLERS = {
 
 def OnInit():
     global _started_at, _idle_calls, _midi_wakes, _last_id, _pending_response
-    global _auto_state, _auto_since, _last_heartbeat
+    global _auto_state, _auto_since, _last_heartbeat, _SESSION_NONCE
     try:
         _started_at = time.monotonic()
         _idle_calls = _midi_wakes = 0
@@ -3767,6 +3829,7 @@ def OnInit():
         _auto_state = None
         _auto_since = 0.0
         _last_heartbeat = float("-inf")
+        _SESSION_NONCE = _new_session_nonce()
         # Suppress any command left by a previous controller session.
         old_id = _read_command().get("id")
         if type(old_id) is int:

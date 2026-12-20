@@ -906,6 +906,17 @@ def _find_piano_roll(user32, mains, pids=None) -> int | None:
     return None
 
 
+def mac_repeat_fallback_allowed(last_script_verified: bool = False) -> bool:
+    """May macOS press Cmd+Opt+Y ("repeat last script") when the named menu item is unavailable?
+
+    That shortcut runs whatever Piano Roll script FL ran last, so it is off by default.
+    It is allowed when the user opts in with ``FLMCP_MAC_REPEAT_FALLBACK=1`` or when the
+    caller knows ComposeWithLLM itself was the last script run (``last_script_verified``).
+    """
+    raw = (os.environ.get("FLMCP_MAC_REPEAT_FALLBACK") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"} or bool(last_script_verified)
+
+
 def _mac_piano_roll_script(
     script_name: str = "ComposeWithLLM",
     *,

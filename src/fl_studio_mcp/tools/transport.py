@@ -260,8 +260,11 @@ def register(tools: ToolRegistrar) -> None:
 
         Use for small relative nudges; use `transport_set_position` to jump to an exact bar,
         second, or tick offset, or `arrangement_jump_marker` to step between timeline markers.
-        Clamped at the beginning of the song; does not create an undo entry.
+        Clamped at the beginning of the song; does not create an undo entry. `steps` must be
+        within -1000..1000 (ValueError otherwise) so one call cannot stall FL's UI thread.
         """
+        if isinstance(steps, bool) or not isinstance(steps, int) or abs(steps) > 1000:
+            raise ValueError(f"steps must be an integer between -1000 and 1000, got {steps!r}")
         return get_client().call("transport.jog", steps=steps)
 
     @tools.write("Control Step Edit Mode", idempotent=True)

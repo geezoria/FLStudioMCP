@@ -3,10 +3,30 @@
 from __future__ import annotations
 
 import json
+import re
 
 from mcp.server.mcpserver import MCPServer
 
-from ..bridge_client import get_client
+from ..bridge_client import UNAVAILABLE, get_client
+
+_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s'\"),;]+")
+
+
+def _error_payload(error: BaseException) -> dict:
+    """A short, client-safe error: no lockfile paths, no ``[Errno N]`` noise."""
+    if isinstance(error, (FileNotFoundError, PermissionError, ConnectionError)):
+        return {"ok": False, "error": UNAVAILABLE}
+    text = str(error)
+    if "bridge unavailable" in text:
+        return {"ok": False, "error": UNAVAILABLE}
+    text = re.sub(r"\[Errno\s*-?\d+\]\s*", "", text)
+    text = _PATH_RE.sub("<path>", text)
+    text = " ".join(text.split()) or type(error).__name__
+    return {"ok": False, "error": text[:300]}
+
+
+def _error_json(error: BaseException) -> str:
+    return json.dumps(_error_payload(error), indent=2)
 
 
 def register(mcp: MCPServer) -> None:
@@ -18,7 +38,7 @@ def register(mcp: MCPServer) -> None:
             t = get_client().call("transport.status")
             return json.dumps({"bridge": info, "transport": t}, indent=2)
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, indent=2)
+            return _error_json(e)
 
     @mcp.resource("fl://project", title="FL Studio Project", mime_type="application/json")
     def project() -> str:
@@ -26,7 +46,7 @@ def register(mcp: MCPServer) -> None:
         try:
             return json.dumps(get_client().call("project.metadata"), indent=2)
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, indent=2)
+            return _error_json(e)
 
     @mcp.resource("fl://transport", title="FL Studio Transport", mime_type="application/json")
     def transport() -> str:
@@ -34,7 +54,7 @@ def register(mcp: MCPServer) -> None:
         try:
             return json.dumps(get_client().call("transport.status"), indent=2)
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, indent=2)
+            return _error_json(e)
 
     @mcp.resource("fl://channels", title="FL Studio Channel Rack", mime_type="application/json")
     def channels() -> str:
@@ -42,7 +62,7 @@ def register(mcp: MCPServer) -> None:
         try:
             return json.dumps(get_client().call("channels.all"), indent=2)
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, indent=2)
+            return _error_json(e)
 
     @mcp.resource("fl://mixer", title="FL Studio Mixer", mime_type="application/json")
     def mixer() -> str:
@@ -50,7 +70,7 @@ def register(mcp: MCPServer) -> None:
         try:
             return json.dumps(get_client().call("mixer.allTracks", include_empty=False), indent=2)
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, indent=2)
+            return _error_json(e)
 
     @mcp.resource("fl://patterns", title="FL Studio Patterns", mime_type="application/json")
     def patterns() -> str:
@@ -58,7 +78,7 @@ def register(mcp: MCPServer) -> None:
         try:
             return json.dumps(get_client().call("patterns.list"), indent=2)
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, indent=2)
+            return _error_json(e)
 
     @mcp.resource("fl://playlist", title="FL Studio Playlist", mime_type="application/json")
     def playlist() -> str:
@@ -67,7 +87,7 @@ def register(mcp: MCPServer) -> None:
             client = get_client()
             tracks = client.call("playlist.allTracks", include_empty=False)
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, indent=2)
+            return _error_json(e)
 
         data = {"tracks": tracks}
         for key, action, params in (
@@ -77,5 +97,5 @@ def register(mcp: MCPServer) -> None:
             try:
                 data[key] = client.call(action, **params)
             except Exception as e:
-                data[key] = {"ok": False, "error": str(e)}
+                data[key] = _error_payload(e)
         return json.dumps(data, indent=2)

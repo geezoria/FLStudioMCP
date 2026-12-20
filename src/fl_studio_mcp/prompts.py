@@ -693,12 +693,13 @@ def register(mcp: MCPServer) -> None:
             3. Before editing FL's mixer, save a rollback checkpoint with
                `fl_mixer(action="checkpoint_save")`. Preview safe bounded Master Parametric EQ 2
                or 3-band Track EQ convergence with `dry_run=True` first:
-               - Master EQ2 / limiter plan: `fl_mixer(action="fit_eq2_master", args={{"reference_path": {reference_path!r}, "dry_run": true}})`
-                 or `fl_mixer(action="converge_mix", args={{"reference_path": {reference_path!r}, "dry_run": true}})`
+               - Master EQ2 / limiter plan: `fl_mixer(action="fit_eq2_master", args={{"audio_path": <bounce wav>, "target": {reference_path!r}}})`
+                 or `fl_mixer(action="converge_mix", args={{"dry_run": true}})`
                - Targeted per-track 3-band Track EQ: inspect with `fl_mixer(action="get_eq")`
                  and propose bounded `fl_mixer(action="set_eq_band")` moves (<= 4 dB per step).
                Present the exact proposed bands and dB deltas and wait for my explicit
-               confirmation before applying (`dry_run=False`).
+               confirmation before applying (re-run with `apply=True` / `dry_run=False` per
+               that tool's signature).
             4. After applying the approved moves, re-run `fl_mixer(action="match_reference")` to
                verify score convergence and zero clipping. Open the Session Console via
                `fl_project(action="session_console")` so I can A/B audition the processed mix

@@ -20,6 +20,7 @@ Supported actions:
   - export_only               no-op, just refresh state file
 """
 
+from bisect import bisect_left
 import flpianoroll as flp
 import json
 import os
@@ -204,19 +205,41 @@ def _add_chord(req):
     return added
 
 
+def _index_by_pitch(criteria):
+    """Group (pitch, tick) criteria by pitch, with sorted ticks for bisecting."""
+    index = {}
+    for midi, tick in criteria:
+        index.setdefault(midi, []).append(tick)
+    for ticks in index.values():
+        ticks.sort()
+    return index
+
+
+def _near_criterion(index, midi, tick, tol):
+    """True when some criterion has this pitch and |criterion tick - tick| <= tol.
+
+    Same answer as scanning every criterion, in O(log M) instead of O(M).
+    """
+    ticks = index.get(midi)
+    if not ticks:
+        return False
+    pos = bisect_left(ticks, tick - tol)
+    return pos < len(ticks) and ticks[pos] <= tick + tol
+
+
 def _delete_notes(req):
     ppq = flp.score.PPQ
     criteria = []
     for d in req.get("notes", []):
         criteria.append((int(d["midi"]), round(ppq * _quarters(d, "time"))))
+    index = _index_by_pitch(criteria)
+    tol = ppq // 16
     deleted = 0
     for i in range(flp.score.noteCount - 1, -1, -1):
         n = flp.score.getNote(i)
-        for midi, t in criteria:
-            if n.number == midi and abs(n.time - t) <= ppq // 16:
-                flp.score.deleteNote(i)
-                deleted += 1
-                break
+        if _near_criterion(index, n.number, n.time, tol):
+            flp.score.deleteNote(i)
+            deleted += 1
     return deleted
 
 
@@ -286,7 +309,9 @@ def _edit_notes(req):
     raw_matches = filters.get("matches")
     matches = None
     if raw_matches is not None:
-        matches = [(int(m["midi"]), round(float(m["time_bars"]) * bar)) for m in raw_matches]
+        matches = _index_by_pitch(
+            [(int(m["midi"]), round(float(m["time_bars"]) * bar)) for m in raw_matches]
+        )
     # Take references before altering times or pitches, which can affect note order.
     notes = [flp.score.getNote(i) for i in range(flp.score.noteCount)]
     edited = 0
@@ -297,8 +322,7 @@ def _edit_notes(req):
                 or (color_filter is not None and n.color != color_filter)
                 or (start_bars is not None and n.time < round(float(start_bars) * bar))
                 or (end_bars is not None and n.time >= round(float(end_bars) * bar))
-                or (matches is not None and not any(
-                    n.number == midi and abs(n.time - t) <= tol for midi, t in matches))):
+                or (matches is not None and not _near_criterion(matches, n.number, n.time, tol))):
             continue
         _native_fields(n, changes)
         if changes.get("velocity_delta") is not None:

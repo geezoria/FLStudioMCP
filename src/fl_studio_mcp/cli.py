@@ -428,17 +428,47 @@ def known_clients() -> list[Client]:
         vscode = support / "Code" / "User" / "mcp.json"
     else:
         vscode = home / ".config" / "Code" / "User" / "mcp.json"
-    out.append(Client("codex", "Codex", home / ".codex" / "config.toml", "mcp_servers"))
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
+    codex_dir = Path(codex_home).expanduser() if codex_home else home / ".codex"
+    out.append(Client("codex", "Codex", codex_dir / "config.toml", "mcp_servers"))
     out.append(Client("cursor", "Cursor", home / ".cursor" / "mcp.json", "mcpServers"))
     out.append(Client("vscode", "VS Code", vscode, "servers"))
     return out
 
 
-def _entry(command: str, args: list[str], client: str) -> dict[str, Any]:
-    entry: dict[str, Any] = {"command": command, "args": args}
+def _entry(command: str, args: list[str], client: str,
+           env: dict[str, str] | None = None,
+           existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the ``flmcp`` client entry, keeping what the user already configured.
+
+    Only the installer-owned fields (``command``, ``args``, ``type`` for VS Code and
+    the explicit ``env`` keys) are overwritten. User ``env`` values such as
+    ``FLMCP_USER_DATA_DIR`` or ``FLMCP_TOOLSETS``, and unrelated keys, survive.
+    """
+    entry: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    entry["command"] = command
+    entry["args"] = args
     if client == "vscode":
-        entry = {"type": "stdio", **entry}
+        entry = {"type": "stdio", **{k: v for k, v in entry.items() if k != "type"}}
+    merged: dict[str, Any] = {}
+    old_env = entry.get("env")
+    if isinstance(old_env, dict):
+        merged.update(old_env)
+    if env:
+        merged.update(env)
+    if merged:
+        entry["env"] = merged
+    else:
+        entry.pop("env", None)
     return entry
+
+
+def _port_env(port: str | None) -> dict[str, str]:
+    """The ``env`` a client needs so the server wakes FL on a non-default MIDI port."""
+    name = (port or "").strip()
+    if not name or name == DEFAULT_MIDI_PORT:
+        return {}
+    return {"FLMCP_MIDI_PORT": name}
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -458,7 +488,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def write_client_config(client: Client, command: str, args: list[str]) -> str:
+def write_client_config(client: Client, command: str, args: list[str],
+                        env: dict[str, str] | None = None) -> str:
     if client.key == "codex":
         from .codex_config import update
         return update(client.path, command, args)
@@ -482,9 +513,14 @@ def write_client_config(client: Client, command: str, args: list[str]) -> str:
         data[client.root] = servers
     elif not isinstance(servers, dict):
         return f"{client.label}: {client.path} '{client.root}' is not a JSON object - skipped"
+    existing = servers.get(SERVER_NAME)
+    if not isinstance(existing, dict):
+        existing = None
     for legacy in LEGACY_SERVER_NAMES:
-        servers.pop(legacy, None)
-    servers[SERVER_NAME] = _entry(command, args, client.key)
+        old = servers.pop(legacy, None)
+        if existing is None and isinstance(old, dict) and isinstance(old.get("env"), dict):
+            existing = {"env": old["env"]}
+    servers[SERVER_NAME] = _entry(command, args, client.key, env, existing)
     _atomic_write_text(client.path, json.dumps(data, indent=2) + "\n")
     return f"{client.label}: registered in {client.path}"
 
@@ -509,13 +545,29 @@ def remove_client_config(client: Client) -> str | None:
     return f"{client.label}: removed {', '.join(removed)}"
 
 
-def register_claude_code(command: str, args: list[str]) -> str:
+def _claude_code_existing_env() -> dict[str, str]:
+    """User-scope ``env`` of an already registered flmcp entry (``~/.claude.json``)."""
+    try:
+        data = json.loads((Path.home() / ".claude.json").read_text("utf-8-sig"))
+        env = data["mcpServers"][SERVER_NAME]["env"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(env, dict):
+        return {}
+    return {str(k): str(v) for k, v in env.items() if isinstance(v, (str, int, float))}
+
+
+def register_claude_code(command: str, args: list[str], env: dict[str, str] | None = None) -> str:
     claude = shutil.which("claude")
     if not claude:
         return "Claude Code: `claude` CLI not found - skipped"
+    merged_env = {**_claude_code_existing_env(), **(env or {})}
     subprocess.run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME],
                    capture_output=True, text=True)
-    res = subprocess.run([claude, "mcp", "add", "--scope", "user", SERVER_NAME, "--", command, *args],
+    env_flags: list[str] = []
+    for key, value in merged_env.items():
+        env_flags += ["-e", f"{key}={value}"]
+    res = subprocess.run([claude, "mcp", "add", "--scope", "user", *env_flags, SERVER_NAME, "--", command, *args],
                          capture_output=True, text=True)
     if res.returncode == 0:
         return "Claude Code: registered (user scope)"
@@ -652,16 +704,31 @@ def cmd_install(a: argparse.Namespace) -> int:
     if not a.no_clients:
         print("\nMCP clients")
         command, args = server_command(a.command)
+        client_env = _port_env(a.port)
         targets = set(a.client or ["claude-desktop", "claude-code", "cursor", "vscode", "codex"])
         for client in known_clients():
             if client.key in targets and (client.path.parent.exists() or a.client):
-                message = write_client_config(client, command, args)
+                try:
+                    message = write_client_config(client, command, args, client_env)
+                except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+                    _warn(f"{client.label}: skipped {client.path} ({type(exc).__name__}: {exc}); "
+                          "left untouched")
+                    continue
                 if "registered" in message:
                     _ok(message)
                 else:
                     _warn(message)
         if "claude-code" in targets:
-            _info(register_claude_code(command, args))
+            _info(register_claude_code(command, args, client_env))
+        if client_env:
+            _info(f"Custom MIDI port: clients got FLMCP_MIDI_PORT={client_env['FLMCP_MIDI_PORT']!r}. "
+                  "Codex's config.toml is not given env; add it under [mcp_servers.flmcp.env] if you use it.")
+    else:
+        port_env = _port_env(a.port)
+        if port_env:
+            print("\nMCP clients skipped (--no-clients). Add this to your client's flmcp entry:")
+            for key, value in port_env.items():
+                print(f"  env: {key}={value}")
 
     if getattr(a, "index_patches", False):
         print("\nPatch Mine")
@@ -1205,7 +1272,12 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
             _ok(f"removed {p}")
     if not a.keep_clients:
         for client in known_clients():
-            msg = remove_client_config(client)
+            try:
+                msg = remove_client_config(client)
+            except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+                _warn(f"{client.label}: skipped {client.path} ({type(exc).__name__}: {exc}); "
+                      "left untouched")
+                continue
             if msg:
                 _ok(msg)
         claude = shutil.which("claude")

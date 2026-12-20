@@ -659,8 +659,59 @@ _CHORD_AUDIO_CONTEXT_TERMS = frozenset({
     "recording", "extract", "transcribe", "detect",
 })
 
+def _as_name_list(value: Any) -> list[str] | None:
+    """Accept one name, a comma-separated string or a list for `enable` / `disable`."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [part.strip() for part in re.split(r"[,\s]+", value) if part.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value]
+    raise ValueError(f"expected a tool group name or a list of names, got {type(value).__name__}")
+
+
+def _accept_single_toolset_names(mcp: Any) -> None:
+    """Let `fl_enable_toolsets(enable="mixer")` through argument validation.
+
+    The tool is typed `list[str]`, so a bare string would be rejected with a pydantic
+    error and a docs URL. Turn plain (non-JSON) strings into lists before validation.
+    """
+    try:
+        tool = mcp._tool_manager.get_tool("fl_enable_toolsets")
+        meta = tool.fn_metadata
+        original = meta.pre_parse_json
+    except Exception:
+        log.debug("could not relax fl_enable_toolsets argument validation", exc_info=True)
+        return
+
+    def pre_parse(data: dict[str, Any]) -> dict[str, Any]:
+        data = dict(data)
+        for key in ("enable", "disable"):
+            value = data.get(key)
+            if isinstance(value, str) and not value.lstrip().startswith("["):
+                data[key] = _as_name_list(value)
+        return original(data)
+
+    try:
+        object.__setattr__(meta, "pre_parse_json", pre_parse)
+    except Exception:
+        log.debug("could not relax fl_enable_toolsets argument validation", exc_info=True)
+
+
 # Curated intent boosts: word-boundary triggers -> boosted canonical tools.
 _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
+    (
+        ("place a clip", "clip in playlist", "clip in the playlist", "put a clip", "clip on the playlist"),
+        {"project_flp_arrange": 26.0, "project_flp_build": 8.0},
+    ),
+    (
+        ("loudness of my", "loudness of the", "how loud is", "how loud"),
+        {"audio_loudness_report": 30.0},
+    ),
+    (
+        ("louder", "make it louder", "turn up"),
+        {"mixer_set_volume_db": 30.0, "mixer_gain_stage": 28.0},
+    ),
     (
         ("duck", "pump", "sidechain"),
         {"mixer_setup_sidechain": 17.0, "mixer_auto_unmask": 12.0, "mixer_converge_mix": 9.0},
@@ -2111,10 +2162,12 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         return target_tools, want_compact, target_routers
 
     def manage_toolsets(
-        enable: list[str] | None = None,
-        disable: list[str] | None = None,
+        enable: list[str] | str | None = None,
+        disable: list[str] | str | None = None,
     ) -> dict[str, Any]:
         nonlocal compact_routers
+        enable = _as_name_list(enable)
+        disable = _as_name_list(disable)
         if not enable and not disable:
             raise ValueError("Specify at least one entry in `enable` or `disable`")
 
@@ -2226,6 +2279,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
 
     for name in enabled_set:
         _enrich_flat_tool_schema(name)
+    _accept_single_toolset_names(mcp)
 
     if "compact" in requested:
         compact_routers.extend(
