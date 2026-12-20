@@ -285,16 +285,108 @@ def detect_melodic_gaps(notes: list[dict[str, Any]], num_bars: int) -> list[dict
     return gaps
 
 
+def _exact_complement_gaps(
+    notes: list[dict[str, Any]],
+    num_bars: int,
+    *,
+    margin: float = 0.015625,
+    min_gap: float = 0.125,
+) -> list[dict[str, float]]:
+    """Compute exact continuous silent windows inside `[0, num_bars]` with zero overlap against `notes`."""
+    if num_bars <= 0:
+        return []
+    if not notes:
+        return [{"start_bar": 0.0, "length_bars": float(num_bars)}]
+
+    src_end = max(n["time_bars"] + n["duration_bars"] for n in notes)
+    src_bars = max(1, int(math.ceil(src_end)))
+    raw_intervals: list[tuple[float, float]] = []
+    reps = (num_bars + src_bars - 1) // src_bars
+    for rep in range(reps):
+        off = float(rep * src_bars)
+        for n in notes:
+            s = n["time_bars"] + off
+            e = s + n["duration_bars"]
+            if s >= num_bars:
+                continue
+            raw_intervals.append((max(0.0, s), min(float(num_bars), e)))
+
+    raw_intervals.sort()
+    merged: list[tuple[float, float]] = []
+    for s, e in raw_intervals:
+        if not merged or s > merged[-1][1] + 1e-6:
+            merged.append((s, e))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+
+    gaps: list[dict[str, float]] = []
+    cursor = 0.0
+    for s, e in merged:
+        g0 = cursor + (margin if cursor > 1e-6 else 0.0)
+        g1 = s - margin
+        if g1 - g0 >= min_gap:
+            gaps.append({"start_bar": round(g0, 5), "length_bars": round(g1 - g0, 5)})
+        cursor = max(cursor, e)
+    if cursor < float(num_bars):
+        g0 = cursor + (margin if cursor > 1e-6 else 0.0)
+        g1 = float(num_bars)
+        if g1 - g0 >= min_gap:
+            gaps.append({"start_bar": round(g0, 5), "length_bars": round(g1 - g0, 5)})
+    return gaps
+
+
+def _prioritize_chord_pcs(ch: dict[str, Any], max_voices: int = 4) -> list[int]:
+    """Select chord pitch classes in harmonic importance order: [root, 3rd, 7th, 5th, 9th/extensions]."""
+    root_pc = int(ch.get("root_pc", 0)) % 12
+    unique_pcs = list(dict.fromkeys(int(pc) % 12 for pc in (ch.get("pcs") or [])))
+    if not unique_pcs:
+        return []
+    intervals = {(pc - root_pc) % 12 for pc in unique_pcs}
+    has_third = (3 in intervals) or (4 in intervals)
+
+    def _importance(pc: int) -> tuple[int, int]:
+        iv = (pc - root_pc) % 12
+        if iv == 0:
+            return (0, 0)  # Root (always kept!)
+        if iv in (3, 4):
+            return (1, iv)  # Minor / major 3rd (always kept!)
+        if not has_third and iv in (5, 2):
+            return (1, iv)  # sus4 / sus2 replaces 3rd
+        if iv in (10, 11):
+            return (2, iv)  # 7th
+        if iv in (7, 6, 8):
+            return (3, iv)  # 5th (perfect, b5, #5)
+        if iv == 9:
+            return (4, iv)  # 6th / dim7 / 13th
+        return (5, iv)      # 9th / 11th / alterations
+
+    ranked = sorted(unique_pcs, key=_importance)
+    return ranked[: max(1, max_voices)]
+
+
 def analyze_musical_context(
     notes: list[dict[str, Any]],
     *,
     bars: int | None = None,
     ppq: int = 96,
     beats_per_bar: float = 4.0,
+    lead_notes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Analyze existing Piano Roll notes into key, bar chords, melodic gaps, pitch range, and groove."""
+    """Analyze existing Piano Roll notes into key, bar chords, melodic gaps, pitch range, and groove.
+
+    When `lead_notes` is supplied alongside chord `notes`, key and bar-by-bar harmony are
+    analyzed from `notes` while `melodic_gaps` and `pitch_range` are derived from `lead_notes`
+    so countermelodies harmonize with chords without colliding with the vocal/lead.
+    """
     norm = normalize_notes(notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
+    norm_lead = (
+        normalize_notes(lead_notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
+        if lead_notes is not None
+        else None
+    )
     max_end = max((n["time_bars"] + n["duration_bars"] for n in norm), default=4.0)
+    if norm_lead:
+        max_end = max(max_end, max(n["time_bars"] + n["duration_bars"] for n in norm_lead))
     if bars is not None:
         if isinstance(bars, bool) or int(bars) < 1 or int(bars) > 512:
             raise ValueError("bars must be between 1 and 512")
@@ -304,9 +396,11 @@ def analyze_musical_context(
     key_info = infer_key(norm)
     chords = detect_bar_chords(norm, num_bars, key_info)
     groove = extract_groove(norm)
-    gaps = detect_melodic_gaps(norm, num_bars)
-    pitches = [n["midi"] for n in norm]
-    return {
+
+    gap_source = norm_lead if norm_lead is not None else norm
+    gaps = detect_melodic_gaps(gap_source, num_bars)
+    pitches = [n["midi"] for n in (norm_lead if norm_lead else norm)]
+    out: dict[str, Any] = {
         "ok": True,
         "note_count": len(norm),
         "bars": num_bars,
@@ -322,6 +416,9 @@ def analyze_musical_context(
         "melodic_gaps": gaps,
         "groove": groove,
     }
+    if norm_lead is not None:
+        out["lead_notes"] = norm_lead
+    return out
 
 
 def _nearest_scale_midi(target: int, scale_pcs: set[int]) -> int:
@@ -338,10 +435,12 @@ def compose_companion(
     role: str,
     kick_notes: list[dict[str, Any]] | None = None,
     drum_notes: list[dict[str, Any]] | None = None,
+    lead_notes: list[dict[str, Any]] | None = None,
     bars: int | None = None,
     include_slides: bool = True,
     density: float = 0.65,
     seed: int = 42,
+    style: str = "trap",
 ) -> dict[str, Any]:
     """Generate a context-aware musical companion part (`bass_locked`, `countermelody`, `harmony_pad`, `drum_variation`)."""
     rng = random.Random(seed)
@@ -362,6 +461,7 @@ def compose_companion(
     scale_pcs = {(root_pc + iv) % 12 for iv in _SCALE_INTERVALS.get(scale_name, _SCALE_INTERVALS["minor"])}
     groove = context.get("groove") or {}
     offsets = groove.get("offsets_bars") or [0.0] * 16
+    eff_style = str(style or "trap").strip().lower()
 
     def _chord_for_bar(b: int) -> dict[str, Any]:
         return chords[b % len(chords)]
@@ -369,6 +469,12 @@ def compose_companion(
     def _nudge(t_bar: float) -> float:
         slot = int(round((t_bar % 1.0) * 16.0)) % 16
         return max(0.0, round(t_bar + offsets[slot] * 0.5, 5))
+
+    def _bass_root_midi(ch: dict[str, Any]) -> int:
+        m = 24 + int(ch["root_pc"])
+        if m < 28:
+            m += 12
+        return m
 
     generated: list[dict[str, Any]] = []
 
@@ -395,42 +501,91 @@ def compose_companion(
                 hit_times.extend([b + 0.0, b + 0.375, b + 0.625, b + 0.875])
 
         hit_times = sorted({round(t, 4) for t in hit_times if 0.0 <= t < num_bars})
+
+        # Pre-select slide-eligible hit indices per bar so late trap/drill kicks (0.8125 / 0.875)
+        # ALWAYS produce >= 1 musical slide per 2 bars (never gated out by gap >= 0.25!).
+        slide_indices: set[int] = set()
+        if include_slides and hit_times:
+            by_bar_indices: dict[int, list[int]] = {}
+            for idx, t in enumerate(hit_times):
+                by_bar_indices.setdefault(int(t), []).append(idx)
+            for bar_i, idxs in sorted(by_bar_indices.items()):
+                last_idx = idxs[-1]
+                next_t = hit_times[last_idx + 1] if last_idx + 1 < len(hit_times) else float(num_bars)
+                last_gap = next_t - hit_times[last_idx]
+                if last_gap >= 0.09375:
+                    slide_indices.add(last_idx)
+                else:
+                    # Fallback to longest gap inside the bar if final kick sits right on the barline
+                    best_i = max(
+                        idxs,
+                        key=lambda i: (hit_times[i + 1] if i + 1 < len(hit_times) else float(num_bars)) - hit_times[i],
+                    )
+                    best_gap = (hit_times[best_i + 1] if best_i + 1 < len(hit_times) else float(num_bars)) - hit_times[best_i]
+                    if best_gap >= 0.09375:
+                        slide_indices.add(best_i)
+                # UK Drill adds an extra mid-bar glide on roomy hits for signature bounce!
+                if eff_style == "uk_drill":
+                    for i in idxs[:-1]:
+                        g = hit_times[i + 1] - hit_times[i]
+                        if g >= 0.25:
+                            slide_indices.add(i)
+                            break
+
         for idx, t in enumerate(hit_times):
             bar_i = int(t)
             ch = _chord_for_bar(bar_i)
-            # Place root cleanly in sub/bass sweet spot (E1=28 .. D#2=39).
-            bass_midi = 24 + int(ch["root_pc"])
-            if bass_midi < 28:
-                bass_midi += 12
+            bass_midi = _bass_root_midi(ch)
             next_t = hit_times[idx + 1] if idx + 1 < len(hit_times) else float(num_bars)
-            want_slide = (
-                include_slides
-                and (idx + 1 == len(hit_times) or int(next_t) > bar_i)
-                and (next_t - t) >= 0.25
-            )
-            # Extend carrier to cover the slide window so FL Studio's native slide note actually glides!
-            carrier_dur = (
-                max(0.25, (next_t - t) * 0.98)
-                if want_slide
-                else max(0.09375, min(0.75, (next_t - t) * 0.92))
-            )
-            vel = 0.92 if (t % 1.0) < 0.05 else round(rng.uniform(0.76, 0.88), 3)
+            gap = max(0.0625, next_t - t)
+            want_slide = idx in slide_indices
+            is_bar_end = (idx + 1 == len(hit_times)) or (int(next_t) > bar_i)
+
             carrier_start = _nudge(t)
+            # Keep carrier end strictly before next hit so notes don't overlap the next onset
+            max_span = max(0.0625, (next_t - carrier_start) * 0.96) if next_t > carrier_start else gap * 0.94
+            carrier_dur = (
+                max(0.09, min(0.75, max_span))
+                if want_slide
+                else max(0.0625, min(0.75, max_span * 0.94))
+            )
+            carrier_midi = bass_midi
+            if want_slide and eff_style == "uk_drill" and is_bar_end and bar_i % 2 == 1:
+                # UK Drill downward drop glide: start high octave and drop smoothly to next root!
+                carrier_midi = min(56, bass_midi + 12)
+
+            vel = 0.92 if (t % 1.0) < 0.05 else round(rng.uniform(0.76, 0.88), 3)
             carrier_end = carrier_start + carrier_dur
             generated.append({
-                "midi": bass_midi,
+                "midi": carrier_midi,
                 "time_bars": carrier_start,
                 "duration_bars": round(carrier_dur, 4),
                 "velocity": vel,
             })
-            # Place FL Studio native slide strictly inside [carrier_start, carrier_end] so it overlaps the carrier.
+
+            # Place FL Studio native slide strictly inside [carrier_start, carrier_end] so FL glides!
             if want_slide:
                 next_ch = _chord_for_bar((bar_i + 1) % num_bars)
-                slide_target = bass_midi + 12 if next_ch["root_pc"] == ch["root_pc"] else bass_midi + 7
-                slide_start = max(carrier_start + 0.0625, carrier_end - 0.125)
-                if slide_start < carrier_end - 0.03:
+                next_bass = _bass_root_midi(next_ch)
+                if eff_style == "uk_drill":
+                    if is_bar_end and bar_i % 2 == 1:
+                        slide_target = next_bass  # downward drop into next bar's root
+                    elif not is_bar_end:
+                        slide_target = min(60, bass_midi + 12)  # mid-bar octave jump glide
+                    else:
+                        slide_target = min(60, next_bass + 7 if next_bass != bass_midi else bass_midi + 7)
+                else:
+                    # Target next bar's chord root or fifth (or +12 octave when root repeats)
+                    if next_bass != bass_midi:
+                        slide_target = next_bass if (bar_i % 2 == 0) else min(60, next_bass + 7)
+                    else:
+                        slide_target = min(60, bass_midi + (12 if bar_i % 2 == 0 else 7))
+
+                slide_dur = min(0.11, max(0.03125, carrier_dur * 0.45))
+                slide_start = max(carrier_start + 0.015625, carrier_end - slide_dur)
+                if slide_start < carrier_end - 0.015:
                     generated.append({
-                        "midi": min(60, slide_target),
+                        "midi": max(24, min(60, slide_target)),
                         "time_bars": round(slide_start, 5),
                         "duration_bars": round(carrier_end - slide_start, 4),
                         "velocity": 0.82,
@@ -438,40 +593,63 @@ def compose_companion(
                     })
 
     elif role == "countermelody":
-        med = (context.get("pitch_range") or {}).get("median_midi")
-        # Sit comfortably in a complementary octave band (avoid colliding with lead median).
-        center = 72 if (med is None or med < 66) else 60
-        raw_gaps = context.get("melodic_gaps") or []
-        ctx_bars = max(1, int(context.get("bars") or 4))
-        if not raw_gaps:
-            gaps = [{"start_bar": b + 0.5, "length_bars": 0.5} for b in range(num_bars)]
-        else:
-            # Tile/wrap context melodic gaps when requested `num_bars` exceeds analyzed `ctx_bars`.
-            gaps = []
-            for rep in range((num_bars + ctx_bars - 1) // ctx_bars):
-                bar_off = rep * ctx_bars
-                for g in raw_gaps:
-                    s = float(g["start_bar"]) + bar_off
-                    if s < num_bars:
-                        gaps.append({"start_bar": s, "length_bars": float(g["length_bars"])})
+        # Separate lead_notes (if supplied directly or stored in context) so chords drive harmony
+        # while the vocal/lead drives exact zero-overlap call-and-response gaps!
+        eff_lead_norm: list[dict[str, Any]] | None = None
+        if lead_notes is not None:
+            eff_lead_norm = normalize_notes(lead_notes, include_slides=False)
+        elif isinstance(context.get("lead_notes"), list):
+            eff_lead_norm = normalize_notes(context["lead_notes"], include_slides=False)
 
+        if eff_lead_norm is not None:
+            lead_pitches = [n["midi"] for n in eff_lead_norm]
+            med = sorted(lead_pitches)[len(lead_pitches) // 2] if lead_pitches else None
+            gaps = _exact_complement_gaps(eff_lead_norm, num_bars, margin=0.015625, min_gap=0.125)
+        else:
+            med = (context.get("pitch_range") or {}).get("median_midi")
+            raw_gaps = context.get("melodic_gaps") or []
+            ctx_bars = max(1, int(context.get("bars") or 4))
+            if not raw_gaps:
+                gaps = [{"start_bar": b + 0.5, "length_bars": 0.5} for b in range(num_bars)]
+            else:
+                gaps = []
+                for rep in range((num_bars + ctx_bars - 1) // ctx_bars):
+                    bar_off = rep * ctx_bars
+                    for g in raw_gaps:
+                        s = float(g["start_bar"]) + bar_off
+                        if s < num_bars:
+                            gaps.append({"start_bar": s, "length_bars": float(g["length_bars"])})
+
+        # Sit comfortably in a complementary octave band (avoid masking the lead median).
+        center = 74 if (med is None or med < 66) else 60
         prev_midi = _nearest_scale_midi(center, scale_pcs)
         for gap in gaps:
             g0 = float(gap["start_bar"])
             glen = float(gap["length_bars"])
-            if g0 >= num_bars:
+            if g0 >= num_bars or glen < 0.09:
                 continue
-            cursor = g0
             end = min(float(num_bars), g0 + glen)
+            # Snap phrase entry UP to the next musical 8th-note (or 16th-note) grid slot inside [g0, end]
+            # so countermelody sits cleanly in the groove & aligns strong beats with chord tones!
+            snapped_8 = math.ceil((g0 - 1e-6) / 0.125) * 0.125
+            snapped_16 = math.ceil((g0 - 1e-6) / 0.0625) * 0.0625
+            if snapped_8 <= end - 0.12:
+                cursor = snapped_8
+            elif snapped_16 <= end - 0.09:
+                cursor = snapped_16
+            else:
+                cursor = g0
+            first_in_gap = True
             while cursor < end - 0.06:
                 bar_i = int(cursor)
                 ch = _chord_for_bar(bar_i)
                 chord_pcs = set(ch["pcs"])
                 step_dur = rng.choice([0.125, 0.125, 0.25]) if density >= 0.5 else rng.choice([0.25, 0.375])
                 step_dur = min(step_dur, end - cursor)
-                on_strong = abs((cursor % 0.25)) < 0.02
-                target_pcs = chord_pcs if on_strong else scale_pcs
-                # Prefer smooth voice leading within +/- 5 semitones around prev_midi & center.
+                beat_frac = cursor % 0.25
+                on_strong = first_in_gap or beat_frac < 0.03 or abs(beat_frac - 0.25) < 0.03
+                target_pcs = chord_pcs if on_strong else (chord_pcs | scale_pcs)
+                # Prefer smooth voice leading within +/- 9 semitones around center.
                 cands = [
                     m for m in range(max(48, center - 9), min(92, center + 10))
                     if (m % 12) in target_pcs
@@ -480,23 +658,32 @@ def compose_companion(
                     cands = [prev_midi]
                 cands.sort(key=lambda m: (abs(m - prev_midi) + 0.25 * abs(m - center), rng.random()))
                 pick = cands[0] if len(cands) == 1 else rng.choice(cands[: min(3, len(cands))])
-                generated.append({
-                    "midi": pick,
-                    "time_bars": _nudge(cursor),
-                    "duration_bars": round(step_dur * 0.9, 4),
-                    "velocity": round(rng.uniform(0.62, 0.78), 3),
-                })
+
+                # Clamp strictly inside [g0, end] so countermelody NEVER overlaps lead/vocal notes!
+                note_start = max(g0, min(end - 0.03125, _nudge(cursor)))
+                note_dur = min(step_dur * 0.88, max(0.03125, (end - note_start) - 0.004))
+                if note_start + note_dur <= end + 1e-6 and note_dur >= 0.03125:
+                    generated.append({
+                        "midi": pick,
+                        "time_bars": round(note_start, 5),
+                        "duration_bars": round(note_dur, 4),
+                        "velocity": round(rng.uniform(0.64, 0.78), 3),
+                    })
                 prev_midi = pick
+                first_in_gap = False
                 cursor += step_dur
 
     elif role == "harmony_pad":
         prev_voicing: list[int] | None = None
         for b in range(num_bars):
             ch = _chord_for_bar(b)
-            pcs = list(ch["pcs"])[:4]
-            if not pcs:
+            # Prioritize chord tones in harmonic importance order [root, 3rd, 7th, 5th, 9th/extensions]
+            # so roots and thirds are NEVER deleted on 7th/9th chords!
+            selected_pcs = _prioritize_chord_pcs(ch, max_voices=4)
+            if not selected_pcs:
                 continue
-            # Generate candidate closed voicings centered near MIDI 60..72 and pick minimum movement.
+            # Sort selected PCs circularly before rotating inversions for compact close voice-leading.
+            pcs = sorted(selected_pcs)
             best_voicing: list[int] | None = None
             best_cost = 1e9
             for base_oct in (48, 60):
@@ -541,6 +728,16 @@ def compose_companion(
         pitches = sorted({n["midi"] for n in src_drums})
         snare_midi = 38 if 38 in pitches else (40 if 40 in pitches else (pitches[1] if len(pitches) > 1 else pitches[0]))
         hat_midi = 42 if 42 in pitches else (44 if 44 in pitches else pitches[-1])
+        non_hat_pitches = {p for p in pitches if p != hat_midi} | {36, 38, 39}
+
+        def _drop_hat_pitch(step_i: int) -> int:
+            if step_i <= 0:
+                return hat_midi
+            offsets_drop = (0, -2, -4, -5) if hat_midi >= 48 else (0, -1, -2, -5)
+            cand = max(24, hat_midi + offsets_drop[min(step_i, len(offsets_drop) - 1)])
+            while cand in non_hat_pitches and cand > 24:
+                cand -= 1
+            return cand
 
         for b in range(num_bars):
             src_b = b % src_bars
@@ -549,11 +746,13 @@ def compose_companion(
             for n in src_drums:
                 if src_b <= n["time_bars"] < src_b + 1.0:
                     local_t = n["time_bars"] - src_b
-                    # Leave last beat open on turnaround bars for transition fill.
-                    if is_turnaround and local_t >= 0.75 and n["midi"] != hat_midi:
+                    # Leave last beat open on turnaround bars for dynamic snare build fill.
+                    if is_turnaround and local_t >= 0.75:
                         continue
-                    # Avoid duplicating hats inside the 32nd-note roll window.
-                    if has_hat_roll and n["midi"] == hat_midi and local_t >= 0.87:
+                    # Avoid duplicating hats inside the 1/24 triplet or 1/32 roll windows.
+                    if has_hat_roll and n["midi"] == hat_midi and (
+                        (0.62 <= local_t < 0.75) or (not is_turnaround and local_t >= 0.87)
+                    ):
                         continue
                     vel_jitter = rng.uniform(-0.06, 0.06)
                     generated.append({
@@ -570,23 +769,42 @@ def compose_companion(
                     "duration_bars": 0.0625,
                     "velocity": round(rng.uniform(0.28, 0.42), 3),
                 })
-            # 32nd-note hi-hat roll at end of even bars.
+            # Genuine 1/24 triplet pitch-dropping hi-hat roll at beat 3.5 (0.625) on even bars!
             if has_hat_roll:
-                for sub in range(4):
+                triplet_step = 1.0 / 24.0
+                for sub in range(3):
                     generated.append({
-                        "midi": hat_midi,
-                        "time_bars": round(b + 0.875 + sub * 0.03125, 5),
-                        "duration_bars": 0.03125,
-                        "velocity": round(0.45 + sub * 0.12, 3),
+                        "midi": _drop_hat_pitch(sub),
+                        "time_bars": round(b + 0.625 + sub * triplet_step, 5),
+                        "duration_bars": round(triplet_step * 0.92, 5),
+                        "velocity": round(0.46 + sub * 0.18, 3),
                     })
-            # Bar-4 / Bar-8 snare crescendo transition fill.
+                # Additional 1/32 pitch-dropping hat roll on non-turnaround even bars at 0.875.
+                if not is_turnaround:
+                    for sub in range(4):
+                        pitch = hat_midi if sub < 2 else _drop_hat_pitch(sub - 1)
+                        generated.append({
+                            "midi": pitch,
+                            "time_bars": round(b + 0.875 + sub * 0.03125, 5),
+                            "duration_bars": 0.03125,
+                            "velocity": round(0.44 + sub * 0.14, 3),
+                        })
+            # Dynamic accelerating Bar-4 / Bar-8 snare build fill (16ths -> 32nds crescendo!).
             if is_turnaround:
-                for step_i, sub_off in enumerate((0.75, 0.8125, 0.875, 0.9375)):
+                fill_steps = (
+                    (0.75,    0.0625,  0.50),
+                    (0.8125,  0.0625,  0.64),
+                    (0.875,   0.03125, 0.72),
+                    (0.90625, 0.03125, 0.80),
+                    (0.9375,  0.03125, 0.89),
+                    (0.96875, 0.03125, 0.98),
+                )
+                for sub_off, sub_dur, sub_vel in fill_steps:
                     generated.append({
                         "midi": snare_midi,
                         "time_bars": round(b + sub_off, 5),
-                        "duration_bars": 0.0625,
-                        "velocity": round(0.55 + step_i * 0.13, 3),
+                        "duration_bars": sub_dur,
+                        "velocity": sub_vel,
                     })
     else:
         raise ValueError(
