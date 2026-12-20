@@ -1657,6 +1657,7 @@ def _build_fresh_flp_bytes(
     time_sig_num: int | None = None,
     time_sig_den: int | None = None,
     auto_graft_factory: bool = True,
+    spare_mixer_inserts: int = 0,
     warnings_out: list[str] | None = None,
 ) -> bytes:
     """Compile a valid standalone FL Studio 26 `.flp` binary from scratch.
@@ -1710,7 +1711,8 @@ def _build_fresh_flp_bytes(
     for idx in (*mixer_map, *mixer_params):
         if idx > used_insert:
             used_insert = idx
-    if used_insert > 125:
+    spare_inserts = max(0, int(spare_mixer_inserts))
+    if used_insert + spare_inserts > 125:
         dynamic = True
 
     target_version = default_target_version(dynamic=dynamic)
@@ -1856,9 +1858,9 @@ def _build_fresh_flp_bytes(
     body.extend(enc(31, 0))
     body.extend(enc(38, 1))
 
-    # 5. Mixer track definitions (Master + inserts + Current, with >= 8 spare bus inserts).
+    # 5. Mixer track definitions (Master + inserts + Current; optional spare bus headroom).
     insert_ceiling = 500 if dynamic else 125
-    max_insert = max(16, min(insert_ceiling, used_insert + 8))
+    max_insert = max(16, min(insert_ceiling, used_insert + spare_inserts))
     total_mixer = max_insert + 2  # Master (0) + inserts (1..max_insert) + Current (max_insert + 1)
     body.extend(enc(103, total_mixer))
     for idx in range(total_mixer):
@@ -2246,6 +2248,7 @@ def build_flp(
     time_sig_den: int | None = None,
     replace_patterns: list[dict[str, Any]] | None = None,
     auto_graft_factory: bool = True,
+    spare_mixer_inserts: int = 0,
 ) -> dict[str, Any]:
     """Build a new `.flp` from scratch or enrich an existing `.flp` copy-on-write.
 
@@ -2373,6 +2376,7 @@ def build_flp(
             time_sig_num=ts_num,
             time_sig_den=ts_den,
             auto_graft_factory=auto_graft_factory,
+            spare_mixer_inserts=spare_mixer_inserts,
             warnings_out=build_warnings,
         )
 
@@ -3677,12 +3681,15 @@ def prepare_add_automation_args(
     try:
         src = Path(source_path).expanduser()
         if src.is_file():
+            if src.stat().st_size > flp_parser._MAX_BYTES:
+                raise ValueError("source_path exceeds the 256 MiB FLP limit")
             raw = src.read_bytes()
     except OSError:
         raw = None
 
+    valid_flp = raw is not None and len(raw) >= 22 and raw[:4] == b"FLhd"
     if beats_per_bar is None:
-        eff_bpb = derive_beats_per_bar(flp_parser._inspect(raw)) if raw is not None else 4.0
+        eff_bpb = derive_beats_per_bar(flp_parser._inspect(raw)) if valid_flp else 4.0
     else:
         if isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float)):
             raise ValueError(f"beats_per_bar must be a number, got {beats_per_bar!r}")
@@ -3690,7 +3697,7 @@ def prepare_add_automation_args(
         if not math.isfinite(eff_bpb) or not 0.25 <= eff_bpb <= 32.0:
             raise ValueError(f"beats_per_bar must be between 0.25 and 32, got {beats_per_bar!r}")
 
-    scale = fl_clock_scale(raw) if raw is not None else 1.0
+    scale = fl_clock_scale(raw) if valid_flp else 1.0
     fl_bpb = eff_bpb * scale
 
     if curve_preset is not None and points is None:

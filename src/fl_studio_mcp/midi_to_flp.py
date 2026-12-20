@@ -1274,6 +1274,7 @@ def compile_midi_to_flp(
         overwrite=overwrite,
         dry_run=dry_run,
         auto_graft_factory=False,
+        spare_mixer_inserts=8,
     )
 
     return {

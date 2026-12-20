@@ -209,156 +209,8 @@ def _stem_stats(arr: Any) -> dict[str, float]:
     }
 
 
-def _extract_sub_kick_transients(bass: Any, perc: Any, sr: int) -> Any:
-    """Isolate sub-120 Hz impulsive kick attacks leaking into the HPSS harmonic bass layer.
-
-    STFT HPSS uses a 17-bin vertical median (~180–365 Hz wide), which attenuates narrow-band
-    50 Hz kick fundamentals and lets >50% of kick energy bleed into `bass`. This pass detects
-    impulsive sub-120 Hz attacks (rapid rise + short decay, or rise above a sustained bass floor
-    coincident with a percussive transient) and builds a smooth energy-conserving transfer mask
-    so kick attacks move back to `drums` while steady bass tones remain intact in `bass`.
-    """
-    import numpy as np
-    from scipy import signal
-
-    n_samples = bass.shape[0]
-    if n_samples < 512 or sr < 4000:
-        return np.zeros_like(bass, dtype=np.float32)
-
-    nyq = 0.5 * sr
-    sub_cut = min(120.0, nyq * 0.45)
-    sos_sub = signal.butter(4, sub_cut, btype="lowpass", fs=sr, output="sos")
-    padlen = min(27, max(0, n_samples - 1))
-    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        sub120 = signal.sosfiltfilt(sos_sub, bass, axis=0, padlen=padlen).astype(np.float64)
-    sub120[np.abs(sub120) < 1e-30] = 0.0
-
-    sub_mono = sub120.mean(axis=1)
-    perc_mono = perc[:n_samples].mean(axis=1).astype(np.float64)
-    if float(np.max(np.abs(sub_mono))) < 1e-5:
-        return np.zeros_like(bass, dtype=np.float32)
-
-    hop = max(1, int(round(0.005 * sr)))   # 5 ms hop
-    win = max(8, int(round(0.025 * sr)))   # 25 ms window (~1.25 cycles at 50 Hz, 2 cycles at 80 Hz)
-    n_frames = 1 + max(0, (n_samples - win) // hop)
-    if n_frames < 8:
-        return np.zeros_like(bass, dtype=np.float32)
-
-    def _frame_rms(sig: Any) -> Any:
-        cs = np.concatenate([[0.0], np.cumsum(sig * sig)])
-        starts = np.arange(n_frames) * hop
-        ends = np.minimum(n_samples, starts + win)
-        return np.sqrt(np.maximum(0.0, (cs[ends] - cs[starts]) / np.maximum(ends - starts, 1)))
-
-    e_sub = _frame_rms(sub_mono)
-    e_perc = _frame_rms(perc_mono)
-    global_sub_pk = float(np.max(e_sub))
-    if global_sub_pk < 1e-5:
-        return np.zeros_like(bass, dtype=np.float32)
-    global_perc_pk = float(np.max(e_perc))
-    med_perc = float(np.median(e_perc))
-
-    hop_sec = hop / float(sr)
-    refractory_frames = max(4, int(round(0.095 / hop_sec)))
-    mask = np.zeros(n_samples, dtype=np.float64)
-    last_kick = -refractory_frames
-
-    k = 0
-    while k < n_frames - 2:
-        # Look for a rising sub-120 Hz leading edge (or start-of-file burst at k=0).
-        if k > 0 and e_sub[k + 1] <= e_sub[k]:
-            k += 1
-            continue
-        if k - last_kick < refractory_frames:
-            k += 1
-            continue
-
-        pre_lo = max(0, k - 14)  # -70 ms
-        pre_hi = max(0, k - 3)   # -15 ms
-        pre_lvl = float(np.min(e_sub[pre_lo:pre_hi])) if pre_hi > pre_lo else (0.0 if k <= 2 else float(e_sub[0]))
-
-        pk_hi = min(n_frames, k + 9)  # +45 ms
-        rel_pk = int(np.argmax(e_sub[k:pk_hi]))
-        pk_idx = k + rel_pk
-        pk_lvl = float(e_sub[pk_idx])
-
-        if pk_lvl < 0.14 * global_sub_pk:
-            k += 1
-            continue
-        # Must actually surge above the pre-onset level.
-        if pk_lvl < max(1.55 * max(pre_lvl, 1e-6), pre_lvl + 0.14 * global_sub_pk):
-            k += 1
-            continue
-
-        # Measure post-attack tail at 150..290 ms after peak to separate impulsive kicks from held bass notes.
-        tail_lo = min(n_frames - 1, pk_idx + 30)
-        tail_hi = min(n_frames, pk_idx + 58)
-        if tail_hi > tail_lo + 1:
-            tail_lvl = float(np.median(e_sub[tail_lo:tail_hi]))
-        elif pk_idx + 6 < n_frames:
-            tail_lvl = float(np.min(e_sub[pk_idx + 6 : n_frames]))
-        else:
-            tail_lvl = pk_lvl
-
-        # Check concurrent percussive energy (kick click / pitch-sweep harmonics in HPSS perc layer).
-        p_lo = max(0, k - 3)
-        p_hi = min(n_frames, pk_idx + 4)
-        perc_burst = float(np.max(e_perc[p_lo:p_hi])) if p_hi > p_lo else 0.0
-        has_perc_click = (
-            global_perc_pk > 1e-5
-            and perc_burst >= max(2.0 * max(med_perc, 1e-6), 0.12 * global_perc_pk)
-        )
-
-        # Pure impulsive kick decays strongly within 150-290 ms; kick over sustained bass shows
-        # both a sub-120 Hz surge above the bass floor AND a concurrent percussive transient.
-        is_impulsive_decay = tail_lvl <= 0.58 * pk_lvl
-        is_layered_kick = (
-            has_perc_click
-            and tail_lvl <= 0.78 * pk_lvl
-            and (pk_lvl - pre_lvl) >= 0.16 * global_sub_pk
-        )
-        if not (is_impulsive_decay or is_layered_kick):
-            k += 1
-            continue
-
-        # Transfer only the kick's excess energy above any steady underlying bass floor.
-        floor_lvl = min(pre_lvl, tail_lvl)
-        if floor_lvl <= 0.15 * pk_lvl:
-            depth = 0.96
-        else:
-            depth = float(np.clip((pk_lvl - 0.85 * floor_lvl) / max(pk_lvl, 1e-9), 0.25, 0.92))
-
-        # Locate how long this kick burst rings before dropping back near floor (clamped to 120..260 ms).
-        decay_target = floor_lvl + 0.12 * max(0.0, pk_lvl - floor_lvl)
-        d_end = pk_idx + 1
-        max_decay_idx = min(n_frames - 1, pk_idx + 52)  # <= 260 ms
-        while d_end < max_decay_idx and e_sub[d_end] > decay_target:
-            d_end += 1
-        decay_sec = max(0.11, min(0.24, (d_end - k) * hop_sec))
-
-        t_on = k * hop_sec
-        s_pre = max(0, int(round((t_on - 0.008) * sr)))
-        s_on = max(s_pre + 1, int(round(t_on * sr)))
-        s_hold = min(n_samples, int(round((t_on + 0.55 * decay_sec) * sr)))
-        s_end = min(n_samples, int(round((t_on + decay_sec + 0.04) * sr)))
-
-        if s_on > s_pre:
-            ramp_up = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, s_on - s_pre))) * depth
-            mask[s_pre:s_on] = np.maximum(mask[s_pre:s_on], ramp_up)
-        if s_hold > s_on:
-            mask[s_on:s_hold] = np.maximum(mask[s_on:s_hold], depth)
-        if s_end > s_hold:
-            ramp_dn = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, s_end - s_hold))) * depth
-            mask[s_hold:s_end] = np.maximum(mask[s_hold:s_end], ramp_dn)
-
-        last_kick = k
-        k = max(k + 1, pk_idx + 4)
-
-    return (sub120 * mask[:, None]).astype(np.float32)
-
-
 def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
-    """Zero-model 4-stem DSP separator using STFT median HPSS + sub-120 Hz kick pass + Mid/Side vocal isolation + LR4 bass split."""
+    """Zero-model 4-stem DSP separator using STFT median HPSS + sub-160 Hz transient pass + Mid/Side vocal isolation + LR4 bass split."""
     import numpy as np
     import soundfile as sf
     from scipy import ndimage, signal
@@ -381,11 +233,19 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
     kernel = 17
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         for ch in range(2):
-            _f, _t, Z = signal.stft(work[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
+            freqs, _t, Z = signal.stft(work[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
             mag = np.abs(Z)
             # Median across time enhances harmonic lines; median across frequency enhances percussive transients.
             h_mag = ndimage.median_filter(mag, size=(1, min(kernel, max(1, mag.shape[1]))))
             p_mag = ndimage.median_filter(mag, size=(min(kernel, max(1, mag.shape[0])), 1))
+            # Sub-160 Hz kick body recovery: a 17-bin vertical median spans ~185-365 Hz and suppresses
+            # narrow-band 45-120 Hz kick fundamentals. Below 160 Hz, temporal excess `max(0, mag - h_mag)`
+            # isolates impulsive kick attacks cleanly from sustained basslines without phase/notch artifacts.
+            low_bins = freqs <= 160.0
+            if np.any(low_bins):
+                p_sub = np.maximum(0.0, mag[low_bins] - h_mag[low_bins]) * 1.75
+                p_mag = p_mag.copy()
+                p_mag[low_bins] = np.maximum(p_mag[low_bins], p_sub)
             denom = (h_mag * h_mag) + (p_mag * p_mag) + 1e-12
             h_mask = (h_mag * h_mag) / denom
             p_mask = (p_mag * p_mag) / denom
@@ -416,12 +276,6 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
         other_mid = mid - vox_mid
         other = np.stack([other_mid + side, other_mid - side], axis=1).astype(np.float32)
         drums = perc[:n_samples].astype(np.float32)
-
-        # 4. Sub-120 Hz percussive onset/transient pass: route 50 Hz kick attacks back to `drums`.
-        if n_samples >= 2048:
-            kick_sub = _extract_sub_kick_transients(bass, drums, sr)
-            bass = (bass - kick_sub).astype(np.float32)
-            drums = (drums + kick_sub).astype(np.float32)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stems_info: dict[str, dict[str, Any]] = {}

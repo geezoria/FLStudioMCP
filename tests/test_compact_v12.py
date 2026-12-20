@@ -556,7 +556,7 @@ def test_self_healing_validation_errors_sync_async_nested_and_unknown(monkeypatc
             msg1 = missing.content[0].text
             assert (
                 "Expected args for fl_flp(action='inspect_flp'): required=[path: str], "
-                "optional=[include_notes: bool=False, pattern_index: int=None]"
+                "optional=[include_notes: bool=False, pattern_index: int=None, include_clips: bool=False]"
             ) in msg1
 
             # 2) Sync tool wrong argument type

@@ -489,7 +489,7 @@ def test_orchestral_role_taxonomy_presets_headroom_buses_and_mixer_ceiling(
     )
     big_info = flp_parser.inspect_flp(big)
     assert big_info["fl_version"] == "26.2.0.5858"
-    assert len(big_info["mixer_tracks"]) >= 150  # 140 + 8 inserts + Master + Current
+    assert len(big_info["mixer_tracks"]) >= 142  # Master + 140 inserts (>125 legacy ceiling) + Current
 
 
 # ---------------------------------------------------------------------------

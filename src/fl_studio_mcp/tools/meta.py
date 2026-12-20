@@ -37,7 +37,7 @@ def _bridge_content_match() -> bool | None:
             return None
         dest = paths.bridge_dir() / cli.BRIDGE_SCRIPT
         if not dest.is_file():
-            return False
+            return None
         src_sha = cli._sha(src)
         dest_sha = cli._sha(dest)
         if src_sha is None or dest_sha is None:
