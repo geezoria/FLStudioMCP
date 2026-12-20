@@ -25,7 +25,7 @@ ALLOW_SETUP_WRITE_ENV = "FLMCP_ALLOW_SETUP_WRITE"
 
 _FALSY = frozenset({"0", "false", "no", "off"})
 _WIN_VERBATIM_DRIVE_RE = re.compile(r"^\\\\\?\\([A-Za-z]:\\)(.*)", re.DOTALL)
-_WIN_VERBATIM_UNC_RE = re.compile(r"^\\\\\?\\UNC\\(.*)", re.IGNORECASE | re.DOTALL)
+_WIN_VERBATIM_UNC_RE = re.compile(r"^(?:\\\\\?|\\\?\?)\\UNC\\(.*)", re.IGNORECASE | re.DOTALL)
 _WIN_ADMIN_DRIVE_SHARE_RE = re.compile(r"^([A-Za-z])\$$")
 _WIN_LOOPBACK_IPV4_RE = re.compile(r"^127(?:\.\d{1,3}){3}$")
 _WIN_IPV6_HOST_RE = re.compile(r"^\[?[0-9a-fA-F:]+\]?$")
@@ -49,11 +49,13 @@ def _strip_win_prefix(raw: str) -> str:
 
 
 def _is_win_device_namespace(raw: str) -> bool:
-    """True for Windows raw device namespaces (``\\\\.\\...``, ``\\\\?\\GLOBALROOT``, bare ``\\\\?\\C:``…)."""
+    """True for Windows raw/NT device namespaces (``\\\\.\\...``, ``\\??\\...``, ``\\\\?\\GLOBALROOT``, bare ``\\\\?\\C:``…)."""
     if sys.platform != "win32":
         return False
     norm = raw.replace("/", "\\")
     if norm.startswith("\\\\.\\") or norm == "\\\\.":
+        return True
+    if norm.startswith("\\??\\") or norm == "\\??":
         return True
     if norm.startswith("\\\\?\\") or norm == "\\\\?":
         return not (_WIN_VERBATIM_DRIVE_RE.match(norm) or _WIN_VERBATIM_UNC_RE.match(norm))

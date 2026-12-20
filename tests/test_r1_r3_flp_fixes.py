@@ -534,13 +534,14 @@ def test_r1_m2_midi_to_flp_respects_occupied_mixer_inserts_named_lanes_and_overf
     assert [c["mixer_track"] for c in res["channels"]] == [12, 13]
     assert [p["track"] for p in res["placements"]] == [8, 9]
 
-    # Overflow past insert 125: insert 124 is named -> voice 0 gets 125, voices 1 & 2 get mixer_track=None + warning!
+    # Overflow past real insert 125 (track 126 is hidden Current): insert 124 is named, insert 125 is free ->
+    # voice 0 gets 125, voices 1 & 2 get mixer_track=None + warning, and hidden Current (126) is never allocated!
     base_full = tmp_path / "base_124.flp"
     flp_builder.build_flp(
         base_full,
         tempo=120.0,
         channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
-        mixer_tracks={"124": "Bus 124"},
+        mixer_tracks={"124": "Bus 124", "125": "Insert 125"},
         dry_run=False,
     )
     mid3 = tmp_path / "three.mid"

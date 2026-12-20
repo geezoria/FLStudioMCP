@@ -201,6 +201,7 @@ def test_doctor_flags_bridge_input_without_script_type(tmp_path, monkeypatch, ca
     assert "controller type is not a script (Type=0)" in out
 
 def test_codex_install_remove_preserves_other_tables_and_first_backup(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "fl"))
     cli.paths.settings_dir().mkdir(parents=True)

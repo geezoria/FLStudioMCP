@@ -1350,10 +1350,14 @@ class _ReusableMixerProber:
 _MIXER_PROBER = _ReusableMixerProber()
 
 
+_MIXER_CACHE_TOTAL: int | None = None
+
+
 def _invalidate_mixer_cache() -> None:
-    global _MIXER_CACHE
+    global _MIXER_CACHE, _MIXER_CACHE_TOTAL
     with _MIXER_CACHE_LOCK:
         _MIXER_CACHE = None
+        _MIXER_CACHE_TOTAL = None
 
 
 def _invalidate_health_cache() -> None:
@@ -1371,7 +1375,7 @@ def _collect_mixer_tracks(
 
     NEVER called on the 5 Hz `event: meters` fast path.
     """
-    global _MIXER_CACHE
+    global _MIXER_CACHE, _MIXER_CACHE_TOTAL
     if not connected:
         _invalidate_mixer_cache()
         return []
@@ -1393,9 +1397,12 @@ def _collect_mixer_tracks(
             reason = raw.get("error") if isinstance(raw, dict) else "no reply"
             log.debug("console state: mixer.allTracks failed (%s)", reason or "reply has no track list")
             return []
-        cleaned = session_console._sanitize_mixer_tracks(raw["tracks"])
+        raw_tracks = raw["tracks"]
+        cleaned = session_console._sanitize_mixer_tracks(raw_tracks)
+        total = len(raw_tracks) if isinstance(raw_tracks, (list, tuple)) else len(cleaned)
         with _MIXER_CACHE_LOCK:
             _MIXER_CACHE = (now, cid, copy.deepcopy(cleaned))
+            _MIXER_CACHE_TOTAL = total
         return cleaned
     except Exception:  # noqa: BLE001
         log.debug("console state: live mixer tracks unavailable", exc_info=True)
@@ -1988,6 +1995,10 @@ def collect_console_state(
         if telemetry.get(key):
             state[key] = telemetry[key]
     state["mixer_tracks"] = _collect_mixer_tracks(connected)
+    with _MIXER_CACHE_LOCK:
+        total_tracks = _MIXER_CACHE_TOTAL
+    if isinstance(total_tracks, int) and total_tracks > len(state["mixer_tracks"]):
+        state["mixer_tracks_total"] = total_tracks
     state["health"] = _collect_studio_health(connected, live)
     raw_meters = telemetry.get("meters")
     if isinstance(raw_meters, dict):

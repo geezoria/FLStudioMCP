@@ -912,7 +912,7 @@ def test_mp4_project_sync_diverged_two_way_conflict(tmp_path: Path) -> None:
     assert div_flag["fl_dirty"] is True
     assert div_flag["disk_ahead"] is True
 
-    # prepare_save_handoff with changed=False refuses overwriting live baseline while diverged!
+    # prepare_save_handoff refuses overwriting a diverged disk project before invoking save_fn!
     save_refused = tracker.prepare_save_handoff(
         flp,
         save_fn=lambda: {"ok": True},
@@ -921,7 +921,7 @@ def test_mp4_project_sync_diverged_two_way_conflict(tmp_path: Path) -> None:
         fl_title="TwoWay.flp* - FL Studio 2026",
     )
     assert save_refused["ok"] is False
-    assert save_refused["error"] == "diverged_unchanged"
+    assert save_refused["error"] == "sync_conflict"
     assert save_refused["sync"]["status"] == "diverged"
 
 

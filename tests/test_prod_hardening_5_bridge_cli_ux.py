@@ -455,8 +455,9 @@ def _run_app(coro_factory):
 
 
 def _with_client(fn, toolsets="compact"):
-    os.environ["FLMCP_PERSIST_STATE"] = "0"
+    prior_persist = os.environ.get("FLMCP_PERSIST_STATE")
     prior = os.environ.get("FLMCP_TOOLSETS")
+    os.environ["FLMCP_PERSIST_STATE"] = "0"
     os.environ["FLMCP_TOOLSETS"] = toolsets
     try:
         from mcp.client import Client
@@ -468,6 +469,10 @@ def _with_client(fn, toolsets="compact"):
 
         return asyncio.run(main())
     finally:
+        if prior_persist is None:
+            os.environ.pop("FLMCP_PERSIST_STATE", None)
+        else:
+            os.environ["FLMCP_PERSIST_STATE"] = prior_persist
         if prior is None:
             os.environ.pop("FLMCP_TOOLSETS", None)
         else:
@@ -564,3 +569,27 @@ def test_console_docs_and_css_polish():
 def test_agents_release_checklist_names_the_audio_bundle():
     text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert "mcpb-audio/manifest.json" in text and "mcpb-audio/pyproject.toml" in text
+
+
+def test_console_server_emits_mixer_tracks_total_when_truncated(monkeypatch):
+    from fl_studio_mcp import bridge_client, console_server
+
+    console_server._invalidate_mixer_cache()
+    tracks = [{"index": i, "name": f"Track {i}", "volume_db": 0.0, "is_muted": False, "is_solo": False} for i in range(25)]
+
+    class _ManyTracksBridge:
+        def is_connected(self) -> bool:
+            return True
+
+        def call(self, cmd: str, **_kw):
+            if cmd == "mixer.allTracks":
+                return {"tracks": tracks}
+            return {}
+
+    monkeypatch.setattr(bridge_client, "get_client", lambda: _ManyTracksBridge())
+    try:
+        st = console_server.collect_console_state(_live_probe=(True, {"tempo": 128.0}))
+        assert len(st["mixer_tracks"]) == 17
+        assert st["mixer_tracks_total"] == 25
+    finally:
+        console_server._invalidate_mixer_cache()

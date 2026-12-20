@@ -478,3 +478,18 @@ def test_windows_installer_checks_every_native_exit_code():
         assert lines[i + 1].startswith("Assert-LastExitCode "), lines[i]
     body = " ".join(lines)
     assert re.search(r"function Assert-LastExitCode.*?if \(\$LASTEXITCODE -ne 0\) \{ throw ", body)
+
+
+def test_path_guard_blocks_win32_nt_object_namespace_and_unc(monkeypatch):
+    from fl_studio_mcp import path_guard
+
+    monkeypatch.setattr(path_guard.sys, "platform", "win32")
+    assert path_guard._is_win_device_namespace(r"\??\UNC\attacker.example\share\secret.wav") is True
+    assert path_guard._is_win_device_namespace(r"\??\C:\Windows\win.ini") is True
+    assert path_guard._parse_win_unc(r"\??\UNC\attacker.example\share\secret.wav") == (
+        "attacker.example",
+        "share",
+        "secret.wav",
+    )
+    with pytest.raises(ValueError, match="device namespace|UNC|network"):
+        path_guard.guard_path(r"\??\UNC\attacker.example\share\secret.wav", mode="read", allow_missing=True)

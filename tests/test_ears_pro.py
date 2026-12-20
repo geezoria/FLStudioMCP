@@ -621,13 +621,13 @@ def test_ears_pro_eof_marker_inf_sample_and_malformed_memory(tmp_path):
     sec = ep.analyze_sections(wav, markers=[0.0, 0.999999])
     assert len(sec["sections"]) == 1
 
-    # Single +Inf float sample must not turn every spectral band into -150 dB floor.
+    # Single +Inf float sample must be rejected cleanly as non-finite instead of returning bogus spectral data.
     inf_sig = sig.copy()
     inf_sig[100] = np.float32(np.inf)
     inf_wav = tmp_path / "inf.wav"
     sf.write(str(inf_wav), np.stack([inf_sig, inf_sig], axis=1), sr, subtype="FLOAT")
-    spec = ep.band_spectrum(inf_wav)
-    assert max(spec["relative_db"]) > -60.0
+    with pytest.raises(ValueError, match="non-finite"):
+        ep.band_spectrum(inf_wav)
 
     # mixer_analyze_sections must refuse non-.png paths and input-audio collisions.
     reg = Registrar()

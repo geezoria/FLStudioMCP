@@ -207,7 +207,7 @@ def test_score_timbral_distance_semantics() -> None:
     # Silent / invalid / NaN returns invalid.
     assert score_timbral_distance({"silent": True}, tgt)["valid"] is False
     assert score_timbral_distance({"centroid_hz": float("nan")}, tgt)["valid"] is False
-    assert math.isinf(score_timbral_distance({"ok": False}, tgt)["distance"])
+    assert score_timbral_distance({"ok": False}, tgt)["distance"] is None
 
 
 # ---------------------------------------------------------------------------
