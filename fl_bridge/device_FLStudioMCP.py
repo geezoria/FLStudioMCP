@@ -2740,18 +2740,52 @@ def h_automation_record_plugin_param(p):
 
 def h_project_metadata(_):
     changed = _safe(general.getChangedFlag) if hasattr(general, "getChangedFlag") else None
+    ppq = _safe(general.getRecPPQ)
+    ppb = _safe(general.getRecPPB) if hasattr(general, "getRecPPB") else None
+    bars_mode = getattr(midi, "SONGLENGTH_BARS", 3)
+    ticks_mode = getattr(midi, "SONGLENGTH_ABSTICKS", 2)
+    song_pos_bars = _safe(transport.getSongPos, bars_mode) if hasattr(transport, "getSongPos") else None
+    if song_pos_bars is None and hasattr(transport, "getSongPos"):
+        ticks = _safe(transport.getSongPos, ticks_mode)
+        if (isinstance(ticks, (int, float)) and not isinstance(ticks, bool)
+                and isinstance(ppq, (int, float)) and not isinstance(ppq, bool) and ppq > 0):
+            beats = _beats_per_bar()
+            song_pos_bars = round(float(ticks) / float(ppq * beats), 3) if beats > 0 else None
+    if (isinstance(song_pos_bars, bool)
+            or not isinstance(song_pos_bars, (int, float))
+            or not math.isfinite(float(song_pos_bars))):
+        song_pos_bars = None
+    raw_hint = _safe(transport.getSongPosHint) if hasattr(transport, "getSongPosHint") else None
+    time_str = str(raw_hint) if raw_hint is not None else None
+    left_mode = getattr(midi, "PEAK_L", 0)
+    right_mode = getattr(midi, "PEAK_R", 1)
+    raw_pl = _safe(mixer.getTrackPeaks, 0, left_mode) if hasattr(mixer, "getTrackPeaks") else None
+    raw_pr = _safe(mixer.getTrackPeaks, 0, right_mode) if hasattr(mixer, "getTrackPeaks") else None
+    peak_l = (float(raw_pl)
+              if isinstance(raw_pl, (int, float)) and not isinstance(raw_pl, bool) and math.isfinite(float(raw_pl))
+              else None)
+    peak_r = (float(raw_pr)
+              if isinstance(raw_pr, (int, float)) and not isinstance(raw_pr, bool) and math.isfinite(float(raw_pr))
+              else None)
+    is_playing = bool(_safe(transport.isPlaying)) if hasattr(transport, "isPlaying") else False
+    is_recording = bool(_safe(transport.isRecording)) if hasattr(transport, "isRecording") else False
     return {
         "version": _safe(general.getVersion),
         "tempo": mixer.getCurrentTempo() / 1000.0,
-        "ppq": _safe(general.getRecPPQ),
-        "ppb": _safe(general.getRecPPB) if hasattr(general, "getRecPPB") else None,
+        "ppq": ppq,
+        "ppb": ppb,
         "channel_count": channels.channelCount(True),
         "mixer_tracks": mixer.trackCount(),
         "pattern_count": patterns.patternCount(),
         "selected_pattern": patterns.patternNumber(),
         "selected_channel": channels.selectedChannel(canBeNone=True, indexGlobal=True),
-        "is_playing": transport.isPlaying() == 1,
-        "is_recording": transport.isRecording() == 1,
+        "is_playing": is_playing,
+        "is_recording": is_recording,
+        "song_pos_bars": song_pos_bars,
+        "bar": song_pos_bars,
+        "time_str": time_str,
+        "peak_l": peak_l,
+        "peak_r": peak_r,
         "loop_mode": "song" if transport.getLoopMode() == 1 else "pattern",
         "metronome": _safe(general.getUseMetronome) if hasattr(general, "getUseMetronome") else None,
         "has_unsaved_changes": None if changed is None else bool(changed),

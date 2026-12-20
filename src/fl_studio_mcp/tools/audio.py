@@ -91,8 +91,8 @@ _THINK_2BAR: dict[int, list[int]] = {
 }
 
 _MODERN_2BAR: dict[int, list[int]] = {
-    KICK:  [1,0,0,0, 0,0,1,0, 0,0,0,0, 0,0,1,0,  0,0,1,0, 0,0,0,0, 0,0,1,0, 0,0,0,0],
-    SNARE: [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0,  0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
+    KICK:  [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,0,  1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,0],
+    SNARE: [0,0,0,0, 1,0,0,1, 0,1,0,0, 1,0,0,1,  0,0,0,0, 1,0,0,1, 0,1,0,0, 1,0,0,0],
     CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0,  1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
     OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,1, 0,0,0,0,  0,0,0,0, 0,0,0,0, 0,0,0,1, 0,0,0,0],
     RIDE:  [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1,  0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1],
@@ -106,35 +106,121 @@ _HALFTIME_2BAR: dict[int, list[int]] = {
     OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1,  0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1],
 }
 
+_NEURO_2BAR: dict[int, list[int]] = {
+    # Neurofunk: tight 2-step with syncopated bar-2 kick pickup and rolling ghost snare chatter
+    KICK:  [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,0,  1,0,0,0, 0,0,0,1, 0,0,1,0, 0,0,0,0],
+    SNARE: [0,0,0,0, 1,0,0,1, 0,1,0,0, 1,0,0,1,  0,0,1,0, 1,0,0,1, 0,1,0,0, 1,0,1,0],
+    CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,1, 1,0,1,0,  1,0,1,0, 1,0,1,0, 1,0,1,1, 1,0,1,0],
+    OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,1,0,  0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1],
+    RIDE:  [0,0,1,0, 0,0,1,0, 0,0,1,0, 0,0,1,0,  0,0,1,0, 0,0,1,0, 0,0,1,0, 0,0,1,0],
+}
+
+_LIQUID_2BAR: dict[int, list[int]] = {
+    # Liquid DnB: flowing 16th hat/shaker drive, warm 2-step kicks, soft ghost-snare pocket
+    KICK:  [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,0,  1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,0],
+    SNARE: [0,0,0,0, 1,0,0,1, 0,1,0,0, 1,0,0,1,  0,0,0,0, 1,0,0,1, 0,1,0,0, 1,0,0,1],
+    CLHAT: [1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,  1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1],
+    OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,1,0,  0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,1,0],
+    RIDE:  [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0,  1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
+}
+
+_JUMP_UP_2BAR: dict[int, list[int]] = {
+    # Jump-up DnB: heavy stomping kicks, clap-layered backbeats, driving offbeat open hats
+    KICK:  [1,0,0,0, 0,0,1,0, 0,0,1,0, 0,0,0,0,  1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,1,0],
+    SNARE: [0,0,0,0, 1,0,0,0, 0,1,0,0, 1,0,0,0,  0,0,0,0, 1,0,0,1, 0,0,0,0, 1,0,0,1],
+    CLAP:  [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0,  0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
+    CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0,  1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
+    OPHAT: [0,0,1,0, 0,0,0,0, 0,0,1,0, 0,0,1,0,  0,0,1,0, 0,0,0,0, 0,0,1,0, 0,0,1,0],
+}
+
 DNB_STYLES: dict[str, dict[int, list[int]]] = {
     "amen":     _AMEN_2BAR,
     "think":    _THINK_2BAR,
     "modern":   _MODERN_2BAR,
     "halftime": _HALFTIME_2BAR,
+    "neuro":    _NEURO_2BAR,
+    "liquid":   _LIQUID_2BAR,
+    "jump_up":  _JUMP_UP_2BAR,
 }
+
+_DNB_MAIN_SNARE_VEL: dict[int, float] = {
+    4: 0.97,
+    8: 0.97,
+    12: 0.94,
+    20: 0.96,
+    24: 0.95,
+    28: 0.93,
+}
+_DNB_GHOST_SNARE_VEL: dict[int, float] = {
+    7: 0.34,
+    9: 0.40,
+    14: 0.38,
+    15: 0.32,
+    18: 0.36,
+    23: 0.34,
+    25: 0.42,
+    30: 0.38,
+    31: 0.33,
+}
+_DNB_GHOST_SWING_BARS = 0.008
+
+
+def _dnb_hit_velocity_and_swing(
+    style: str,
+    midi_num: int,
+    step_idx: int,
+) -> tuple[float, float]:
+    """Return `(velocity, micro_swing_bars)` for authentic DnB pocket and snare ghost dynamics."""
+    main_snare_steps = (8, 24) if style == "halftime" else (4, 12, 20, 28)
+    if midi_num == SNARE:
+        if step_idx in main_snare_steps:
+            return _DNB_MAIN_SNARE_VEL.get(step_idx, 0.95), 0.0
+        vel = _DNB_GHOST_SNARE_VEL.get(step_idx, 0.36)
+        swing = _DNB_GHOST_SWING_BARS if (step_idx % 2 == 1) else 0.0
+        return vel, swing
+    if midi_num == KICK:
+        if step_idx in (0, 16):
+            return 0.96, 0.0
+        if step_idx in (10, 26):
+            return 0.88, 0.0
+        return 0.82, 0.0
+    if midi_num == CLAP:
+        return (0.90 if step_idx in main_snare_steps else 0.78), 0.0
+    if midi_num == CLHAT:
+        if step_idx % 4 == 0:
+            return 0.72, 0.0
+        if step_idx % 4 == 2:
+            return 0.58, 0.0
+        return 0.42, 0.0
+    if midi_num == OPHAT:
+        return 0.74, 0.0
+    if midi_num == RIDE:
+        return (0.64 if step_idx % 4 == 0 else 0.54), 0.0
+    return 0.65, 0.0
 
 
 def _dnb_drum_notes(style: str,
                     repeats: int,
                     step_bars: float = 0.0625) -> list[dict]:
-    """Convert a 32-step DnB grid into piano-roll notes (2 bars per loop)."""
+    """Convert a 32-step DnB grid into piano-roll notes (2 bars per loop) with dynamic velocities & ghost micro-swing."""
     grid = DNB_STYLES.get(style)
     if grid is None:
         raise ValueError(f"unknown DnB style: {style}; pick from {list(DNB_STYLES)}")
     notes: list[dict] = []
     rep = max(1, int(repeats))
+    dur_q = round(step_bars * 4 * 0.95, 6)
     for r in range(rep):
         base_bar = r * 2  # each loop is 2 bars
         for midi_num, hits in grid.items():
-            vel = 0.92 if midi_num == KICK else 0.85 if midi_num == SNARE else 0.65
             for step_idx, bit in enumerate(hits):
                 if not bit:
                     continue
-                t_bars = base_bar + step_idx * step_bars
+                vel, swing_bars = _dnb_hit_velocity_and_swing(style, midi_num, step_idx)
+                t_bars = base_bar + step_idx * step_bars + swing_bars
                 notes.append({
                     "midi": midi_num,
-                    "time": t_bars * 4,  # pyscript expects quarter notes
-                    "duration": step_bars * 4 * 0.95,
+                    "time": round(t_bars * 4, 6),  # pyscript expects quarter notes
+                    "duration": dur_q,
                     "velocity": vel,
                 })
     return notes
@@ -297,6 +383,88 @@ def _record_structure_energy(result: Any) -> None:
         )
     except Exception as exc:
         log.debug("Session Console energy curve not recorded: %s", exc)
+
+
+def _compact_kit_slot(slot: Any) -> Any:
+    """Strip bulky nested synth/sample metadata from one kit slot while keeping all actionable fields."""
+    if not isinstance(slot, dict):
+        return slot
+    keep = (
+        "slot",
+        "label",
+        "source",
+        "path",
+        "mixer_track",
+        "channel_index",
+        "color",
+        "fx_chain",
+        "root_note",
+        "retune_semitones",
+    )
+    out: dict[str, Any] = {k: slot[k] for k in keep if k in slot and slot[k] is not None}
+    synth = slot.get("synth")
+    if isinstance(synth, dict) and synth.get("fundamental_hz") is not None:
+        out["fundamental_hz"] = synth["fundamental_hz"]
+    cand = slot.get("patch_candidate")
+    if isinstance(cand, dict):
+        out["patch_candidate"] = {
+            k: cand[k]
+            for k in ("name", "plugin", "source_kind", "source_path")
+            if cand.get(k) is not None
+        }
+    return out
+
+
+def _compact_kit_result(res: Any) -> Any:
+    """Keep `audio_build_kit` responses compact (< 4 KB) with top-level `tx_id` and `< 1 KB` `transaction_summary`."""
+    if not isinstance(res, dict):
+        return res
+    out = dict(res)
+    if isinstance(out.get("slots"), list):
+        out["slots"] = [_compact_kit_slot(s) for s in out["slots"]]
+
+    tx = out.pop("transaction", None)
+    if isinstance(tx, dict):
+        tx_id = tx.get("tx_id")
+        if tx_id is not None:
+            out["tx_id"] = tx_id
+        preview_info = tx.get("preview") if isinstance(tx.get("preview"), dict) else {}
+        commit_info = tx.get("commit") if isinstance(tx.get("commit"), dict) else {}
+        ops_raw = preview_info.get("ops")
+        op_count = len(ops_raw) if isinstance(ops_raw, list) else (int(ops_raw) if isinstance(ops_raw, int) and not isinstance(ops_raw, bool) else 0)
+        channels_raw = tx.get("channels")
+        summary: dict[str, Any] = {
+            "ok": bool(tx.get("ok", False)),
+            "tx_id": tx_id,
+            "path": tx.get("path"),
+            "committed": bool(tx.get("committed", False)),
+            "channels_added": len(channels_raw) if isinstance(channels_raw, list) else 0,
+            "op_count": op_count,
+        }
+        pattern_raw = tx.get("pattern")
+        if isinstance(pattern_raw, dict):
+            summary["pattern"] = {
+                k: pattern_raw[k]
+                for k in ("index", "name", "note_count")
+                if pattern_raw.get(k) is not None
+            }
+        if "verified" in preview_info:
+            ver = preview_info["verified"]
+            summary["verified"] = bool(ver.get("ok", True)) if isinstance(ver, dict) else bool(ver)
+        if preview_info.get("bytes") is not None:
+            summary["bytes"] = preview_info["bytes"]
+        if preview_info.get("base_changed_on_disk") is not None:
+            summary["base_changed_on_disk"] = bool(preview_info["base_changed_on_disk"])
+        if commit_info.get("version_id") is not None:
+            summary["version_id"] = commit_info["version_id"]
+        if commit_info.get("reloaded") is not None:
+            summary["reloaded"] = commit_info["reloaded"]
+        if tx.get("error"):
+            summary["error"] = str(tx["error"])[:240]
+        if tx.get("hint"):
+            summary["hint"] = str(tx["hint"])[:240]
+        out["transaction_summary"] = summary
+    return out
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -637,7 +805,7 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.read("List Drum & Bass Styles")
     def gen_list_dnb_styles() -> dict[str, Any]:
-        """List available 2-bar (32-step) Drum & Bass breakbeat styles (`amen`, `think`, `modern`, `halftime`).
+        """List available 2-bar (32-step) Drum & Bass breakbeat styles (`amen`, `think`, `modern`, `halftime`, `neuro`, `liquid`, `jump_up`).
 
         Pass a returned style name to `gen_emit_dnb_groove` or `song_to_dnb_flip`; call
         `gen_list_drum_patterns` instead for general 1-bar genre beats (`trap`, `house`,
@@ -648,8 +816,8 @@ def register(tools: ToolRegistrar) -> None:
     @tools.write("Write Drum & Bass Groove", destructive=True)
     def gen_emit_dnb_groove(
         style: Annotated[
-            Literal["amen", "think", "modern", "halftime"],
-            Field(description="2-bar 32-step DnB breakbeat template: 'amen', 'think', 'modern' (default), or 'halftime'."),
+            Literal["amen", "think", "modern", "halftime", "neuro", "liquid", "jump_up"],
+            Field(description="2-bar 32-step DnB breakbeat template: 'amen', 'think', 'modern' (default), 'halftime', 'neuro', 'liquid', or 'jump_up'."),
         ] = "modern",
         repeats: Annotated[
             int,
@@ -667,23 +835,38 @@ def register(tools: ToolRegistrar) -> None:
             int | None,
             Field(description="Optional 1-based pattern index to select before writing; omit/None to use the current pattern."),
         ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, return the generated DnB notes offline without writing to FL Studio; False (default) writes to the target Piano Roll."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Write a 2-bar 32-step Drum & Bass breakbeat as GM MIDI drum notes into a channel's Piano Roll.
+        """Write a 2-bar 32-step Drum & Bass breakbeat as GM MIDI drum notes into a channel's Piano Roll (or preview offline with `dry_run=True`).
 
         Distinct from the 1-bar general drum tools: writes authentic 2-bar DnB patterns
-        (MIDI 36 kick, 38 snare, 42 closed-hat, 46 open-hat, 51 ride) into one Piano Roll
-        drum channel. Use `gen_emit_drum_pattern_step_seq` for multi-channel Channel Rack
-        step-sequencer genres (`trap`, `house`, `boom_bap`), `gen_emit_drum_pattern_notes`
-        for 1-bar Piano Roll drum grooves, or `song_to_dnb_flip` to combine DnB drums with
-        sub-bass and melody extracted from a song.
+        (MIDI 36 kick, 38 snare with main vs soft micro-swung ghost velocities, 39 clap,
+        42 closed-hat, 46 open-hat, 51 ride) into one Piano Roll drum channel. Use
+        `gen_emit_drum_pattern_step_seq` for multi-channel Channel Rack step-sequencer
+        genres (`trap`, `house`, `boom_bap`), `gen_emit_drum_pattern_notes` for 1-bar
+        Piano Roll drum grooves, or `song_to_dnb_flip` to combine DnB drums with sub-bass
+        and melody extracted from a song.
         """
         notes = _dnb_drum_notes(style, repeats=repeats)
+        bars = 2 * max(1, int(repeats))
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "notes": notes,
+                "note_count": len(notes),
+                "style": style,
+                "bars": bars,
+            }
         actions = ([{"action": "clear"}] if clear_first else []) + \
                   [{"action": "add_notes", "notes": notes}]
         res = stage_and_run(actions, wait_sec=8.0, channel=channel, pattern=pattern, require_target=True)
         return {"ok": res.get("ok"), "error": res.get("error") or res.get("note"),
                 "notes_written": len(notes) if res.get("ok") else 0,
-                "style": style, "bars": 2 * max(1, repeats),
+                "style": style, "bars": bars,
                 "piano_roll_state": res.get("state")}
 
     @tools.write("Create Drum & Bass Flip", destructive=True)
@@ -697,8 +880,8 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Target DnB tempo in BPM used to map transcribed seconds into bars (default 174.0; set FL's project tempo separately via `transport_set_tempo`)."),
         ] = 174.0,
         dnb_style: Annotated[
-            Literal["amen", "think", "modern", "halftime"],
-            Field(description="2-bar DnB breakbeat style for the drum layer: 'amen' (default), 'think', 'modern', or 'halftime'."),
+            Literal["amen", "think", "modern", "halftime", "neuro", "liquid", "jump_up"],
+            Field(description="2-bar DnB breakbeat style for the drum layer: 'amen' (default), 'think', 'modern', 'halftime', 'neuro', 'liquid', or 'jump_up'."),
         ] = "amen",
         dnb_bars: Annotated[
             int,
@@ -1397,7 +1580,7 @@ def register(tools: ToolRegistrar) -> None:
 
         project_path = _guard_optional_path(project_path, mode="write" if commit else "read", purpose="project")
         output_dir = _guard_optional_path(output_dir, mode="write", purpose="kit output directory")
-        return kit_builder.build_kit(
+        res = kit_builder.build_kit(
             style=style,
             key=key,
             scale=scale,
@@ -1414,6 +1597,7 @@ def register(tools: ToolRegistrar) -> None:
             commit=commit,
             reopen=reopen,
         )
+        return _compact_kit_result(res)
 
     @tools.read("Extract Song Section Structure")
     def audio_extract_structure(
