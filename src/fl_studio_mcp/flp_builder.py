@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import flp_parser, flp_writer
+from . import flp_parser, flp_writer, path_guard
 
 _DEFAULT_FL_VERSION = "24.2.99.4720"
 _DEFAULT_FL_BUILD = 4720
@@ -1983,7 +1983,9 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "chords": (0, 5, 3, 4),
         "seventh": False,
         "pad_name": "Dark Pad",
+        "pad_role": ("pad", "dark"),
         "lead_name": "Bell Motif",
+        "lead_role": ("bell", "dark"),
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 48.0, "punch": 0.85, "duration_sec": 0.42}),
             "snare": ("snare", {"style": "trap", "tone_hz": 175.0, "snap": 0.78, "duration_sec": 0.25}),
@@ -1997,9 +1999,23 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "snare_steps": [(8, 0.96)],
         "snare_steps_b": [(8, 0.96)],
         "clap_steps": [(8, 0.76)],
-        "hat_steps": [(0, 0.82), (2, 0.56), (4, 0.76), (6, 0.54), (8, 0.84), (10, 0.56), (12, 0.78),
-                      (13, 0.52), (13.5, 0.54), (14, 0.66), (14.5, 0.56), (15, 0.62)],
+        "clap_steps_b": [(8, 0.76)],
+        # 2-bar hat phrasing with real 1/24 triplet rolls + C5(60)->B4(59)->A#4(58)->G4(55) pitch drops.
+        "hat_steps": [
+            (0.0, 0.82, 60), (2.0, 0.56, 60), (4.0, 0.76, 60), (6.0, 0.54, 60),
+            (8.0, 0.84, 60), (10.0, 0.56, 60),
+            (12.0, 0.78, 60), (12.0 + 2.0 / 3.0, 0.64, 59), (12.0 + 4.0 / 3.0, 0.58, 58),
+            (14.0, 0.72, 60), (15.0, 0.56, 59),
+        ],
+        "hat_steps_b": [
+            (0.0, 0.82, 60), (2.0, 0.54, 60), (4.0, 0.76, 60),
+            (6.0, 0.68, 60), (6.0 + 2.0 / 3.0, 0.58, 59), (6.0 + 4.0 / 3.0, 0.52, 58),
+            (8.0, 0.84, 60), (10.0, 0.56, 60), (12.0, 0.78, 60),
+            (14.0, 0.72, 59), (14.0 + 2.0 / 3.0, 0.64, 58), (14.0 + 4.0 / 3.0, 0.58, 55),
+        ],
         "ohat_steps": [(6, 0.62)],
+        "motif_grid_a": [(0.0, 2, 0.18), (3.0, 4, 0.18), (6.0, 3, 0.16), (10.0, 2, 0.22), (14.0, 0, 0.12)],
+        "motif_grid_b": [(0.0, 4, 0.18), (4.0, 5, 0.16), (8.0, 4, 0.18), (11.0, 2, 0.18), (14.0, 0, 0.12)],
         "slide_808": True,
         "sidechain_auto": False,
     },
@@ -2009,7 +2025,9 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "chords": (0, 5, 4, 0),
         "seventh": False,
         "pad_name": "Dark Piano Pad",
+        "pad_role": ("pad", "dark"),
         "lead_name": "Drill Pluck",
+        "lead_role": ("pluck", "dark"),
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 50.0, "punch": 0.9, "duration_sec": 0.36}),
             "snare": ("snare", {"style": "trap", "tone_hz": 205.0, "snap": 0.85, "duration_sec": 0.22}),
@@ -2023,8 +2041,22 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "snare_steps": [(8, 0.98)],
         "snare_steps_b": [(12, 0.98)],
         "clap_steps": [(8, 0.65)],
-        "hat_steps": [(0, 0.85), (3, 0.68), (6, 0.72), (8, 0.82), (11, 0.68), (14, 0.72), (15, 0.55)],
+        "clap_steps_b": [(12, 0.65)],
+        # Signature skippy UK Drill 2-bar hats with 1/24 triplet rolls + C5->B4->A#4->G4 pitch drops.
+        "hat_steps": [
+            (0.0, 0.84, 60), (3.0, 0.68, 60), (6.0, 0.74, 60), (8.0, 0.82, 60), (11.0, 0.68, 60),
+            (12.0, 0.70, 60), (12.0 + 2.0 / 3.0, 0.60, 59), (12.0 + 4.0 / 3.0, 0.54, 58),
+            (14.0, 0.74, 60),
+        ],
+        "hat_steps_b": [
+            (0.0, 0.84, 60), (3.0, 0.68, 60), (6.0, 0.74, 60), (8.0, 0.82, 60),
+            (9.0 + 1.0 / 3.0, 0.54, 59), (10.0, 0.64, 60), (11.0, 0.68, 60),
+            (14.0, 0.74, 59), (14.0 + 2.0 / 3.0, 0.64, 58), (14.0 + 4.0 / 3.0, 0.58, 55),
+        ],
         "ohat_steps": [(10, 0.58)],
+        # Sparse, haunting drill counter-melody with breathing room.
+        "motif_grid_a": [(0.0, 0, 0.28), (6.0, 2, 0.22), (11.0, 4, 0.22)],
+        "motif_grid_b": [(0.0, 4, 0.28), (6.0, 2, 0.20), (12.0, 1, 0.16), (14.0, 0, 0.12)],
         "slide_808": True,
         "sidechain_auto": False,
     },
@@ -2034,7 +2066,9 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "chords": (0, 5, 2, 6),
         "seventh": False,
         "pad_name": "Warm Pad",
+        "pad_role": ("pad", "warm"),
         "lead_name": "Trap Pluck",
+        "lead_role": ("pluck", "bright"),
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 52.0, "punch": 0.85, "duration_sec": 0.38}),
             "snare": ("snare", {"style": "trap", "tone_hz": 195.0, "snap": 0.8, "duration_sec": 0.24}),
@@ -2048,9 +2082,12 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "snare_steps": [(8, 0.95)],
         "snare_steps_b": [(8, 0.95)],
         "clap_steps": [(8, 0.82)],
+        "clap_steps_b": [(8, 0.82)],
         "hat_steps": [(0, 0.85), (2, 0.6), (4, 0.78), (6, 0.58), (8, 0.85), (10, 0.6), (12, 0.78),
                       (14, 0.62), (14.5, 0.52), (15, 0.62), (15.5, 0.68)],
         "ohat_steps": [(6, 0.62)],
+        "motif_grid_a": [(0.0, 0, 0.16), (2.0, 2, 0.14), (6.0, 4, 0.18), (8.0, 2, 0.16), (12.0, 4, 0.18), (14.0, 2, 0.12)],
+        "motif_grid_b": [(0.0, 4, 0.16), (3.0, 5, 0.14), (6.0, 4, 0.16), (10.0, 2, 0.18), (14.0, 0, 0.12)],
         "slide_808": True,
         "sidechain_auto": False,
     },
@@ -2060,7 +2097,9 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "chords": (0, 3, 5, 4),
         "seventh": True,
         "pad_name": "Rhodes Keys",
+        "pad_role": ("keys", "warm"),
         "lead_name": "Soul Lead",
+        "lead_role": ("lead", "warm"),
         "kit": {
             "kick": ("kick", {"style": "boom_bap", "pitch_hz": 58.0, "punch": 0.75, "duration_sec": 0.3}),
             "snare": ("snare", {"style": "boom_bap", "tone_hz": 185.0, "snap": 0.68, "duration_sec": 0.25}),
@@ -2074,8 +2113,12 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "snare_steps": [(4, 0.96), (12, 0.96)],
         "snare_steps_b": [(4, 0.96), (12, 0.96), (15.15, 0.52)],
         "clap_steps": [(12, 0.52)],
+        "clap_steps_b": [(12, 0.52)],
         "hat_steps": [(0, 0.78), (2.1, 0.58), (4, 0.74), (6.1, 0.58), (8, 0.78), (10.1, 0.58), (12, 0.74), (14.1, 0.58)],
         "ohat_steps": [(14.1, 0.55)],
+        # Swung soulful Rhodes/lead phrasing matching Boom Bap's swung offbeats.
+        "motif_grid_a": [(0.0, 2, 0.22), (3.15, 4, 0.18), (7.15, 6, 0.20), (10.0, 4, 0.22), (14.15, 2, 0.12)],
+        "motif_grid_b": [(0.0, 4, 0.22), (4.0, 2, 0.18), (7.15, 4, 0.18), (11.15, 2, 0.18), (14.15, 0, 0.12)],
         "slide_808": False,
         "sidechain_auto": False,
     },
@@ -2085,7 +2128,9 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "chords": (0, 5, 2, 6),
         "seventh": True,
         "pad_name": "Supersaw Pad",
+        "pad_role": ("pad", "bright"),
         "lead_name": "House Pluck",
+        "lead_role": ("pluck", "bright"),
         "kit": {
             "kick": ("kick", {"style": "house", "pitch_hz": 54.0, "punch": 0.85, "duration_sec": 0.34}),
             "snare": ("snare", {"style": "house", "tone_hz": 210.0, "snap": 0.72, "duration_sec": 0.2}),
@@ -2099,10 +2144,21 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "snare_steps": [(4, 0.58), (12, 0.58)],
         "snare_steps_b": [(4, 0.58), (12, 0.58)],
         "clap_steps": [(4, 0.92), (12, 0.92)],
+        "clap_steps_b": [(4, 0.92), (12, 0.92)],
         "hat_steps": [(0, 0.45), (3, 0.52), (4, 0.45), (7, 0.52), (8, 0.45), (11, 0.52), (12, 0.45), (15, 0.55)],
         "ohat_steps": [(2, 0.75), (6, 0.75), (10, 0.75), (14, 0.75)],
+        # Energetic syncopated house pluck hook.
+        "motif_grid_a": [
+            (0.0, 0, 0.12), (2.0, 2, 0.12), (3.0, 4, 0.14), (6.0, 2, 0.14),
+            (8.0, 4, 0.12), (10.0, 6, 0.14), (12.0, 4, 0.14), (14.0, 2, 0.12),
+        ],
+        "motif_grid_b": [
+            (0.0, 4, 0.12), (2.0, 6, 0.12), (4.0, 4, 0.14), (6.0, 2, 0.14),
+            (8.0, 4, 0.12), (11.0, 2, 0.14), (14.0, 0, 0.12),
+        ],
         "slide_808": False,
         "sidechain_auto": True,
+        "sidechain_pattern": "4x4",
     },
     "dnb": {
         "label": "Drum & Bass",
@@ -2110,24 +2166,43 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "chords": (0, 5, 6, 4),
         "seventh": True,
         "pad_name": "Liquid Pad",
+        "pad_role": ("pad", "warm"),
         "lead_name": "DnB Pluck",
+        "lead_role": ("pluck", "bright"),
+        "bass_name": "Reese Sub 808",
+        "reese_bass": True,
         "kit": {
             "kick": ("kick", {"style": "dnb", "pitch_hz": 58.0, "punch": 0.9, "duration_sec": 0.26}),
             "snare": ("snare", {"style": "dnb", "tone_hz": 230.0, "snap": 0.88, "duration_sec": 0.22}),
             "clap": ("clap", {"duration_sec": 0.18, "spread_ms": 8.0, "brightness": 0.8}),
             "hihat_closed": ("hihat", {"brightness": 0.9, "duration_sec": 0.04}),
             "hihat_open": ("open_hat", {"brightness": 0.85, "duration_sec": 0.28}),
-            "808": ("808", {"duration_sec": 1.0, "punch": 0.62, "grit": 0.42, "decay_ms": 720.0, "glide_semitones": 0.0}),
+            "808": ("reese", {"duration_sec": 1.6, "grit": 0.45}),
         },
-        "kick_steps": [(0, 1.0), (10, 0.92)],
-        "kick_steps_b": [(0, 1.0), (10, 0.92), (11, 0.55)],
-        "snare_steps": [(4, 1.0), (12, 1.0), (7, 0.45), (9, 0.42)],
-        "snare_steps_b": [(4, 1.0), (12, 1.0), (7, 0.45), (15, 0.5)],
+        # Real 2-step ghost-snare breakbeat + Reese/sub bass + dnb_2step sidechain.
+        "kick_steps": [(0, 1.0), (10, 0.94)],
+        "kick_steps_b": [(0, 1.0), (10, 0.94), (14, 0.62)],
+        "snare_steps": [(4, 1.0), (7, 0.38), (9, 0.36), (12, 1.0), (15, 0.40)],
+        "snare_steps_b": [(4, 1.0), (7, 0.40), (9, 0.36), (12, 1.0), (15, 0.44)],
         "clap_steps": [(12, 0.55)],
-        "hat_steps": [(s, 0.72 if s % 4 == 0 else 0.5) for s in range(0, 16, 2)],
-        "ohat_steps": [(14, 0.6)],
+        "clap_steps_b": [(12, 0.55)],
+        "hat_steps": [
+            (float(s), 0.72 if s % 4 == 0 else (0.52 if s % 2 == 0 else 0.34))
+            for s in range(16)
+        ],
+        "ohat_steps": [(2, 0.48), (10, 0.52)],
+        # Energetic 174 BPM liquid roller pluck line.
+        "motif_grid_a": [
+            (0.0, 0, 0.12), (3.0, 2, 0.12), (6.0, 4, 0.14), (8.0, 6, 0.14),
+            (10.0, 4, 0.14), (12.0, 2, 0.14), (14.0, 4, 0.12),
+        ],
+        "motif_grid_b": [
+            (0.0, 4, 0.12), (2.0, 6, 0.12), (6.0, 4, 0.14), (8.0, 2, 0.14),
+            (10.0, 4, 0.14), (13.0, 2, 0.12), (14.0, 0, 0.12),
+        ],
         "slide_808": True,
-        "sidechain_auto": False,
+        "sidechain_auto": True,
+        "sidechain_pattern": "dnb_2step",
     },
 }
 
@@ -2181,6 +2256,34 @@ def _voice_lead_progression(
     return chords
 
 
+def _probe_factory_melodic_graft(
+    plugin: str,
+    *,
+    role: str,
+    character: str,
+) -> dict[str, Any] | None:
+    """Read-only lookup for an installed FL Studio factory `.fst` generator graft."""
+    try:
+        from . import factory_patches
+
+        graft = factory_patches.load_factory_generator_graft(
+            plugin,
+            role=role,
+            character=character,
+            target_version=default_target_version(),
+        )
+        if graft is None:
+            graft = factory_patches.load_factory_generator_graft(
+                plugin,
+                role=role,
+                character=character,
+                target_version=(26, 99, 99),
+            )
+        return graft
+    except Exception:
+        return None
+
+
 def sketch_beat_flp(
     output_path: str | Path,
     *,
@@ -2191,15 +2294,22 @@ def sketch_beat_flp(
     bars: int = 8,
     kit_dir: str | Path | None = None,
     include_preview: bool = True,
+    preview_sample_rate: int = 44100,
+    auto_graft_factory: bool = True,
     overwrite: bool = False,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    """Compile a full, mix-balanced beat sketch `.flp` (+ tuned kit + optional preview WAV) in 1 call.
+    """Compile a full, mix-balanced Studio 2.0 beat sketch `.flp` (+ tuned kit + optional preview WAV) in 1 call.
 
-    Builds a pitch-accurate tuned drum + 808 kit (`glide_semitones=0.0`, `cut_self=True`),
-    voice-led chord progression, motif counter-melody, kick-locked sliding 808,
-    style-authentic drums with bar-4/bar-8 fills, Kick->808 `0.0` sidechain routing,
-    verifies the compiled `.flp`, and optionally renders an instant `flp_preview` WAV.
+    Builds a pitch-accurate tuned drum + 808/Reese kit (`glide_semitones=0.0`, `cut_self=True`,
+    RIFF `smpl` unity note), voice-led chord progression, octave-folded in-scale motif
+    counter-melody, kick-locked sliding 808 in the `E1..E2` sub sweet spot, style-authentic
+    2-bar drums with triplet hat rolls/pitch drops and clean turnaround fills, Kick->808 `0.0`
+    sidechain routing, verified `.flp` binary, and optional true-peak-safe 44.1 kHz preview WAV.
+    When `auto_graft_factory=True` (default), FLEX/Sytrus channels graft real installed FL
+    factory `.fst` states when FL is installed, and fall back cleanly to key-tuned warm Pad &
+    Bell Sampler WAVs (with `root_note` set) in headless environments so all 8 channels sound
+    audibly when opened in FL Studio 2026.
     """
     t0 = time.perf_counter()
     from . import audio_synth, kit_builder
@@ -2214,16 +2324,31 @@ def sketch_beat_flp(
         raise ValueError(f"bars must be an integer between 1 and 64, got {bars!r}")
     if not isinstance(include_preview, bool):
         raise ValueError(f"include_preview must be a bool, got {include_preview!r}")
+    if isinstance(preview_sample_rate, bool) or not isinstance(preview_sample_rate, int) or not 8000 <= preview_sample_rate <= 96000:
+        raise ValueError(f"preview_sample_rate must be an integer between 8000 and 96000, got {preview_sample_rate!r}")
+    if not isinstance(auto_graft_factory, bool):
+        raise ValueError(f"auto_graft_factory must be a bool, got {auto_graft_factory!r}")
     if not isinstance(overwrite, bool):
         raise ValueError(f"overwrite must be a bool, got {overwrite!r}")
     if not isinstance(dry_run, bool):
         raise ValueError(f"dry_run must be a bool, got {dry_run!r}")
 
-    out_file = Path(output_path).expanduser().resolve()
+    # Validate BPM type/bool BEFORE float() and enforce 40..240 BPM consistently (MP1-SEC-16).
+    if bpm is None:
+        eff_bpm = float(bp["bpm"])
+    else:
+        if isinstance(bpm, bool) or not isinstance(bpm, (int, float)):
+            raise ValueError(f"bpm must be a number between 40 and 240, got {bpm!r}")
+        eff_bpm = float(bpm)
+        if not math.isfinite(eff_bpm) or not 40.0 <= eff_bpm <= 240.0:
+            raise ValueError(f"bpm must be between 40 and 240, got {bpm!r}")
+
+    # Guard ALL output paths UP FRONT before creating any directory or writing any file (MP1-SEC-4).
+    out_file = path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
     if out_file.suffix.lower() != ".flp":
         raise ValueError("output_path must end with .flp")
-    if out_file.exists() and not overwrite and not dry_run:
-        raise ValueError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
+    raw_kit_dir = kit_dir if kit_dir is not None else (out_file.parent / f"{out_file.stem}_kit")
+    eff_kit_dir = path_guard.guard_path(raw_kit_dir, mode="write", purpose="kit directory", allow_missing=True)
 
     root, scale_name = kit_builder.parse_key(key, scale)
     if root is None:
@@ -2233,45 +2358,99 @@ def sketch_beat_flp(
     root_pc = kit_builder._SHARP_NAMES.index(root)
     root_808_note = kit_builder.root_note_for_808(root)
     root_808_midi = _parse_root_note(root_808_note)
+    root_slug = root.replace("#", "s")
+    pad_root_note = f"{root}4"
+    bell_root_note = f"{root}5"
 
-    eff_bpm = float(bp["bpm"]) if bpm is None else float(bpm)
-    if isinstance(bpm, bool) or not math.isfinite(eff_bpm) or not 40.0 <= eff_bpm <= 260.0:
-        raise ValueError(f"bpm must be between 40 and 260, got {bpm!r}")
+    # Probe factory .fst grafts read-only when auto_graft_factory=True so we know upfront
+    # whether headless Pad/Bell Sampler fallback WAVs are needed.
+    pad_graft: dict[str, Any] | None = None
+    lead_graft: dict[str, Any] | None = None
+    if auto_graft_factory:
+        pad_r, pad_c = bp.get("pad_role", ("pad", "warm"))
+        lead_r, lead_c = bp.get("lead_role", ("bell", "dark"))
+        pad_graft = _probe_factory_melodic_graft("FLEX", role=pad_r, character=pad_c)
+        lead_graft = _probe_factory_melodic_graft("Sytrus", role=lead_r, character=lead_c)
+    use_pad_sampler_fallback = auto_graft_factory and pad_graft is None
+    use_lead_sampler_fallback = auto_graft_factory and lead_graft is None
 
-    # 1. Resolve & synthesize pitch-accurate tuned kit (no -2 st droop on 808).
-    eff_kit_dir = (
-        Path(kit_dir).expanduser().resolve()
-        if kit_dir is not None
-        else (out_file.parent / f"{out_file.stem}_kit")
-    )
-    kit_files: dict[str, str] = {}
-    slot_file_map = {
+    slot_file_map: dict[str, str] = {
         "kick": f"{style_key}_kick.wav",
         "snare": f"{style_key}_snare.wav",
         "clap": f"{style_key}_clap.wav",
         "hihat_closed": f"{style_key}_hat_closed.wav",
         "hihat_open": f"{style_key}_hat_open.wav",
-        "808": f"{style_key}_808_{root.replace('#', 's')}.wav",
+        "808": f"{style_key}_808_{root_slug}.wav",
     }
+    if use_pad_sampler_fallback:
+        slot_file_map["pad"] = f"{style_key}_pad_{root_slug}.wav"
+    if use_lead_sampler_fallback:
+        slot_file_map["lead"] = f"{style_key}_bell_{root_slug}.wav"
+
+    guarded_kit_paths: dict[str, Path] = {}
+    for slot, fname in slot_file_map.items():
+        guarded_kit_paths[slot] = path_guard.guard_path(
+            eff_kit_dir / fname, mode="write", purpose=f"kit {slot} audio", allow_missing=True
+        )
+
+    preview_wav = out_file.with_name(f"{out_file.stem}_preview.wav")
+    if include_preview:
+        preview_wav = path_guard.guard_path(
+            preview_wav, mode="write", purpose="preview audio", allow_missing=True
+        )
+
+    # Pre-check ALL planned outputs BEFORE creating any directory or writing any file when overwrite=False.
+    if not dry_run and not overwrite:
+        planned_outputs: list[Path] = [out_file, *guarded_kit_paths.values()]
+        if include_preview:
+            planned_outputs.append(preview_wav)
+        for planned in planned_outputs:
+            if planned.exists():
+                raise FileExistsError(
+                    f"Refusing to overwrite existing file: {planned} (pass overwrite=True to replace)"
+                )
+
+    # 1. Synthesize pitch-accurate tuned kit (and headless Pad/Bell WAVs if no factory .fst exists).
+    kit_files: dict[str, str] = {}
     if not dry_run:
         eff_kit_dir.mkdir(parents=True, exist_ok=True)
-        for slot, fname in slot_file_map.items():
-            synth_kind, raw_params = bp["kit"][slot]
-            params = dict(raw_params)
-            if slot == "808":
-                params["root_note"] = root_808_note
-            target_wav = eff_kit_dir / fname
-            audio_synth.synthesize_one_shot(synth_kind, target_wav, overwrite=True, **params)
+        for slot, target_wav in guarded_kit_paths.items():
+            if slot == "pad":
+                audio_synth.synthesize_pad_oneshot(
+                    target_wav,
+                    root_note=pad_root_note,
+                    brightness=0.68 if "supersaw" in bp["pad_name"].lower() else 0.56,
+                    overwrite=overwrite,
+                )
+            elif slot == "lead":
+                audio_synth.synthesize_bell_oneshot(
+                    target_wav,
+                    root_note=bell_root_note,
+                    brightness=0.72 if "pluck" in bp["lead_name"].lower() else 0.62,
+                    overwrite=overwrite,
+                )
+            else:
+                synth_kind, raw_params = bp["kit"][slot]
+                params = dict(raw_params)
+                if synth_kind == "reese":
+                    params["root_note"] = root_808_note
+                    audio_synth.synthesize_reese_oneshot(target_wav, overwrite=overwrite, **params)
+                else:
+                    if slot == "808":
+                        params["root_note"] = root_808_note
+                    audio_synth.synthesize_one_shot(synth_kind, target_wav, overwrite=overwrite, **params)
             kit_files[slot] = str(target_wav)
     else:
-        for slot, fname in slot_file_map.items():
-            kit_files[slot] = str(eff_kit_dir / fname)
+        for slot, target_wav in guarded_kit_paths.items():
+            kit_files[slot] = str(target_wav)
 
-    # 2. Compose musical patterns across `bars`: drums (with bar-4/bar-8 fills),
-    #    kick-locked sliding 808, voice-led chords, and counter-melody motif.
+    # 2. Compose musical patterns across `bars`: drums (2-bar phrasing, triplet rolls, clean fills),
+    #    kick-locked sliding 808/Reese in E1..E2 sub sweet spot, voice-led chords, and
+    #    octave-folded in-scale genre-distinct motif counter-melody.
     chord_degrees: tuple[int, ...] = bp["chords"]
     voicings = _voice_lead_progression(root_pc, scale_steps, chord_degrees, seventh=bool(bp["seventh"]))
     chord_span = 2 if bars >= 4 else 1
+    ticks_per_bar = _DEFAULT_PPQ * 4
 
     drum_notes: list[dict[str, Any]] = []
     bass_notes: list[dict[str, Any]] = []
@@ -2282,9 +2461,10 @@ def sketch_beat_flp(
         return (b // chord_span) % len(voicings)
 
     def _degree_root_808(deg: int) -> int:
+        # Fold strictly into sub sweet spot MIDI 28..40 (E1..E2, 41.2..82.4 Hz) — never honky A2 (110 Hz).
         semi = scale_steps[deg % len(scale_steps)]
         midi = root_808_midi + semi
-        while midi > 46:
+        while midi > 40:
             midi -= 12
         while midi < 28:
             midi += 12
@@ -2295,74 +2475,116 @@ def sketch_beat_flp(
         is_fill_bar = (b % 4) == 3 or (b == bars - 1 and bars >= 4)
         k_steps = bp["kick_steps_b"] if is_b_bar else bp["kick_steps"]
         s_steps = bp["snare_steps_b"] if is_b_bar else bp["snare_steps"]
+        c_steps = bp.get("clap_steps_b", bp["clap_steps"]) if is_b_bar else bp["clap_steps"]
+        h_steps = bp.get("hat_steps_b", bp["hat_steps"]) if is_b_bar else bp["hat_steps"]
 
         for step, vel in k_steps:
             drum_notes.append({
                 "channel": 0, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
             })
+        # Clear any conflicting late ghost snare (e.g. boom_bap step 15.15) before turnaround fills (zero flam!).
         for step, vel in s_steps:
+            if is_fill_bar and step >= 13.0:
+                continue
             drum_notes.append({
                 "channel": 1, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
             })
-        for step, vel in bp["clap_steps"]:
+        for step, vel in c_steps:
             drum_notes.append({
                 "channel": 2, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
             })
-        for step, vel in bp["hat_steps"]:
+        for idx_h, h_item in enumerate(h_steps):
+            if len(h_item) == 3:
+                step_h, vel_h, midi_h = float(h_item[0]), float(h_item[1]), int(h_item[2])
+            else:
+                step_h, vel_h, midi_h = float(h_item[0]), float(h_item[1]), 60
+            nxt_h = float(h_steps[idx_h + 1][0]) if idx_h + 1 < len(h_steps) else 16.0
+            gap_h = max(1.0 / 3.0, nxt_h - step_h)
+            hat_len_bars = (1.0 / 24.0) if gap_h < 0.85 else (1.0 / 16.0)
             drum_notes.append({
-                "channel": 3, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
+                "channel": 3, "midi": midi_h, "start_bar": b + step_h / 16.0,
+                "length_bars": hat_len_bars, "velocity": vel_h,
             })
         for step, vel in bp["ohat_steps"]:
             drum_notes.append({
                 "channel": 4, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 2.0 / 16.0, "velocity": vel,
             })
         if is_fill_bar:
-            # Turnaround snare/hat fill in the last beat of bar 4 / bar 8.
+            # Turnaround snare fill in the last beat of bar 4 / bar 8 (no conflict with cleared ghost snares).
             for f_step, f_vel in ((13.0, 0.65), (14.0, 0.78), (15.0, 0.88), (15.5, 0.92)):
                 drum_notes.append({
                     "channel": 1, "midi": 60, "start_bar": b + f_step / 16.0, "length_bars": 0.5 / 16.0, "velocity": f_vel,
                 })
 
-        # Kick-locked 808 bassline (+ FL slide notes on gliding styles).
+        # Kick-locked 808/Reese bassline (+ strictly carrier-bounded musical FL slide notes).
         c_idx = _bar_chord_idx(b)
         deg = chord_degrees[c_idx]
         bass_midi = _degree_root_808(deg)
         if style_key == "house":
-            b_hits = [(2.0, 2.0, bass_midi), (6.0, 2.0, bass_midi), (10.0, 2.0, bass_midi), (14.0, 2.0, bass_midi + 7)]
+            fifth_m = bass_midi + 7 if ((bass_midi + 7 - root_pc) % 12 in scale_steps) else (bass_midi + 12)
+            b_hits = [(2.0, 2.0, bass_midi), (6.0, 2.0, bass_midi), (10.0, 2.0, bass_midi), (14.0, 2.0, fifth_m)]
+        elif bp.get("reese_bass"):
+            # Sustained 2-step rolling DnB Reese/Sub bass anchored to chord roots.
+            next_bass = _degree_root_808(chord_degrees[(c_idx + 1) % len(chord_degrees)]) if is_b_bar else bass_midi
+            b_hits = [(0.0, 10.0, bass_midi), (10.0, 6.0, next_bass)]
         else:
             sorted_k = sorted(k_steps, key=lambda item: item[0])
             b_hits = []
             for idx_k, (st, _v) in enumerate(sorted_k):
                 nxt = sorted_k[idx_k + 1][0] if idx_k + 1 < len(sorted_k) else 16.0
-                dur_st = max(2.0, min(8.0, nxt - st))
+                dur_st = max(1.5, min(8.0, nxt - st))
                 note_m = bass_midi if idx_k < len(sorted_k) - 1 else (
                     _degree_root_808(chord_degrees[(c_idx + 1) % len(chord_degrees)])
                     if is_b_bar else bass_midi
                 )
-                b_hits.append((st, dur_st, note_m))
-        for st, dur_st, note_m in b_hits:
+                b_hits.append((float(st), float(dur_st), int(note_m)))
+
+        # Emit carrier bass notes with exact tick coordinates so slides clamp strictly inside parent carriers.
+        bar_base_tick = b * ticks_per_bar
+        emitted_carriers: list[tuple[int, int, int, int]] = []  # (start_t, end_t, next_t, midi)
+        for idx_b, (st, dur_st, note_m) in enumerate(b_hits):
+            s_tick = bar_base_tick + int(round(st * ticks_per_bar / 16.0))
+            nxt_st = b_hits[idx_b + 1][0] if idx_b + 1 < len(b_hits) else 16.0
+            nxt_tick = bar_base_tick + int(round(nxt_st * ticks_per_bar / 16.0))
+            len_tick = max(24, min(int(round(dur_st * ticks_per_bar / 16.0)), max(24, nxt_tick - s_tick)))
             bass_notes.append({
                 "channel": 5,
                 "midi": note_m,
-                "start_bar": b + st / 16.0,
-                "length_bars": max(0.125, dur_st / 16.0),
-                "velocity": 0.94,
+                "position_ticks": s_tick,
+                "length_ticks": len_tick,
+                "velocity": 0.90,
                 "color": 0,
             })
-        if bp["slide_808"] and is_b_bar:
-            # Signature FL Piano Roll 808 octave/fifth glide at end of every 2nd bar!
-            slide_target = min(64, bass_midi + (12 if style_key == "uk_drill" else 7))
-            bass_notes.append({
-                "channel": 5,
-                "midi": slide_target,
-                "start_bar": b + 13.0 / 16.0,
-                "length_bars": 2.0 / 16.0,
-                "velocity": 0.88,
-                "slide": True,
-                "color": 0,
-            })
+            emitted_carriers.append((s_tick, s_tick + len_tick, nxt_tick, note_m))
 
-        # Voice-led chords placed at chord boundaries (or rhythmic stabs for house/boom_bap).
+        if bp["slide_808"] and is_b_bar and emitted_carriers:
+            # Pick the last carrier with >= 72 ticks (~3 sixteenths), else the longest carrier in the bar.
+            carrier = next(
+                (c for c in reversed(emitted_carriers) if (c[1] - c[0]) >= 72),
+                max(emitted_carriers, key=lambda c: c[1] - c[0]),
+            )
+            c_start_t, c_end_t, c_next_t, c_midi = carrier
+            max_slide_end = min(c_end_t, c_next_t) - 1  # strictly <= next_note_start - 1 tick!
+            # Prefer a 1-to-2 sixteenth glide strictly inside the parent carrier note.
+            slide_start_t = max(c_start_t + 12, max_slide_end - 48)
+            slide_len_t = max_slide_end - slide_start_t
+            if slide_len_t >= 12 and slide_start_t < max_slide_end:
+                # Musical chord-tone/octave interval <= +12st relative to actual carrier (NEVER +13st!).
+                prefer_oct = style_key == "uk_drill"
+                fifth_in_scale = ((c_midi + 7 - root_pc) % 12) in scale_steps
+                interval = 12 if (prefer_oct or not fifth_in_scale) else 7
+                slide_target = min(64, c_midi + interval)
+                bass_notes.append({
+                    "channel": 5,
+                    "midi": slide_target,
+                    "position_ticks": slide_start_t,
+                    "length_ticks": slide_len_t,
+                    "velocity": 0.86,
+                    "slide": True,
+                    "color": 0,
+                })
+
+        # Voice-led chords placed at chord boundaries (or rhythmic stabs for house).
         if b % chord_span == 0:
             dur_bars = float(min(chord_span, bars - b))
             for cm in voicings[c_idx]:
@@ -2371,41 +2593,108 @@ def sketch_beat_flp(
                         for sub_b in range(int(dur_bars)):
                             chord_notes.append({
                                 "channel": 6, "midi": cm, "start_bar": b + sub_b + stab_s,
-                                "length_bars": stab_d, "velocity": 0.72,
+                                "length_bars": stab_d, "velocity": 0.70,
                             })
                 else:
                     chord_notes.append({
                         "channel": 6, "midi": cm, "start_bar": float(b),
-                        "length_bars": max(0.25, dur_bars - 0.0625), "velocity": 0.70,
+                        "length_bars": max(0.25, dur_bars - 0.0625), "velocity": 0.68,
                     })
 
-        # Memorable call-and-response counter-melody motif (octave lift in second half).
+        # Genre-distinct counter-melody motif with octave-preserving folding (NEVER out-of-key E6 clamp!).
         oct_lift = 12 if (bars >= 8 and b >= bars // 2 and b % 2 == 1) else 0
-        motif_grid = (
-            [(0.0, 2, 0.18), (3.0, 4, 0.18), (6.0, 3, 0.18), (10.0, 2, 0.22), (14.0, 0, 0.12)]
-            if not is_b_bar
-            else [(0.0, 4, 0.18), (4.0, 5, 0.18), (8.0, 4, 0.18), (11.0, 2, 0.18), (14.0, 1, 0.12)]
-        )
+        motif_grid = bp["motif_grid_b"] if is_b_bar else bp["motif_grid_a"]
         for m_step, s_idx, m_dur in motif_grid:
             semi = scale_steps[(deg + s_idx) % len(scale_steps)]
-            m_midi = max(60, min(88, 72 + root_pc + semi + (oct_lift if oct_lift and s_idx >= 3 else 0)))
+            m_midi = 72 + root_pc + semi + (oct_lift if oct_lift and s_idx >= 3 else 0)
+            while m_midi > 84:
+                m_midi -= 12
+            while m_midi < 60:
+                m_midi += 12
             motif_notes.append({
                 "channel": 7,
                 "midi": m_midi,
                 "start_bar": b + m_step / 16.0,
                 "length_bars": m_dur,
-                "velocity": 0.74 if not is_b_bar else 0.78,
+                "velocity": 0.72 if not is_b_bar else 0.76,
             })
 
+    # Build melodic channel specs: real factory .fst graft when FL is installed,
+    # clean key-tuned Pad/Bell Sampler WAV fallback when headless (so all 8 channels sound in FL 2026!).
+    pad_spec: dict[str, Any]
+    if pad_graft is not None:
+        pad_spec = {
+            "name": bp["pad_name"],
+            "kind": "generator",
+            "plugin": "FLEX",
+            "patch_graft": pad_graft,
+            "mixer_track": 7,
+            "color": "#3DB7E8",
+        }
+        pad_source = "factory_fst"
+    elif use_pad_sampler_fallback:
+        pad_spec = {
+            "name": bp["pad_name"],
+            "kind": "sampler",
+            "sample_path": kit_files["pad"],
+            "root_note": pad_root_note,
+            "volume_db": -5.5,
+            "mixer_track": 7,
+            "color": "#3DB7E8",
+        }
+        pad_source = "synth_sampler"
+    else:
+        pad_spec = {
+            "name": bp["pad_name"],
+            "kind": "generator",
+            "plugin": "FLEX",
+            "mixer_track": 7,
+            "color": "#3DB7E8",
+        }
+        pad_source = "bare_generator"
+
+    lead_spec: dict[str, Any]
+    if lead_graft is not None:
+        lead_spec = {
+            "name": bp["lead_name"],
+            "kind": "generator",
+            "plugin": "Sytrus",
+            "patch_graft": lead_graft,
+            "mixer_track": 8,
+            "color": "#C95AE8",
+        }
+        lead_source = "factory_fst"
+    elif use_lead_sampler_fallback:
+        lead_spec = {
+            "name": bp["lead_name"],
+            "kind": "sampler",
+            "sample_path": kit_files["lead"],
+            "root_note": bell_root_note,
+            "volume_db": -3.5,
+            "mixer_track": 8,
+            "color": "#C95AE8",
+        }
+        lead_source = "synth_sampler"
+    else:
+        lead_spec = {
+            "name": bp["lead_name"],
+            "kind": "generator",
+            "plugin": "Sytrus",
+            "mixer_track": 8,
+            "color": "#C95AE8",
+        }
+        lead_source = "bare_generator"
+
+    bass_name = str(bp.get("bass_name") or "808 Sub")
     channels: list[dict[str, Any]] = [
         {"name": "Kick", "kind": "sampler", "sample_path": kit_files["kick"], "mixer_track": 1, "color": "#E0533D", "cut_self": True},
         {"name": "Snare", "kind": "sampler", "sample_path": kit_files["snare"], "mixer_track": 2, "color": "#E8A33D"},
         {"name": "Clap", "kind": "sampler", "sample_path": kit_files["clap"], "mixer_track": 3, "color": "#E8C93D"},
         {"name": "Closed Hat", "kind": "sampler", "sample_path": kit_files["hihat_closed"], "mixer_track": 4, "color": "#7FCF5A", "cut_group": 4, "cut_by": 4},
         {"name": "Open Hat", "kind": "sampler", "sample_path": kit_files["hihat_open"], "mixer_track": 5, "color": "#4FC79A", "cut_group": 5, "cut_by": 4},
-        {"name": "808 Sub", "kind": "sampler", "sample_path": kit_files["808"], "mixer_track": 6, "color": "#8F5AE8", "cut_self": True, "root_note": root_808_note},
-        {"name": bp["pad_name"], "kind": "generator", "plugin": "FLEX", "mixer_track": 7, "color": "#3DB7E8"},
-        {"name": bp["lead_name"], "kind": "generator", "plugin": "Sytrus", "mixer_track": 8, "color": "#C95AE8"},
+        {"name": bass_name, "kind": "sampler", "sample_path": kit_files["808"], "mixer_track": 6, "color": "#8F5AE8", "cut_self": True, "root_note": root_808_note},
+        pad_spec,
+        lead_spec,
     ]
 
     patterns: list[dict[str, Any]] = [
@@ -2423,30 +2712,33 @@ def sketch_beat_flp(
     ]
 
     if bp["sidechain_auto"]:
+        sc_pat = str(bp.get("sidechain_pattern") or "4x4")
         channels.append({
             "name": "Chords Sidechain",
             "kind": "automation_clip",
             "curve_preset": "sidechain_duck",
-            "curve_params": {"pattern": "4x4", "bars": float(bars), "depth": 0.78, "ceiling": 0.8},
+            "curve_params": {"pattern": sc_pat, "bars": float(bars), "depth": 0.78, "ceiling": 0.8},
             "target": {"kind": "mixer_volume", "track": 7},
             "color": "#9858E0",
         })
         placements.append({"channel": 8, "track": 5, "start_bar": 1.0, "length_bars": float(bars)})
 
-    lead_trim_db = -5.5 if "lead" in bp["lead_name"].lower() else -2.5
-    pad_trim_db = -2.5 if "supersaw" in bp["pad_name"].lower() else -1.0
+    # Gain-staged with ~-3.2 dB headroom trim so raw_peak_dbfs <= -1.0 dBFS & true_peak_dbtp <= -1.0 dBTP
+    # across all 6 styles at both 22050 and 44100 Hz (streaming delivery safe out of the box!).
+    lead_trim_db = -8.8 if "lead" in bp["lead_name"].lower() else -5.8
+    pad_trim_db = -6.0 if "supersaw" in bp["pad_name"].lower() else -4.4
     mixer_tracks: dict[str, Any] = {
-        "1": {"name": "Kick", "volume_db": -3.6},
-        "2": {"name": "Snare", "volume_db": -0.8},
-        "3": {"name": "Clap", "volume_db": -2.0},
-        "4": {"name": "Closed Hat", "volume_db": -2.0, "pan": -0.12},
-        "5": {"name": "Open Hat", "volume_db": -3.5, "pan": 0.14},
-        "6": {"name": "808 Sub", "volume_db": -1.8},
+        "1": {"name": "Kick", "volume_db": -6.8},
+        "2": {"name": "Snare", "volume_db": -4.2},
+        "3": {"name": "Clap", "volume_db": -5.4},
+        "4": {"name": "Closed Hat", "volume_db": -5.2, "pan": -0.12},
+        "5": {"name": "Open Hat", "volume_db": -6.7, "pan": 0.14},
+        "6": {"name": bass_name, "volume_db": -5.2},
         "7": {"name": bp["pad_name"], "volume_db": pad_trim_db},
         "8": {"name": bp["lead_name"], "volume_db": lead_trim_db, "pan": 0.08},
     }
 
-    # Kick (1) -> 808 (6) 0.0 sidechain route!
+    # Kick (1) -> 808/Reese (6) 0.0 sidechain route!
     mixer_routes = [{"src": 1, "dst": 6, "sidechain": True}]
 
     built = build_flp(
@@ -2464,19 +2756,18 @@ def sketch_beat_flp(
         mixer_routes=mixer_routes,
         overwrite=overwrite,
         dry_run=dry_run,
-        auto_graft_factory=False,
+        auto_graft_factory=auto_graft_factory,
     )
 
     preview_res: dict[str, Any] | None = None
     if include_preview and not dry_run:
         from . import flp_preview
 
-        preview_wav = out_file.with_name(f"{out_file.stem}_preview.wav")
         preview_res = flp_preview.render_flp_preview(
             out_file,
             output_path=preview_wav,
-            overwrite=True,
-            sample_rate=22050,
+            overwrite=overwrite,
+            sample_rate=preview_sample_rate,
             max_seconds=30.0,
             emulate_sidechain=True,
         )
@@ -2492,6 +2783,8 @@ def sketch_beat_flp(
         "root_808_note": root_808_note,
         "bpm": eff_bpm,
         "bars": bars,
+        "preview_sample_rate": preview_sample_rate,
+        "melodic_sources": {"pad": pad_source, "lead": lead_source},
         "output_path": str(out_file),
         "kit_dir": str(eff_kit_dir),
         "kit_files": kit_files,

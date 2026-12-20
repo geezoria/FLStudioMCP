@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from typing import Any
 
 NOTE_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_NOTE_NAME_RE = re.compile(r"^\s*([A-Ga-g])\s*([#♯b♭]?)\s*(-?\d+)\s*$")
+_NOTE_LETTER_PCS: dict[str, int] = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 
 # Krumhansl-Schmuckler cognitive key profiles (major / minor).
 _KS_MAJOR = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
@@ -33,11 +36,58 @@ _CHORD_TEMPLATES: tuple[tuple[str, str, tuple[int, ...]], ...] = (
     ("min7", "m7", (0, 3, 7, 10)),
     ("7", "7", (0, 4, 7, 10)),
     ("dim", "dim", (0, 3, 6)),
+    ("dim7", "dim7", (0, 3, 6, 9)),
+    ("m7b5", "m7b5", (0, 3, 6, 10)),
     ("sus2", "sus2", (0, 2, 7)),
     ("sus4", "sus4", (0, 5, 7)),
     ("min9", "m9", (0, 3, 7, 10, 2)),
     ("maj9", "maj9", (0, 4, 7, 11, 2)),
+    ("dom9", "9", (0, 4, 7, 10, 2)),
+    ("7#5", "7#5", (0, 4, 8, 10)),
+    ("7b9", "7b9", (0, 4, 7, 10, 1)),
+    ("7alt", "7alt", (0, 4, 8, 10, 1)),
+    ("7alt", "7alt", (0, 4, 8, 10, 3)),
+    ("7alt", "7alt", (0, 4, 6, 10, 1)),
 )
+
+
+def _extract_note_midi(n: dict[str, Any]) -> int:
+    """Resolve MIDI pitch from `midi`, `note`, `key`, or `number` (raising ValueError if missing)."""
+    if not isinstance(n, dict):
+        raise ValueError(f"Expected note dict, got {type(n).__name__}")
+    raw: Any = None
+    for k in ("midi", "note", "key", "number"):
+        if k in n and n[k] is not None:
+            raw = n[k]
+            break
+    if raw is None:
+        raise ValueError(
+            "Note dict is missing pitch key; provide one of 'midi', 'note', 'key', or 'number'"
+        )
+    if isinstance(raw, bool):
+        raise ValueError(f"Note pitch must be an integer 0..127 or note name, got {raw!r}")
+    if isinstance(raw, (int, float)):
+        fval = float(raw)
+        if not math.isfinite(fval):
+            raise ValueError(f"Note pitch must be finite, got {raw!r}")
+        return max(0, min(127, int(round(fval))))
+    if isinstance(raw, str):
+        m = _NOTE_NAME_RE.match(raw)
+        if m:
+            letter, acc, oct_s = m.groups()
+            pc = _NOTE_LETTER_PCS[letter.upper()]
+            if acc in ("#", "♯"):
+                pc += 1
+            elif acc in ("b", "♭"):
+                pc -= 1
+            return max(0, min(127, (int(oct_s) + 1) * 12 + pc))
+        try:
+            fval = float(raw.strip())
+            if math.isfinite(fval):
+                return max(0, min(127, int(round(fval))))
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid note pitch {raw!r}; expected MIDI int 0..127 or note name like 'C4'")
 
 
 def _extract_note_bar_coords(
@@ -47,24 +97,42 @@ def _extract_note_bar_coords(
     beats_per_bar: float = 4.0,
 ) -> tuple[float, float]:
     """Resolve `(time_bars, duration_bars)` from bar, tick, or beat note keys."""
-    ticks_per_bar = max(1.0, float(ppq) * float(beats_per_bar))
-    if "time_bars" in n or "start_bar" in n:
-        t = float(n.get("time_bars", n.get("start_bar", 0.0)))
-    elif "position_ticks" in n:
-        t = float(n["position_ticks"]) / ticks_per_bar
-    elif "time" in n:
-        t = float(n["time"]) / float(beats_per_bar)
-    else:
-        t = 0.0
+    if not isinstance(n, dict):
+        raise ValueError(f"Expected note dict, got {type(n).__name__}")
+    bpb = float(beats_per_bar)
+    ticks_per_bar = max(1.0, float(ppq) * bpb)
+    try:
+        if "time_bars" in n and n["time_bars"] is not None:
+            t = float(n["time_bars"])
+        elif "start_bar" in n and n["start_bar"] is not None:
+            t = float(n["start_bar"])
+        elif "bar" in n and n["bar"] is not None:
+            t = float(n["bar"])
+        elif "position_ticks" in n and n["position_ticks"] is not None:
+            t = float(n["position_ticks"]) / ticks_per_bar
+        elif "start_beats" in n and n["start_beats"] is not None:
+            t = float(n["start_beats"]) / bpb
+        elif "time" in n and n["time"] is not None:
+            t = float(n["time"]) / bpb
+        else:
+            t = 0.0
 
-    if "duration_bars" in n or "length_bars" in n:
-        d = float(n.get("duration_bars", n.get("length_bars", 0.25)))
-    elif "length_ticks" in n:
-        d = float(n["length_ticks"]) / ticks_per_bar
-    elif "duration" in n:
-        d = float(n["duration"]) / float(beats_per_bar)
-    else:
-        d = 0.25
+        if "duration_bars" in n and n["duration_bars"] is not None:
+            d = float(n["duration_bars"])
+        elif "length_bars" in n and n["length_bars"] is not None:
+            d = float(n["length_bars"])
+        elif "length_ticks" in n and n["length_ticks"] is not None:
+            d = float(n["length_ticks"]) / ticks_per_bar
+        elif "duration_beats" in n and n["duration_beats"] is not None:
+            d = float(n["duration_beats"]) / bpb
+        elif "length_beats" in n and n["length_beats"] is not None:
+            d = float(n["length_beats"]) / bpb
+        elif "duration" in n and n["duration"] is not None:
+            d = float(n["duration"]) / bpb
+        else:
+            d = 0.25
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric timing field in note dict: {exc}") from exc
     return t, d
 
 
@@ -78,13 +146,19 @@ def normalize_notes(
     """Normalize heterogeneous Piano Roll / generator / FLP note dicts into canonical bar coordinates."""
     out: list[dict[str, Any]] = []
     for n in notes:
+        if not isinstance(n, dict):
+            raise ValueError(f"Expected note dict in notes list, got {type(n).__name__}")
         if n.get("muted"):
             continue
         if not include_slides and n.get("slide"):
             continue
-        midi = int(n["midi"])
+        midi = _extract_note_midi(n)
         t, d = _extract_note_bar_coords(n, ppq=ppq, beats_per_bar=beats_per_bar)
-        vel = float(n.get("velocity", 0.8))
+        raw_vel = n.get("velocity", 0.8)
+        try:
+            vel = float(0.8 if raw_vel is None else raw_vel)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Note velocity must be a finite number, got {raw_vel!r}") from exc
         if not (math.isfinite(t) and math.isfinite(d) and math.isfinite(vel)):
             raise ValueError("Note time_bars, duration_bars, and velocity must be finite numbers")
         if t < 0.0 or t > 4096.0 or d < 0.0 or d > 4096.0:
@@ -192,7 +266,7 @@ def detect_bar_chords(notes: list[dict[str, Any]], num_bars: int, key_info: dict
                 # Reward chord coverage, penalize unplayed extensions and clashing out-of-chord notes.
                 active_members = sum(1 for pc in chord_pcs if pc_weight[pc] > total_w * 0.05)
                 coverage = active_members / len(chord_pcs)
-                bass_bonus = 0.25 if bass_pc == root else 0.0
+                bass_bonus = 0.45 if bass_pc == root else 0.0
                 diatonic_bonus = 0.12 if chord_pcs <= key_pcs else 0.0
                 simplicity = 0.04 if len(intervals) == 3 else 0.0
                 score = (in_w - 0.8 * out_w) / total_w + 0.45 * coverage + bass_bonus + diatonic_bonus + simplicity
@@ -364,6 +438,34 @@ def _prioritize_chord_pcs(ch: dict[str, Any], max_voices: int = 4) -> list[int]:
     return ranked[: max(1, max_voices)]
 
 
+def _average_polyphony(notes: list[dict[str, Any]]) -> float:
+    """Duration-weighted mean number of simultaneously sounding voices across active intervals."""
+    if not notes:
+        return 0.0
+    events: list[tuple[float, int]] = []
+    for n in notes:
+        t0 = float(n["time_bars"])
+        t1 = t0 + float(n["duration_bars"])
+        if t1 > t0 + 1e-6:
+            events.append((t0, 1))
+            events.append((t1, -1))
+    if not events:
+        return 0.0
+    events.sort(key=lambda item: (item[0], item[1]))
+    active = 0
+    occupied = 0.0
+    voice_time = 0.0
+    prev_t = events[0][0]
+    for t, delta in events:
+        dt = t - prev_t
+        if dt > 1e-6 and active > 0:
+            occupied += dt
+            voice_time += dt * active
+        active += delta
+        prev_t = t
+    return (voice_time / occupied) if occupied > 1e-6 else 0.0
+
+
 def analyze_musical_context(
     notes: list[dict[str, Any]],
     *,
@@ -400,11 +502,13 @@ def analyze_musical_context(
     gap_source = norm_lead if norm_lead is not None else norm
     gaps = detect_melodic_gaps(gap_source, num_bars)
     pitches = [n["midi"] for n in (norm_lead if norm_lead else norm)]
+    avg_poly = round(_average_polyphony(norm), 3)
     out: dict[str, Any] = {
         "ok": True,
         "note_count": len(norm),
         "bars": num_bars,
         "beats_per_bar": beats_per_bar,
+        "avg_polyphony": avg_poly,
         "key": key_info,
         "chords": chords,
         "progression_summary": " | ".join(c["chord"] for c in chords),
@@ -620,9 +724,23 @@ def compose_companion(
                         if s < num_bars:
                             gaps.append({"start_bar": s, "length_bars": float(g["length_bars"])})
 
-        # Sit comfortably in a complementary octave band (avoid masking the lead median).
-        center = 74 if (med is None or med < 66) else 60
-        prev_midi = _nearest_scale_midi(center, scale_pcs)
+        # Place countermelody cleanly ABOVE polyphonic chord voicings (avg_polyphony > 2.2)
+        # when no separate vocal/lead is given; otherwise pick a complementary band around the lead.
+        src_range = context.get("pitch_range") or {}
+        src_max = src_range.get("max_midi")
+        avg_poly = float(context.get("avg_polyphony") or 0.0)
+        if eff_lead_norm is None and avg_poly > 2.2 and src_max is not None:
+            band_lo = min(90, int(src_max) + 1)
+            band_hi = min(102, band_lo + 14)
+            center = min(band_hi - 2, max(band_lo + 4, int(src_max) + 5))
+            prev_midi = _nearest_scale_midi(center, scale_pcs)
+            if prev_midi < band_lo:
+                prev_midi = min(band_hi, prev_midi + 12)
+        else:
+            center = 74 if (med is None or med < 66) else 60
+            band_lo = max(48, center - 9)
+            band_hi = min(92, center + 9)
+            prev_midi = _nearest_scale_midi(center, scale_pcs)
         for gap in gaps:
             g0 = float(gap["start_bar"])
             glen = float(gap["length_bars"])
@@ -649,9 +767,9 @@ def compose_companion(
                 beat_frac = cursor % 0.25
                 on_strong = first_in_gap or beat_frac < 0.03 or abs(beat_frac - 0.25) < 0.03
                 target_pcs = chord_pcs if on_strong else (chord_pcs | scale_pcs)
-                # Prefer smooth voice leading within +/- 9 semitones around center.
+                # Prefer smooth voice leading within the chosen register band.
                 cands = [
-                    m for m in range(max(48, center - 9), min(92, center + 10))
+                    m for m in range(band_lo, band_hi + 1)
                     if (m % 12) in target_pcs
                 ]
                 if not cands:
@@ -884,7 +1002,12 @@ def transfer_groove(
         copy["velocity"] = new_v
         transformed.append(copy)
 
-    transformed.sort(key=lambda item: (float(item.get("time_bars", 0.0)), int(item.get("midi", 0))))
+    transformed.sort(
+        key=lambda item: (
+            float(item.get("time_bars", 0.0)),
+            int(item.get("midi", item.get("note", item.get("key", item.get("number", 0))))),
+        )
+    )
     return {
         "ok": True,
         "groove": groove,

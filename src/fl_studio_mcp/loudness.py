@@ -104,11 +104,13 @@ def measure(path: str) -> dict:
         hop = round(rate / 10)
         k_filter = np.asarray(_k_filter(rate))
         low_filter = signal.butter(4, 200, fs=rate, output="sos")
+        sub_filter = signal.butter(4, [20, 150], btype="bandpass", fs=rate, output="sos")
         k_state = np.zeros((2, 2, channels))
         low_state = np.zeros((len(low_filter), 2, channels))
-        sums = np.zeros((2, 2))
-        squares = np.zeros((2, 2))
-        products = np.zeros(2)
+        sub_state = np.zeros((len(sub_filter), 2, channels))
+        sums = np.zeros((3, 2))
+        squares = np.zeros((3, 2))
+        products = np.zeros(3)
         energy = []
         bands = np.zeros(len(BANDS))
         sample_peak = true_peak = total_power = 0.0
@@ -126,11 +128,14 @@ def measure(path: str) -> dict:
             full = len(power) // hop * hop
             energy.extend(power[:full].reshape(-1, hop).mean(axis=1))
             low, low_state = signal.sosfilt(low_filter, x, axis=0, zi=low_state)
-            for i, values in enumerate((x, low)):
-                lr = values[:, [0, -1]]
-                sums[i] += lr.sum(axis=0)
-                squares[i] += (lr*lr).sum(axis=0)
-                products[i] += np.dot(lr[:, 0], lr[:, 1])
+            sub, sub_state = signal.sosfilt(sub_filter, x, axis=0, zi=sub_state)
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                for i, values in enumerate((x, low, sub)):
+                    lr = values[:, [0, -1]]
+                    lr_safe = np.where(np.abs(lr) < 1e-30, 0.0, lr)
+                    sums[i] += lr_safe.sum(axis=0)
+                    squares[i] += (lr_safe * lr_safe).sum(axis=0)
+                    products[i] += float(np.dot(lr_safe[:, 0], lr_safe[:, 1]))
 
             # Include filter context on both sides of each internal block boundary.
             joined = np.concatenate([tail, x])
@@ -160,6 +165,34 @@ def measure(path: str) -> dict:
             return None
         covariance = products[index] - np.prod(sums[index])/frames
         return float(np.clip(covariance / math.sqrt(np.prod(var)), -1, 1))
+
+    def mono_loss(index, *, min_avg_power=0.0):
+        raw_sq_sum = float(squares[index].sum())
+        if raw_sq_sum <= 0.0:
+            return None
+        if channels != 2:
+            if (raw_sq_sum / (2.0 * frames)) < min_avg_power:
+                return None
+            return 0.0
+        ac_sq = np.maximum(0.0, squares[index] - (sums[index] ** 2) / frames)
+        stereo_avg = 0.5 * float(ac_sq.sum())
+        if stereo_avg <= 1e-18:
+            stereo_avg = 0.5 * raw_sq_sum
+            if stereo_avg <= 1e-18 or (stereo_avg / frames) < min_avg_power:
+                return None
+            mono_energy = max(0.0, 0.25 * (raw_sq_sum + 2.0 * float(products[index])))
+        else:
+            if (stereo_avg / frames) < min_avg_power:
+                return None
+            ac_prod = float(products[index] - (sums[index, 0] * sums[index, 1]) / frames)
+            mono_energy = max(0.0, 0.25 * (float(ac_sq.sum()) + 2.0 * ac_prod))
+        if mono_energy <= 1e-18:
+            return -60.0
+        return round(max(-60.0, min(0.0, 10.0 * math.log10(mono_energy / stereo_avg))), 3) + 0.0
+
+    dc_offset = round(float(np.max(np.abs(sums[0] / frames))), 6)
+    mono_loss_db = mono_loss(0)
+    low_end_mono_loss_db = mono_loss(2, min_avg_power=1e-10)
 
     momentary = _windows(energy, 4)
     short = _windows(energy, 30)
@@ -191,6 +224,9 @@ def measure(path: str) -> dict:
         "correlation": correlation(0),
         "low_end_correlation": correlation(1),
         "width_side_mid": math.sqrt(side/mid) if mid > 0 else None,
+        "dc_offset": dc_offset,
+        "mono_loss_db": mono_loss_db,
+        "low_end_mono_loss_db": low_end_mono_loss_db,
         "bands": band_report,
         "seconds": frames/rate,
         "sample_rate": rate,
@@ -245,6 +281,7 @@ def delivery_compliance_check(
     low_corr = _finite_opt(rep.get("low_end_correlation"))
     corr = _finite_opt(rep.get("correlation"))
     eff_mono_loss = _finite_opt(mono_loss_db if mono_loss_db is not None else rep.get("mono_loss_db"))
+    eff_low_mono_loss = _finite_opt(rep.get("low_end_mono_loss_db"))
     eff_dc = _finite_opt(dc_offset if dc_offset is not None else rep.get("dc_offset"))
 
     issues: list[str] = []
@@ -264,6 +301,8 @@ def delivery_compliance_check(
             issues.append(f"Quiet master ({lufs:+.1f} LUFS) is well below commercial streaming (-14 LUFS) and club (-8 LUFS) targets.")
     if eff_mono_loss is not None and eff_mono_loss < -3.0:
         issues.append(f"Severe mono-sum loss ({eff_mono_loss:.1f} dB): check low-end/stereo phase translation.")
+    if eff_low_mono_loss is not None and eff_low_mono_loss < -3.0:
+        issues.append(f"Severe low-end (<150 Hz) mono-sum loss ({eff_low_mono_loss:.1f} dB): bass cancels in mono club PAs.")
     if low_corr is not None and low_corr < 0.0:
         issues.append(f"Negative low-end correlation ({low_corr:+.2f}): sub/bass cancels in mono club PAs.")
     elif corr is not None and corr < 0.0:
@@ -343,7 +382,11 @@ def delivery_compliance_check(
                     plat_notes.append(f"Quieter than {tgt_lufs:+.1f} LUFS target ({lufs_delta:+.1f} LU).")
 
         # Phase / mono / DC sanity checks
-        mono_bad = (eff_mono_loss is not None and eff_mono_loss < -3.0) or (low_corr is not None and low_corr < 0.0)
+        mono_bad = (
+            (eff_mono_loss is not None and eff_mono_loss < -3.0)
+            or (eff_low_mono_loss is not None and eff_low_mono_loss < -3.0)
+            or (low_corr is not None and low_corr < 0.0)
+        )
         if mono_bad:
             if kind == "club":
                 status = "fail"
@@ -379,6 +422,7 @@ def delivery_compliance_check(
         "true_peak_dbtp": round(tp, 2) if tp is not None else None,
         "lra_lu": round(lra, 2) if lra is not None else None,
         "mono_loss_db": round(eff_mono_loss, 2) if eff_mono_loss is not None else None,
+        "low_end_mono_loss_db": round(eff_low_mono_loss, 2) if eff_low_mono_loss is not None else None,
         "dc_offset": round(eff_dc, 5) if eff_dc is not None else None,
         "platforms": platforms,
         "overall_ready_for": overall_ready_for,
@@ -407,6 +451,8 @@ def report(path, target_lufs=-14.0):
             flags.append(f"Check polarity and mono compatibility in the {area}.")
     if data["crest_db"] is not None and data["crest_db"] < 6:
         flags.append("Crest factor is below 6 dB. Audition less limiting or compression.")
+    if data.get("dc_offset") is not None and abs(data["dc_offset"]) > 0.01:
+        flags.append(f"DC offset ({data['dc_offset']:.4f}) detected. Apply a 20–30 Hz high-pass filter.")
     for name, band in data["bands"].items():
         if band["relative_db"] is not None and band["relative_db"] > -2:
             flags.append(f"{name} contains most of the energy. Compare that band with a reference.")

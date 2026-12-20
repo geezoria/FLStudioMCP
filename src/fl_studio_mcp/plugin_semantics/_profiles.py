@@ -51,7 +51,7 @@ def _profile(
     return {"canonical_name": canonical, "category": category, "vendor": vendor, "aliases": tuple(aliases), "controls": controls}
 
 
-# Curated Plugin Profiles (39 real FL Stock + Top 3rd-Party VSTs)
+# Curated Plugin Profiles (40 real FL Stock + Top 3rd-Party VSTs)
 PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
     # ---------------- 3rd-Party Synths (8) ----------------
     "Serum": _profile("Serum", "synth", "Xfer Records", ("Xfer Serum", "Serum 2", "SerumFX"), {
@@ -399,7 +399,6 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "sub_level": _ctrl(r"^sub-?harmonic\s*(?:1\s*)?(?:level|vol)?$", r"\bsub-?harmonic\b"),
         "wt_pos": _ctrl(r"^timbre\s*1\s*&\s*2\s*mix$", r"^image\s*time\s*offset$", r"\btimbre\s*mix\b"),
         "wt_warp": _ctrl(r"^prism\s*amount$", r"^harmonizer\s*mix$", r"^phaser\s*mix$", r"\bprism\b"),
-        "fm_amount": _ctrl(r"^harmonic\s*blur\s*amount$", r"^fm\s*(?:amount|depth)$", r"\bblur\s*amount\b"),
         "lfo_rate": _ctrl(r"^filter\s*1\s*lfo\s*speed$", r"^lfo\s*speed$", r"\blfo\s*(?:speed|rate)\b"),
         "lfo_depth": _ctrl(r"^filter\s*1\s*lfo\s*(?:amount|level)$", r"^lfo\s*(?:amount|level|depth)$"),
         "unison_voices": _ctrl(r"^unison\s*order$"),
@@ -476,7 +475,7 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "mix": _ctrl(r"^reverb\s*mix$", r"^delay\s*mix$"),
         "output_gain": _ctrl(r"^volume$", r"^master\s*volume$", safe_range=(0.05, 0.95)),
     }),
-    # ---------------- FL Studio Stock FX (13) ----------------
+    # ---------------- FL Studio Stock FX (14) ----------------
     "Fruity Parametric EQ 2": _profile("Fruity Parametric EQ 2", "fx", "Image-Line", ("Parametric EQ 2", "PEQ2", "Fruity Parametric EQ2"), {
         "highpass_hz": _ctrl(r"^band\s*1\s*freq(?:uency)?$", r"\bhigh\s*pass\b"),
         "lowpass_hz": _ctrl(r"^band\s*7\s*freq(?:uency)?$", r"\blow\s*pass\b"),
@@ -555,14 +554,34 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "wet": _ctrl(r"^time\s*mix(?:\s*level)?$", r"^wet$"),
         "attack_ms": _ctrl(r"^attack(?:\s*time)?$", r"^vol(?:ume)?\s*attack$"),
         "release_ms": _ctrl(r"^release(?:\s*time)?$", r"^vol(?:ume)?\s*release$"),
-        "lfo_rate": _ctrl(r"^time\s*slot$", r"^volume\s*slot$"),
-        "lfo_depth": _ctrl(r"^volume\s*(?:depth|amount|scale)$", r"^tension$", r"^declick$"),
         "output_gain": _ctrl(r"^(?:main|master|output)\s*(?:level|vol(?:ume)?|gain)$", safe_range=(0.05, 0.95)),
     }),
     "Fruity Balance": _profile("Fruity Balance", "fx", "Image-Line", ("FL Balance", "FruityBalance"), {
         "output_gain": _ctrl(r"^volume$", r"^gain$", r"^level$", safe_range=(0.0, 0.95)),
-        "stereo_width": _ctrl(r"^pan(?:ning)?$", r"^balance$"),
     }),
+    "Fruity Stereo Shaper": _profile(
+        "Fruity Stereo Shaper",
+        "fx",
+        "Image-Line",
+        ("Stereo Shaper", "StereoShaper", "FL Stereo Shaper", "FruityStereoShaper"),
+        {
+            "stereo_width": _ctrl(
+                r"^stereo\s*(?:width|spread)$",
+                r"^stereo\s*separation$",
+                r"^side\s*level$",
+                r"^in/?out\s*difference$",
+                r"^right\s*(?:into|to|->)\s*left$",
+                r"^left\s*(?:into|to|->)\s*right$",
+            ),
+            "delay_time": _ctrl(r"^(?:stereo\s*)?delay(?:\s*time)?$"),
+            "pre_delay": _ctrl(r"^phase(?:\s*(?:offset|shift))?$", r"^pre/?post(?:\s*delay)?$"),
+            "mix": _ctrl(r"^mix$", r"^dry/?wet$", r"^wet(?:\s*level)?$"),
+            "output_gain": _ctrl(
+                r"^(?:post|output|main|master)\s*(?:gain|vol(?:ume)?|level)$",
+                safe_range=(0.05, 0.95),
+            ),
+        },
+    ),
     "Fruity WaveShaper": _profile("Fruity WaveShaper", "fx", "Image-Line", ("WaveShaper", "Fruity Waveshaper", "FruityWaveShaper"), {
         "drive": _ctrl(r"^pre(?:\s*-?\s*amp)?$", r"^input(?:\s*gain)?$", r"^drive$"),
         "saturation": _ctrl(r"^tension$", r"^bias$", r"^saturation$", r"^curve$"),
@@ -581,11 +600,9 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
     }),
     "Fruity Peak Controller": _profile("Fruity Peak Controller", "fx", "Image-Line", ("Peak Controller", "PeakController", "FruityPeakController"), {
         "threshold": _ctrl(r"^(?:peak:?\s*)?base$", r"\bpeak.*base\b"),
-        "makeup_gain": _ctrl(r"^(?:peak:?\s*)?vol(?:ume)?$", r"\bpeak.*vol(?:ume)?\b"),
         "release_ms": _ctrl(r"^(?:peak:?\s*)?decay$", r"\bpeak.*decay\b"),
         "lfo_rate": _ctrl(r"^(?:lfo:?\s*)?(?:speed|rate)$", r"\blfo.*(?:speed|rate)\b"),
         "lfo_depth": _ctrl(r"^(?:lfo:?\s*)?(?:vol(?:ume)?|depth|amount)$", r"\blfo.*(?:vol(?:ume)?|depth|amount)\b"),
-        "saturation": _ctrl(r"^(?:peak:?\s*)?tension$", r"\btension\b"),
     }),
 }
 

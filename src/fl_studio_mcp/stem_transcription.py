@@ -56,6 +56,10 @@ CHORD_TEMPLATES: tuple[tuple[str, str, tuple[int, ...]], ...] = (
     ("maj7", "maj7", (0, 4, 7, 11)),
     ("min7", "m7", (0, 3, 7, 10)),
     ("dom7", "7", (0, 4, 7, 10)),
+    ("maj9", "maj9", (0, 4, 7, 11, 2)),
+    ("min9", "m9", (0, 3, 7, 10, 2)),
+    ("dom9", "9", (0, 4, 7, 10, 2)),
+    ("m7b5", "m7b5", (0, 3, 6, 10)),
     ("sus2", "sus2", (0, 2, 7)),
     ("sus4", "sus4", (0, 5, 7)),
     ("dim", "dim", (0, 3, 6)),
@@ -654,7 +658,12 @@ def _build_chord_template_matrix() -> tuple[Any, list[tuple[int, str, str, tuple
 
 
 def _window_chroma_stereo(seg_stereo: Any, sr: int) -> tuple[Any, Any]:
-    """Compute incoherent stereo 12-bin chroma `(full_chroma, bass_chroma)` over 55-2200 Hz."""
+    """Compute register-weighted stereo 12-bin chroma `(chord_chroma, bass_chroma)` over 55-2200 Hz.
+
+    Weights mid-register harmonic chroma (`130-900 Hz`) heavily over melody/overtone
+    frequencies (`> 900 Hz`) and uses low-frequency-emphasized `55-240 Hz` bass chroma
+    so extended 9th chords and melody-topped progressions transcribe accurately.
+    """
     np, _ = _require_dsp()
     n = seg_stereo.shape[0]
     n_fft = min(4096, 1 << max(8, (min(n, 4096) - 1).bit_length()))
@@ -680,7 +689,7 @@ def _window_chroma_stereo(seg_stereo: Any, sr: int) -> tuple[Any, Any]:
         pwr_acc += (spec_l.real ** 2 + spec_l.imag ** 2) + (spec_r.real ** 2 + spec_r.imag ** 2)
     pwr_acc /= float(n_frames)
 
-    def _fold(mask: Any) -> Any:
+    def _fold(mask: Any, *, register_weights: Any | None = None, compress_exp: float = 1.0) -> Any:
         f_sub = freqs[mask]
         p_sub = pwr_acc[mask]
         if f_sub.size == 0 or float(np.sum(p_sub)) <= 1e-18:
@@ -691,14 +700,30 @@ def _window_chroma_stereo(seg_stereo: Any, sr: int) -> tuple[Any, Any]:
         # Soft Gaussian around exact semitones suppresses broadband/inharmonic noise.
         tune_w = np.exp(-0.5 * (dev / 0.24) ** 2)
         weighted = p_sub * tune_w
+        if register_weights is not None:
+            weighted = weighted * register_weights
         pcs = (nearest.astype(int) % 12)
         chroma = np.zeros(12, dtype=np.float64)
         for pc in range(12):
             chroma[pc] = float(np.sum(weighted[pcs == pc]))
+        if compress_exp != 1.0:
+            chroma = np.power(np.maximum(chroma, 0.0), compress_exp)
         return chroma
 
-    full_c = _fold(mask_full)
-    bass_c = _fold(mask_bass)
+    f_full = freqs[mask_full]
+    # Mid-register harmonic bed (130-900 Hz, peaking 130-660 Hz) dominates chord identity,
+    # while melody register (> 900 Hz) is strongly downweighted so top vocals/leads don't skew chords.
+    chord_reg_w = np.where(
+        f_full < 130.0,
+        0.90,
+        np.where(f_full <= 660.0, 1.0, np.where(f_full <= 900.0, 0.65, 0.12)),
+    )
+    full_c = _fold(mask_full, register_weights=chord_reg_w, compress_exp=0.65)
+
+    # Emphasize the lowest sounding bass root inside 55-240 Hz over inner chord voices near 200-240 Hz.
+    f_bass = freqs[mask_bass]
+    bass_reg_w = np.power(120.0 / np.maximum(f_bass, 55.0), 1.5) if f_bass.size else None
+    bass_c = _fold(mask_bass, register_weights=bass_reg_w, compress_exp=1.0)
     return full_c, bass_c
 
 
@@ -729,7 +754,13 @@ def _voice_lead_chord(root_pc: int, intervals: tuple[int, ...], prev_voicing: li
                 best_cost = cost
                 best_voicing = voicing
     if best_voicing is None:
-        best_voicing = [60 + root_pc + iv for iv in intervals]
+        voicing = [60 + root_pc]
+        for iv in intervals[1:]:
+            nxt = 60 + ((root_pc + iv) % 12)
+            while nxt <= voicing[-1]:
+                nxt += 12
+            voicing.append(nxt)
+        best_voicing = voicing
     return best_voicing
 
 
@@ -939,29 +970,32 @@ def transcribe_harmonic_stem(
         c_unit = chroma / c_norm
         c_unit[np.abs(c_unit) < 1e-30] = 0.0
 
-        # Polyphony gate: require at least 2 distinct pitch classes with >= 18% of peak bin
-        # so single monophonic tones don't hallucinate phantom chords.
+        # Polyphony gate: require at least 2 distinct pitch classes with >= 24% of peak bin
+        # (in compressed amplitude chroma) so single monophonic tones don't hallucinate chords.
         c_max = float(np.max(c_unit))
-        active_pcs = int(np.sum(c_unit >= 0.18 * c_max))
+        active_pcs = int(np.sum(c_unit >= 0.24 * c_max))
         if active_pcs < 2:
             raw_windows.append(None)
             continue
 
-        scores = templates @ c_unit
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            scores = templates @ c_unit
+        bass_sum = float(np.sum(bass_c))
         bass_max = float(np.max(bass_c))
-        bass_root = int(np.argmax(bass_c)) if bass_max > 1e-12 else -1
+        # Apply +0.12 bass-root bonus whenever 55-240 Hz exhibits a clear dominant bass peak.
+        clear_bass = bass_max > 1e-12 and bass_sum > 1e-12 and (bass_max / bass_sum) >= 0.30
+        bass_root = int(np.argmax(bass_c)) if clear_bass else -1
 
         best_idx = -1
         best_val = -1e9
         best_cos = 0.0
         for idx_t, (root_pc, qual, _label, intervals) in enumerate(meta):
             cos = float(scores[idx_t])
-            # Mild tie-breakers: bass root agreement and triad simplicity when extensions aren't sounding.
-            bonus = 0.03 if (bass_root == root_pc) else 0.0
+            bonus = 0.12 if (bass_root == root_pc) else 0.0
             if len(intervals) == 3:
                 bonus += 0.015
-            # Penalize chords missing a defining chord tone (< 8% of peak chroma).
-            missing = sum(1 for iv in intervals if c_unit[(root_pc + iv) % 12] < 0.08 * c_max)
+            # Penalize chords missing a defining chord tone (< 22% of peak compressed chroma).
+            missing = sum(1 for iv in intervals if c_unit[(root_pc + iv) % 12] < 0.22 * c_max)
             val = cos + bonus - 0.12 * missing
             if val > best_val:
                 best_val = val

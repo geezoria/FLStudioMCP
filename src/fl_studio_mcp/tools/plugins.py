@@ -594,6 +594,10 @@ def _audition_mixer_fx_sound(
             stereo_w = closed_loop_sound._measure_wav_stereo_width(wav)
         except Exception:
             stereo_w = 0.0
+        try:
+            peakiness = closed_loop_sound._measure_wav_spectral_peakiness(wav)
+        except Exception:
+            peakiness = 0.25
         return {
             "ok": True,
             "silent": bool(cap.get("silent_capture")),
@@ -604,6 +608,7 @@ def _audition_mixer_fx_sound(
             "rms_dbfs": feat["rms_dbfs"],
             "attack_ms": feat["attack_ms"],
             "stereo_width": stereo_w,
+            "spectral_peakiness": peakiness,
         }
     finally:
         if cap and cap.get("temporary"):
@@ -984,7 +989,7 @@ def register(tools: ToolRegistrar) -> None:
         Inspects a live Channel Rack generator (`channel`, 0-based) or Mixer FX slot (`track`,
         0 = Master / 1..N inserts, plus 0-based `slot`) via the bridge, strips VST wrapper noise
         (`MIDI CC #0..127`, aftertouch, pitch bend, blank/placeholder parameters), prioritizes
-        user live-learned profiles over curated profiles for 33 FL stock and top 3rd-party plugins,
+        user live-learned profiles over curated profiles for 40 FL stock and top 3rd-party plugins,
         and falls back to fuzzy token scoring for unknown VSTs. Reports honest
         `profile_verification` (`verified_live`, `curated_unverified_vst`, or `heuristic_fuzzy`);
         pass `learn_profile=True` on a live plugin to cache its verified live mapping locally.
@@ -1116,7 +1121,17 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         macro: Annotated[
             str | None,
-            Field(description="Semantic sound-design macro name or alias: `'brighter'`, `'darker'`, `'pluck'`, `'pad_swell'`, `'punchier'`, `'warmer'`, `'wider'`, `'narrower'`, `'wetter'`, `'drier'`, `'tighter_bass'`, `'snappier'`, or aliases such as `'sub_heavy'`."),
+            Field(
+                description=(
+                    "Semantic sound-design macro name or unified alias — core macros: "
+                    "`'brighter'`, `'darker'`, `'pluck'`, `'pad_swell'`, `'punchier'`, `'warmer'`, "
+                    "`'wider'`, `'narrower'`, `'wetter'`, `'drier'`, `'tighter_bass'`, `'snappier'`; "
+                    "EDM-native macros: `'supersaw'`, `'reese_mid'`, `'sub_pure'`, `'neuro_growl'`, "
+                    "`'acid_303'`, `'fm_pluck'`, `'chord_stab'`, `'wobble_sub'`, `'sub_drop'`; "
+                    "and unified aliases such as `'reese_bass'`, `'supersaw_lead'`, `'pluck_arp'`, "
+                    "`'acid'`, `'neuro'`, `'growl'`, `'wobble'`, `'sub_heavy'`."
+                ),
+            ),
         ] = None,
         intensity: Annotated[
             float,
@@ -1784,15 +1799,15 @@ def register(tools: ToolRegistrar) -> None:
         ] = 0,
         intent: Annotated[
             str | None,
-            Field(description="Named acoustic archetype or relative intent (e.g. `'plucky_lead'`, `'warm_pad'`, `'reese_bass'`, `'sub_bass'`, `'bright_lead'`, `'dark_pad'`, `'punchy_bass'`, `'brighter'`, `'darker'`, `'snappier'`, `'wider'`, `'tighter_bass'`)."),
+            Field(description="Named acoustic archetype, EDM preset, or relative intent (`'plucky_lead'`, `'warm_pad'`, `'reese_bass'`, `'reese_mid'`, `'sub_pure'`, `'sub_bass'`, `'bright_lead'`, `'dark_pad'`, `'punchy_bass'`, `'supersaw'`, `'acid_303'`, `'neuro_growl'`, `'wobble_sub'`, `'sub_drop'`, `'brighter'`, `'darker'`, `'snappier'`, `'wider'`, `'tighter_bass'`, or aliases `'supersaw_lead'`, `'pluck_arp'`, `'acid'`, `'neuro'`, `'wobble'`)."),
         ] = None,
         reference_path: Annotated[
             str | None,
-            Field(description="Optional path to a reference WAV/audio file whose 6-D timbral profile (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`) becomes the optimization target."),
+            Field(description="Optional path to a reference WAV/audio file whose 7-D timbral profile (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`, `spectral_peakiness`) becomes the optimization target."),
         ] = None,
         target_features: Annotated[
             dict[str, float] | None,
-            Field(description="Optional explicit target feature overrides mapping timbral metrics (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`) to numeric goals."),
+            Field(description="Optional explicit target feature overrides mapping timbral metrics (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`, `spectral_peakiness`) to numeric goals."),
         ] = None,
         max_iterations: Annotated[
             int,
@@ -1887,14 +1902,22 @@ def register(tools: ToolRegistrar) -> None:
                     anchor_ticks=(fx_playhead or {}).get("position_ticks"),
                     anchor_bars=(fx_playhead or {}).get("position_bars"),
                 )
-            if isinstance(aud, dict) and "stereo_width" not in aud and aud.get("path"):
+            if isinstance(aud, dict) and aud.get("path"):
                 p = Path(str(aud["path"]))
                 if p.is_file():
-                    try:
-                        sw = closed_loop_sound._measure_wav_stereo_width(p)
-                    except Exception:
-                        sw = 0.0
-                    aud = {**aud, "stereo_width": sw}
+                    extra: dict[str, Any] = {}
+                    if "stereo_width" not in aud:
+                        try:
+                            extra["stereo_width"] = closed_loop_sound._measure_wav_stereo_width(p)
+                        except Exception:
+                            extra["stereo_width"] = 0.0
+                    if "spectral_peakiness" not in aud:
+                        try:
+                            extra["spectral_peakiness"] = closed_loop_sound._measure_wav_spectral_peakiness(p)
+                        except Exception:
+                            extra["spectral_peakiness"] = 0.25
+                    if extra:
+                        aud = {**aud, **extra}
             return aud
 
         # Capture baseline once so relative intents anchor to the live patch without double-auditioning.

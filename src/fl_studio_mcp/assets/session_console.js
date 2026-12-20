@@ -43,6 +43,10 @@
   var abLast = null;
   var abPeaks = { a: null, b: null };
   var abPeakUris = { a: null, b: null };
+  var abLoop = false;
+  var abLevelMatch = false;
+  // Persistent Windows manual reload steps shown inside the Sync Banner.
+  var syncSteps = null;
   // Connection mode for standalone browser SSE / polling lifecycle.
   var connMode = "poll";
   var sseSource = null;
@@ -79,12 +83,39 @@
     if (content != null) el.textContent = String(content);
     return el;
   }
+  function dismissToast() {
+    var t = $("toast");
+    clearTimeout(toast.timer);
+    toast.timer = null;
+    if (!t) return;
+    t.className = "";
+    t.replaceChildren();
+    text(t, "");
+  }
   function toast(msg, isErr) {
     var t = $("toast");
+    clearTimeout(toast.timer);
+    toast.timer = null;
+    t.replaceChildren();
     text(t, msg);
     t.className = "show" + (isErr ? " err" : "");
-    clearTimeout(toast.timer);
-    toast.timer = setTimeout(function () { t.className = ""; }, 3500);
+    if (isErr) {
+      var closeBtn = make("button", "toast-dismiss");
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", "Dismiss error");
+      closeBtn.title = "Dismiss error";
+      closeBtn.addEventListener("click", dismissToast);
+      t.appendChild(closeBtn);
+    } else {
+      toast.timer = setTimeout(function () { t.className = ""; }, 3500);
+    }
+  }
+  function isBridgeOffline() {
+    return !!(state.bridge && state.bridge.connected === false);
+  }
+  function isTypingTarget(target) {
+    var tag = target && typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!(target && target.isContentEditable);
   }
 
   // ---- JSON-RPC over postMessage (MCP Apps) ---------------------------------
@@ -282,11 +313,27 @@
           state.sync = data.sync;
         }
       } else if (!result.isError && isSyncPayload(data) && (
-        kind === "sync_reload" || kind === "sync_mark_reloaded" ||
+        kind === "sync_reload" || kind === "sync_mark_reloaded" || kind === "sync_save" ||
         (Object.prototype.hasOwnProperty.call(SYNC_STATES, data.state.trim().toLowerCase()) &&
          ("needs_reload" in data || "safe_to_edit_offline" in data))
       )) {
         state.sync = data;
+      }
+      if (!result.isError && kind === "sync_reload") {
+        if (Array.isArray(data.steps) && data.steps.length) {
+          syncSteps = data.steps.filter(function (item) {
+            return item != null && String(item).trim() !== "";
+          }).map(String);
+        } else if (data.manual_reload_required) {
+          var rg = data.reload_guidance && typeof data.reload_guidance === "object" ? data.reload_guidance : null;
+          var manualText = (rg && rg.guidance) || data.hint ||
+            "Reopen in FL Studio via File > Recent files, then click Mark Reloaded.";
+          syncSteps = [String(manualText)];
+        } else if (data.reloaded === true) {
+          syncSteps = null;
+        }
+      } else if (!result.isError && (kind === "sync_mark_reloaded" || kind === "sync_save")) {
+        syncSteps = null;
       }
       if ((kind || isConsole) && data.journal_entry && typeof data.journal_entry === "object") {
         state.journal = [data.journal_entry].concat(Array.isArray(state.journal) ? state.journal : []);
@@ -310,6 +357,7 @@
     job_cancel: "job_cancel",
     sync_reload: "sync_handoff",
     sync_mark_reloaded: "sync_handoff",
+    sync_save: "sync_handoff",
     transport_play: "play",
     transport_stop: "stop",
     project_save: "save"
@@ -324,6 +372,9 @@
 
   function resolveToolCall(kind, rawArgs) {
     var name = (state.tools && state.tools[kind]) || V2_TOOLS[kind] || SYNC_TOOLS[kind];
+    if (!name && kind === "sync_save") {
+      name = (state.tools && state.tools.sync_reload) || (isCompactToolMode() ? "fl_flp" : SYNC_TOOLS.sync_reload);
+    }
     if (!name && TRANSPORT_TOOLS[kind]) {
       name = isCompactToolMode() ? TRANSPORT_COMPACT_ROUTERS[kind] : TRANSPORT_TOOLS[kind];
     }
@@ -361,12 +412,13 @@
       if (num(m.index) != null) args.index = m.index;
       if (num(m.slot) != null) args.slot = m.slot;
       if (m.location === "channel" || m.location === "mixer") args.location = m.location;
-    } else if ((kind === "sync_reload" || kind === "sync_mark_reloaded") &&
+    } else if ((kind === "sync_reload" || kind === "sync_mark_reloaded" || kind === "sync_save") &&
                (name === "project_sync_handoff" || routerAction === "sync_handoff")) {
       var s = state.sync && typeof state.sync === "object" ? state.sync : {};
       var syncPath = args.project_path || s.project_path || p.path || "";
       args = {
-        mode: kind === "sync_reload" ? "reload_after_edit" : "mark_reloaded"
+        mode: kind === "sync_save" ? "save_and_prepare"
+          : (kind === "sync_reload" ? "reload_after_edit" : "mark_reloaded")
       };
       if (syncPath) args.project_path = syncPath;
     }
@@ -432,6 +484,8 @@
             }
           } else if (kind === "sync_mark_reloaded") {
             toast((sc && sc.hint) || "Marked project as reloaded in FL Studio");
+          } else if (kind === "sync_save") {
+            toast((sc && sc.hint) || "Saved in FL Studio");
           } else if (kind === "transport_play") {
             toast(sc && sc.is_playing === false ? "Playback paused" : "Playback started");
           } else if (kind === "transport_stop") {
@@ -506,7 +560,7 @@
     );
   }
 
-  function topJournalNeedsFlUndo() {
+  function topUndoableJournalEntry() {
     var items = Array.isArray(state.journal) ? state.journal : [];
     for (var i = 0; i < items.length; i++) {
       var j = items[i];
@@ -516,10 +570,18 @@
       var strat = typeof j.strategy === "string" ? j.strategy.trim().toLowerCase() : "";
       if (strat === "noop") continue;
       if (j.ok === false && strat !== "checkpoint") continue;
-      if (strat === "fl_undo") return true;
-      if (!strat && /\b(?:fl_undo|project\.undo|native undo stack)\b/i.test(summary)) return true;
-      return false;
+      return j;
     }
+    return null;
+  }
+
+  function topJournalNeedsFlUndo() {
+    var j = topUndoableJournalEntry();
+    if (!j) return false;
+    var summary = String(j.summary || "");
+    var strat = typeof j.strategy === "string" ? j.strategy.trim().toLowerCase() : "";
+    if (strat === "fl_undo") return true;
+    if (!strat && /\b(?:fl_undo|project\.undo|native undo stack)\b/i.test(summary)) return true;
     return false;
   }
 
@@ -641,9 +703,15 @@
   function renderSyncBanner() {
     var banner = $("sync-banner");
     var s = state.sync;
+    var stepsEl = $("sync-steps");
     if (!isSyncPayload(s)) {
+      syncSteps = null;
       banner.hidden = true;
       banner.className = "sync-banner hidden";
+      if (stepsEl) {
+        stepsEl.hidden = true;
+        stepsEl.replaceChildren();
+      }
       return;
     }
     var key = String(s.state).trim().toLowerCase();
@@ -677,9 +745,39 @@
     text($("sync-hint"), hintText);
 
     var isAhead = key === "disk_ahead";
-    $("sync-actions").hidden = !isAhead;
+    var isDirty = key === "fl_dirty";
+    if (!isAhead) syncSteps = null;
+    if (stepsEl) {
+      stepsEl.replaceChildren();
+      var shownSteps = [];
+      if (isAhead) {
+        if (Array.isArray(syncSteps) && syncSteps.length) {
+          shownSteps = syncSteps;
+        } else if (Array.isArray(s.steps) && s.steps.length) {
+          shownSteps = s.steps.filter(function (st) { return st != null && String(st).trim() !== ""; }).map(String);
+        } else if (s.reload_guidance && typeof s.reload_guidance === "object" &&
+                   s.reload_guidance.requires_manual_recent_files === true && s.reload_guidance.guidance) {
+          shownSteps = [String(s.reload_guidance.guidance)];
+        }
+      }
+      stepsEl.hidden = !shownSteps.length;
+      shownSteps.forEach(function (step) {
+        stepsEl.appendChild(make("li", null, step));
+      });
+    }
+
+    $("sync-actions").hidden = !(isAhead || isDirty);
+    var btnSave = $("btn-sync-save");
     var btnReload = $("btn-sync-reload");
     var btnAck = $("btn-sync-ack");
+    var offline = isBridgeOffline();
+    if (btnSave) {
+      btnSave.hidden = !isDirty;
+      btnSave.disabled = busy || !isDirty || offline;
+      text(btnSave, "Save in FL Now");
+      btnSave.setAttribute("aria-label", "Save " + (projName || "project") + " in FL Studio now");
+      btnSave.title = offline ? "FL Studio bridge offline" : "Save the project in FL Studio now";
+    }
     btnReload.hidden = !isAhead;
     btnAck.hidden = !isAhead;
     btnReload.disabled = busy || !isAhead;
@@ -784,7 +882,18 @@
     var d = diffState;
     if (!d || typeof d !== "object") { root.hidden = true; return; }
     root.hidden = false;
-    root.appendChild(make("div", "dhead", shown(d.version_a) + " → " + shown(d.version_b)));
+    var head = make("div", "dhead");
+    head.appendChild(make("span", "dhead-title", shown(d.version_a) + " → " + shown(d.version_b)));
+    var closeDiff = make("button", "diff-close");
+    closeDiff.type = "button";
+    closeDiff.setAttribute("aria-label", "Close diff");
+    closeDiff.title = "Close diff (Esc)";
+    closeDiff.addEventListener("click", function () {
+      diffState = null;
+      render();
+    });
+    head.appendChild(closeDiff);
+    root.appendChild(head);
     var rich = RICH_DIFF_KEYS.some(function (k) { return k in d; });
     if (d.identical === true || (rich && d.byte_identical === true)) {
       root.appendChild(make("div", "empty", "Identical"));
@@ -1236,6 +1345,57 @@
     else if (isPlaying(abEl("b"))) playSide("a");
     else playSide(abLast === "a" ? "b" : "a");
   }
+  function stopAB() {
+    ["a", "b"].forEach(function (side) {
+      var el = abEl(side);
+      if (!el) return;
+      if (el.pause && el.paused === false) el.pause();
+      seek(el, 0);
+    });
+    abLast = null;
+    renderAB();
+  }
+  function fmtTime(sec) {
+    var s = num(sec);
+    if (s == null || s < 0) return "0:00";
+    var whole = Math.floor(s);
+    var mins = Math.floor(whole / 60);
+    var rem = whole % 60;
+    return mins + ":" + (rem < 10 ? "0" : "") + rem;
+  }
+  function applyABVolumes() {
+    var ab = abState();
+    var bl = num(ab.before_lufs), al = num(ab.after_lufs);
+    var volA = 1.0, volB = 1.0;
+    if (abLevelMatch && bl != null && al != null) {
+      if (al > bl) {
+        volB = Math.max(0.01, Math.min(1.0, Math.pow(10, (bl - al) / 20)));
+      } else if (bl > al) {
+        volA = Math.max(0.01, Math.min(1.0, Math.pow(10, (al - bl) / 20)));
+      }
+    }
+    try { abEl("a").volume = volA; } catch (e) { /* ignore */ }
+    try { abEl("b").volume = volB; } catch (e) { /* ignore */ }
+  }
+  function renderABTime() {
+    var timeEl = $("ab-time");
+    if (!timeEl) return;
+    var ab = abState();
+    var side = isPlaying(abEl("a")) ? "a" : isPlaying(abEl("b")) ? "b"
+      : (abLast || (abUri("a") ? "a" : abUri("b") ? "b" : null));
+    if (!side) {
+      text(timeEl, "0:00 / 0:00");
+      return;
+    }
+    var activeEl = abEl(side);
+    var cur = num(activeEl && activeEl.currentTime);
+    var dur = num(activeEl && activeEl.duration);
+    if (dur == null || dur <= 0) {
+      dur = side === "a" ? num(ab.before_seconds) : num(ab.after_seconds);
+      if (dur == null || dur <= 0) dur = num(ab.before_seconds) || num(ab.after_seconds);
+    }
+    text(timeEl, fmtTime(cur == null ? 0 : cur) + " / " + fmtTime(dur));
+  }
   function signed(v, digits) { return (v > 0 ? "+" : "") + v.toFixed(digits); }
   // ---- A / B waveform preview canvas --------------------------------------------
   var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1362,12 +1522,25 @@
     return fallback;
   }
   function renderABWaveform() {
+    renderABTime();
     var canvas = $("ab-waveform");
     if (!canvas || typeof canvas.getContext !== "function") return;
     var ctx = canvas.getContext("2d");
     if (!ctx) return;
-    var w = canvasDim(canvas, "width", 600);
-    var h = canvasDim(canvas, "height", 84);
+    var cssW = canvasDim(canvas, "clientWidth", 0) || canvasDim(canvas, "width", 600);
+    var cssH = canvasDim(canvas, "clientHeight", 0) || canvasDim(canvas, "height", 84);
+    var dpr = Math.max(1, Math.min(3, num(window.devicePixelRatio) || 1));
+    if (dpr > 1 && typeof ctx.setTransform === "function") {
+      var targetW = Math.round(cssW * dpr);
+      var targetH = Math.round(cssH * dpr);
+      if (canvas.width !== targetW) canvas.width = targetW;
+      if (canvas.height !== targetH) canvas.height = targetH;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    } else if (typeof ctx.setTransform === "function") {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    var w = cssW;
+    var h = cssH;
     var bins = 96;
     ["a", "b"].forEach(function (side) {
       var u = abUri(side);
@@ -1458,6 +1631,39 @@
         btn.title = cfg[0] === "a" ? (ab.before_error || "") : (ab.after_error || "");
       });
     $("ab-toggle").disabled = !(uris.a && uris.b);
+    var hasAny = !!(uris.a || uris.b);
+    var stopBtn = $("ab-stop");
+    if (stopBtn) stopBtn.disabled = !hasAny;
+    var loopBtn = $("ab-loop");
+    if (loopBtn) {
+      loopBtn.disabled = !hasAny;
+      loopBtn.setAttribute("aria-pressed", abLoop ? "true" : "false");
+      if (abLoop) loopBtn.classList.add("on"); else loopBtn.classList.remove("on");
+    }
+    ["a", "b"].forEach(function (side) {
+      var el = abEl(side);
+      if (el) el.loop = abLoop;
+    });
+    var bl = num(ab.before_lufs), al = num(ab.after_lufs), bt = num(ab.before_tp_db), at = num(ab.after_tp_db);
+    var matchBtn = $("ab-level-match");
+    var canMatch = bl != null && al != null && !!(uris.a && uris.b);
+    if (matchBtn) {
+      var matchOn = abLevelMatch && canMatch;
+      matchBtn.disabled = !canMatch;
+      matchBtn.setAttribute("aria-pressed", matchOn ? "true" : "false");
+      if (matchOn) matchBtn.classList.add("on"); else matchBtn.classList.remove("on");
+      if (!canMatch) {
+        matchBtn.title = "Requires both before_lufs and after_lufs";
+      } else if (matchOn) {
+        var diffDb = Math.abs(al - bl).toFixed(1);
+        matchBtn.title = al > bl
+          ? "Matching loudness: B attenuated −" + diffDb + " dB"
+          : (bl > al ? "Matching loudness: A attenuated −" + diffDb + " dB" : "Loudness matched (0.0 dB)");
+      } else {
+        matchBtn.title = "Attenuate the louder deck to match LUFS";
+      }
+    }
+    applyABVolumes();
     var badges = $("ab-badges");
     badges.replaceChildren();
     function badge(cls, label, title) {
@@ -1465,7 +1671,6 @@
       if (title) b.title = title;
       badges.appendChild(b);
     }
-    var bl = num(ab.before_lufs), al = num(ab.after_lufs), bt = num(ab.before_tp_db), at = num(ab.after_tp_db);
     if (bl != null) badge("", "A " + bl.toFixed(1) + " LUFS");
     if (al != null) badge("", "B " + al.toFixed(1) + " LUFS");
     var dl = num(ab.lufs_delta);
@@ -1630,9 +1835,20 @@
   }
 
   function render() {
-    ["refresh", "checkpoint", "btn-transport-play", "btn-transport-stop", "btn-project-save"].forEach(function (id) {
+    var offline = isBridgeOffline();
+    ["refresh", "checkpoint"].forEach(function (id) {
       var el = $(id);
       if (el) el.disabled = busy;
+    });
+    [
+      ["btn-transport-play", "Start or pause FL Studio playback"],
+      ["btn-transport-stop", "Stop FL Studio playback and reset playhead"],
+      ["btn-project-save", "Save the currently open FL Studio project"]
+    ].forEach(function (pair) {
+      var el = $(pair[0]);
+      if (!el) return;
+      el.disabled = busy || offline;
+      el.title = offline ? "FL Studio bridge offline" : pair[1];
     });
     var m = state.morph || {};
     var morphReady = !!(m.from && m.to);
@@ -1641,8 +1857,13 @@
     apply.title = morphReady
       ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
       : "Save two patch snapshots of the same plugin first, then Refresh";
+    var topEntry = topUndoableJournalEntry();
+    var topTool = topEntry && typeof topEntry.tool === "string" && topEntry.tool.trim()
+      ? topEntry.tool.trim()
+      : "";
+    var undoLabel = topTool ? ("Undo: " + topTool) : "Undo Last Action";
     var flUndoConfirm = topJournalNeedsFlUndo() ? "Confirm FL Undo" : null;
-    showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action", "Undo Last Action", flUndoConfirm);
+    showArmed($("checkpoint"), "checkpoint_rollback", undoLabel, undoLabel, flUndoConfirm);
     renderHeader(); renderBridge(); renderConnMode(); renderLiveMeterStrip();
     renderSyncBanner(); renderJobs(); renderAB(); renderTakes();
     renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
@@ -1659,16 +1880,35 @@
     if (diffState) {
       diffState = null;
       render();
+      return;
+    }
+    var t = $("toast");
+    var tCls = t ? String(t.className || "") : "";
+    if (t && /\berr\b/.test(tCls) && /\bshow\b/.test(tCls)) {
+      dismissToast();
     }
   });
-  // `a` / `b` audition the A/B pair, unless the user is typing or using a slider.
+  // DAW shortcuts: Space (Play/Pause), Ctrl/Cmd+S (Save in FL), and `a`/`b` (A/B audition).
   window.addEventListener("keydown", function (event) {
     if (event.repeat) return;
     var key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && key === "s") {
+      if (busy || isBridgeOffline()) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      callTool("project_save", {}, "Save");
+      return;
+    }
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === " " || event.code === "Space")) {
+      var spTarget = event.target;
+      var spTag = spTarget && typeof spTarget.tagName === "string" ? spTarget.tagName.toUpperCase() : "";
+      if (isTypingTarget(spTarget) || spTag === "BUTTON" || spTag === "A") return;
+      if (busy || isBridgeOffline()) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      callTool("transport_play", {}, "Play");
+      return;
+    }
     if ((key !== "a" && key !== "b") || event.ctrlKey || event.metaKey || event.altKey) return;
-    var target = event.target;
-    var tag = target && typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;
+    if (isTypingTarget(event.target)) return;
     if (!abUri(key)) return;
     if (typeof event.preventDefault === "function") event.preventDefault();
     playSide(key);
@@ -1676,6 +1916,22 @@
   $("ab-play-a").addEventListener("click", function () { playSide("a"); });
   $("ab-play-b").addEventListener("click", function () { playSide("b"); });
   $("ab-toggle").addEventListener("click", toggleAB);
+  var abStopBtn = $("ab-stop");
+  if (abStopBtn) abStopBtn.addEventListener("click", stopAB);
+  var abLoopBtn = $("ab-loop");
+  if (abLoopBtn) {
+    abLoopBtn.addEventListener("click", function () {
+      abLoop = !abLoop;
+      renderAB();
+    });
+  }
+  var abMatchBtn = $("ab-level-match");
+  if (abMatchBtn) {
+    abMatchBtn.addEventListener("click", function () {
+      abLevelMatch = !abLevelMatch;
+      renderAB();
+    });
+  }
   ["a", "b"].forEach(function (side) {
     var el = abEl(side), other = abEl(side === "a" ? "b" : "a");
     el.addEventListener("play", function () {
@@ -1683,7 +1939,7 @@
       pauseTakeAudios();
       renderAB();
     });
-    ["pause", "ended", "timeupdate"].forEach(function (ev) { el.addEventListener(ev, renderABWaveform); });
+    ["pause", "ended", "timeupdate", "loadedmetadata"].forEach(function (ev) { el.addEventListener(ev, renderABWaveform); });
     ["pause", "ended"].forEach(function (ev) { el.addEventListener(ev, renderAB); });
   });
   var waveCanvas = $("ab-waveform");
@@ -1711,6 +1967,18 @@
   $("btn-transport-play").addEventListener("click", function () { callTool("transport_play", {}, "Play"); });
   $("btn-transport-stop").addEventListener("click", function () { callTool("transport_stop", {}, "Stop"); });
   $("btn-project-save").addEventListener("click", function () { callTool("project_save", {}, "Save"); });
+  var btnSyncSave = $("btn-sync-save");
+  if (btnSyncSave) {
+    btnSyncSave.addEventListener("click", function () {
+      if (isBridgeOffline()) return;
+      if (httpApi()) {
+        callTool("project_save", {}, "Save");
+      } else {
+        var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+        callTool("sync_save", s.project_path ? { project_path: s.project_path } : {}, "Save in FL");
+      }
+    });
+  }
   $("btn-sync-reload").addEventListener("click", function () {
     var s = state.sync && typeof state.sync === "object" ? state.sync : {};
     callTool("sync_reload", s.project_path ? { project_path: s.project_path } : {}, "Reload");

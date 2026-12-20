@@ -244,11 +244,22 @@ def test_bridge_project_metadata_returns_live_transport_and_master_peaks(monkeyp
     ))
     fallback_meta = mod._execute("project.metadata", {})
     assert fallback_meta["is_playing"] is False
-    assert fallback_meta["song_pos_bars"] == pytest.approx(1.0)
-    assert fallback_meta["bar"] == pytest.approx(1.0)
+    assert fallback_meta["song_pos_bars"] == pytest.approx(2.0)
+    assert fallback_meta["bar"] == pytest.approx(2.0)
     assert fallback_meta["time_str"] is None
     assert fallback_meta["peak_l"] is None
     assert fallback_meta["peak_r"] is None
+
+    # MP1-SEC-16: tick 0 must return 1-based Bar 1.0 (matching transport.getSongPos(SONGLENGTH_BARS))
+    monkeypatch.setattr(mod, "transport", SimpleNamespace(
+        isPlaying=lambda: 0,
+        isRecording=lambda: 0,
+        getLoopMode=lambda: 0,
+        getSongPos=lambda mode: (_ for _ in ()).throw(RuntimeError("no bars")) if mode == 3 else 0,
+    ))
+    bar1_meta = mod._execute("project.metadata", {})
+    assert bar1_meta["song_pos_bars"] == pytest.approx(1.0)
+    assert bar1_meta["bar"] == pytest.approx(1.0)
 
 
 def test_collect_console_state_converts_linear_master_peaks_and_strips_memory(monkeypatch: pytest.MonkeyPatch):
@@ -413,14 +424,36 @@ def test_fast_direct_dispatch_never_calls_build_app_and_executes_play_stop_save_
         assert journal_rows[0]["strategy"] == "fl_undo"
         assert journal_rows[0]["rolled_back"] is False
 
-        # Two-click armed FL Undo (`allow_global_undo: True, dry_run: False, steps: 1`) executes project.undo!
-        st_u, _, raw_u = _http_req(
+        # MP1-SEC-7: Global FL Undo on a prior-session entry MUST NOT silently auto-elevate
+        # allow_prior_session=True — blocked until caller passes allow_prior_session=True explicitly!
+        st_blk, _, raw_blk = _http_req(
             f"{srv.url}api/action",
             method="POST",
             headers=hdrs,
             body=json.dumps({
                 "name": "fl_rollback",
                 "arguments": {"steps": 1, "dry_run": False, "allow_global_undo": True},
+            }).encode("utf-8"),
+        )
+        assert st_blk == 200, raw_blk
+        blk_body = json.loads(raw_blk)
+        assert blk_body["result"]["ok"] is False
+        assert blk_body["result"]["results"][0]["reason"] == action_journal.PRIOR_SESSION_REASON
+        assert ("project.undo", {}) not in bridge_calls
+
+        # With explicit allow_prior_session=True + allow_global_undo=True, executes project.undo!
+        st_u, _, raw_u = _http_req(
+            f"{srv.url}api/action",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({
+                "name": "fl_rollback",
+                "arguments": {
+                    "steps": 1,
+                    "dry_run": False,
+                    "allow_global_undo": True,
+                    "allow_prior_session": True,
+                },
             }).encode("utf-8"),
         )
         assert st_u == 200, raw_u
@@ -688,23 +721,40 @@ def test_dnb_styles_modern_kick_fix_dynamics_microswing_and_dry_run(monkeypatch:
         assert res["style"] == style
         assert res["bars"] == 2
         notes = res["notes"]
-        assert notes and max(n["time"] for n in notes) < 8.0
+        assert notes and max(n["time_bars"] for n in notes) < 2.0
+        assert all("time_bars" in n and "duration_bars" in n and "time" not in n for n in notes)
 
         snares = [n for n in notes if n["midi"] == audio_tools.SNARE]
-        main_snares = [n for n in snares if n["time"] in (1.0, 3.0, 5.0, 7.0)]
-        ghost_snares = [n for n in snares if n["time"] not in (1.0, 3.0, 5.0, 7.0)]
+        main_snares = [n for n in snares if n["time_bars"] in (0.25, 0.75, 1.25, 1.75)]
+        ghost_snares = [n for n in snares if n["time_bars"] not in (0.25, 0.75, 1.25, 1.75)]
         assert len(main_snares) == 4, style
         assert len(ghost_snares) >= 2, style
         assert all(0.92 <= n["velocity"] <= 0.98 for n in main_snares), (style, main_snares)
         assert all(0.30 <= n["velocity"] <= 0.44 for n in ghost_snares), (style, ghost_snares)
 
-        # Offbeat ghost snares carry subtle +0.008 bar (+0.032 quarter-note) micro-swing!
-        offbeat_ghosts = [n for n in ghost_snares if abs((n["time"] / 0.25) - round(n["time"] / 0.25)) > 1e-4]
+        # Offbeat ghost snares carry subtle +0.008 bar micro-swing!
+        offbeat_ghosts = [n for n in ghost_snares if abs((n["time_bars"] / 0.0625) - round(n["time_bars"] / 0.0625)) > 1e-4]
         assert offbeat_ghosts, f"{style} should include micro-swung offbeat ghost snares"
         for g in offbeat_ghosts:
-            step_exact = round((g["time"] - 0.032) / 0.25)
+            step_exact = round((g["time_bars"] - 0.008) / 0.0625)
             assert step_exact % 2 == 1
-            assert g["time"] == pytest.approx(step_exact * 0.25 + 0.032, abs=1e-5)
+            assert g["time_bars"] == pytest.approx(step_exact * 0.0625 + 0.008, abs=1e-5)
+
+    # EDM P1-4: Upgraded `halftime` groove has syncopated kick pickups, beat-3 main snares + ghost shuffles,
+    # and dynamic 3-tier 16th hat pockets!
+    ht = reg.tools["gen_emit_dnb_groove"](style="halftime", repeats=1, dry_run=True)
+    assert ht["ok"] is True and ht["bars"] == 2
+    ht_notes = ht["notes"]
+    assert all("time_bars" in n and "duration_bars" in n for n in ht_notes)
+    ht_kicks = [n for n in ht_notes if n["midi"] == audio_tools.KICK]
+    assert len(ht_kicks) >= 5, "halftime should include syncopated kick pickups"
+    ht_snares = [n for n in ht_notes if n["midi"] == audio_tools.SNARE]
+    ht_main = [n for n in ht_snares if n["time_bars"] in (0.5, 1.5)]
+    ht_ghosts = [n for n in ht_snares if n["time_bars"] not in (0.5, 1.5)]
+    assert len(ht_main) == 2 and all(n["velocity"] >= 0.92 for n in ht_main)
+    assert len(ht_ghosts) >= 5 and all(0.30 <= n["velocity"] <= 0.44 for n in ht_ghosts)
+    ht_hats = [n for n in ht_notes if n["midi"] == audio_tools.CLHAT]
+    assert len({round(n["velocity"], 2) for n in ht_hats}) >= 3, "halftime 16th hats should have 3 dynamic tiers"
 
 
 def test_audio_build_kit_response_lifts_tx_id_and_stays_compact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -785,3 +835,553 @@ def test_audio_build_kit_response_lifts_tx_id_and_stays_compact(tmp_path: Path, 
     serializable = {k: v for k, v in res.items() if k != "_media"}
     total_bytes = len(json.dumps(serializable, ensure_ascii=False))
     assert total_bytes < 4096, f"audio_build_kit payload exceeded 4 KB: {total_bytes} bytes"
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave MP2-6 Security Hardening Tests (MP1-SEC-1, SEC-2, SEC-7, SEC-11, SEC-13, Adaptive SSE)
+# ---------------------------------------------------------------------------
+
+
+def test_mp1_sec1_take_keep_confinement_pinning_and_sidecar_write_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fl_studio_mcp import path_guard, project_memory
+
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    pinned_flp = allowed / "Pinned.flp"
+    other_allowed_flp = allowed / "Other.flp"
+    outside_flp = outside / "Outside.flp"
+    pinned_flp.write_bytes(b"FLhd")
+    other_allowed_flp.write_bytes(b"FLhd")
+    outside_flp.write_bytes(b"FLhd")
+
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+
+    # Strict key & primitive type checks
+    assert console_server.is_action_allowed("fl_take_keep", {"take_id": "t1", "discard_others": True})
+    assert console_server.is_action_allowed(
+        "fl_take_keep", {"take_id": "t1", "flp_path": str(pinned_flp)}, pinned_project_path=pinned_flp,
+    )
+    assert not console_server.is_action_allowed("fl_take_keep", {})
+    assert not console_server.is_action_allowed("fl_take_keep", {"take_id": ""})
+    assert not console_server.is_action_allowed("fl_take_keep", {"take_id": 123})
+    assert not console_server.is_action_allowed("fl_take_keep", {"take_id": "t1", "discard_others": "yes"})
+    assert not console_server.is_action_allowed("fl_take_keep", {"take_id": "t1", "extra": 1})
+    assert not console_server.is_action_allowed("fl_take_keep", {"take_id": "t1", "flp_path": 99})
+
+    # Outside allowed root or non-.flp rejected
+    assert not console_server.is_action_allowed("fl_take_keep", {"take_id": "t1", "flp_path": str(outside_flp)})
+    assert not console_server.is_action_allowed(
+        "fl_take_keep", {"take_id": "t1", "flp_path": str(allowed / "not_a_proj.txt")},
+    )
+    # Pinned project mismatch rejected
+    assert not console_server.is_action_allowed(
+        "fl_take_keep", {"take_id": "t1", "flp_path": str(other_allowed_flp)}, pinned_project_path=pinned_flp,
+    )
+
+    # Derived project_memory sidecar path is validated with mode="write" and purpose="project memory"!
+    guard_calls: list[tuple[str, str, str]] = []
+    real_guard = path_guard.guard_path
+
+    def _spy_guard(raw: Any, *, mode: str = "read", purpose: str = "file", allow_missing: bool = False) -> Path:
+        guard_calls.append((str(raw), mode, purpose))
+        return real_guard(raw, mode=mode, purpose=purpose, allow_missing=allow_missing)
+
+    monkeypatch.setattr(path_guard, "guard_path", _spy_guard)
+    assert console_server.is_action_allowed(
+        "fl_take_keep", {"take_id": "t1", "flp_path": str(pinned_flp)}, pinned_project_path=pinned_flp,
+    )
+    expected_mem = str(project_memory.memory_path(pinned_flp))
+    assert any(p == str(pinned_flp) and m == "write" for p, m, _ in guard_calls)
+    assert any(p == expected_mem and m == "write" and pur == "project memory" for p, m, pur in guard_calls)
+
+    # If sidecar guard raises (e.g. symlink escape or sensitive path), action is rejected!
+    def _block_sidecar(raw: Any, *, mode: str = "read", purpose: str = "file", allow_missing: bool = False) -> Path:
+        if purpose == "project memory":
+            raise ValueError("blocked sidecar write")
+        return real_guard(raw, mode=mode, purpose=purpose, allow_missing=allow_missing)
+
+    monkeypatch.setattr(path_guard, "guard_path", _block_sidecar)
+    assert not console_server.is_action_allowed(
+        "fl_take_keep", {"take_id": "t1", "flp_path": str(pinned_flp)}, pinned_project_path=pinned_flp,
+    )
+
+
+def test_mp1_sec2_rollback_blocks_reopen_threads_mode_and_enforces_per_tool_allowlists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from fl_studio_mcp import flp_transaction, path_guard, project_sync
+
+    flp = tmp_path / "Sec2.flp"
+    flp_builder.build_flp(
+        flp, tempo=128.0, title="V1",
+        channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
+        auto_graft_factory=False, dry_run=False,
+    )
+    mgr = flp_transaction.FlpTransactionManager(persist_pending=False)
+    tx = mgr.begin(flp, label="V2")
+    mgr.queue(tx["tx_id"], "set_tempo", tempo=140.0)
+    assert mgr.commit(tx["tx_id"], check_changed_fn=lambda: False)["ok"] is True
+
+    # 1. project_version_rollback rejects reopen=True (and non-bool) in flat & compact forms
+    assert console_server.is_action_allowed(
+        "project_version_rollback", {"project_path": str(flp), "version_id": "v0001", "reopen": False},
+    )
+    assert not console_server.is_action_allowed(
+        "project_version_rollback", {"project_path": str(flp), "version_id": "v0001", "reopen": True},
+    )
+    assert not console_server.is_action_allowed(
+        "fl_flp", {"action": "version_rollback", "args": {"project_path": str(flp), "version_id": "v0001", "reopen": True}},
+    )
+    assert not console_server.is_action_allowed(
+        "project_version_rollback", {"project_path": str(flp), "version_id": "v0001", "reopen": "false"},
+    )
+
+    # 2. _dispatch_direct passes reopen_fn=None unconditionally
+    seen_reopen_fns: list[Any] = []
+    real_rb = flp_transaction.FlpTransactionManager.rollback
+
+    def _spy_rb(self: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen_reopen_fns.append(kwargs.get("reopen_fn"))
+        return real_rb(self, *args, **kwargs)
+
+    monkeypatch.setattr(flp_transaction.FlpTransactionManager, "rollback", _spy_rb)
+    monkeypatch.setattr(bridge_client, "get_client", lambda: SimpleNamespace(is_connected=lambda: False))
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: False)
+    with console_server.ConsoleServer(port=0, project_path=str(flp)) as srv:
+        res = srv.dispatch("project_version_rollback", {"project_path": str(flp), "version_id": "v0001"})
+        assert res["ok"] is True
+        assert seen_reopen_fns == [None]
+        hist = srv.dispatch("fl_history", {"limit": 5})
+        assert any(e["tool"] == "project_version_rollback" for e in hist["entries"])
+
+    # 3. mode="write" threaded into path_guard for rollback; mode="read" for diff
+    seen_modes: list[tuple[str, str]] = []
+    real_guard = path_guard.guard_path
+
+    def _spy_mode(raw: Any, *, mode: str = "read", purpose: str = "file", allow_missing: bool = False) -> Path:
+        seen_modes.append((mode, purpose))
+        return real_guard(raw, mode=mode, purpose=purpose, allow_missing=allow_missing)
+
+    monkeypatch.setattr(path_guard, "guard_path", _spy_mode)
+    assert console_server.is_action_allowed(
+        "project_version_diff", {"project_path": str(flp), "version_a": "v0001", "version_b": "v0002"},
+    )
+    assert ("read", "project") in seen_modes and ("write", "project") not in seen_modes
+    seen_modes.clear()
+    assert console_server.is_action_allowed(
+        "project_version_rollback", {"project_path": str(flp), "version_id": "v0001"},
+    )
+    assert ("write", "project") in seen_modes
+    monkeypatch.setattr(path_guard, "guard_path", real_guard)
+
+    # 4. Full per-tool allowlists & strict primitive type checks across ALLOWED_FLAT_TOOLS
+    assert console_server.is_action_allowed(
+        "plugin_patch_morph",
+        {"action": "morph", "snapshot_a": "a", "snapshot_b": "b", "t": 0.5, "lock_groups": ["pitch", "level"]},
+    )
+    assert not console_server.is_action_allowed(
+        "plugin_patch_morph", {"action": "morph", "lock_groups": "pitch"},
+    )
+    assert not console_server.is_action_allowed(
+        "plugin_patch_morph", {"action": "morph", "lock_groups": [123]},
+    )
+    assert not console_server.is_action_allowed(
+        "plugin_patch_morph", {"action": "morph", "unknown_key": 1},
+    )
+    assert console_server.is_action_allowed(
+        "fl_history", {"limit": 10, "include_failed": False, "include_rolled_back": True, "tool_prefix": "mixer_"},
+    )
+    assert not console_server.is_action_allowed("fl_history", {"limit": True})
+    assert not console_server.is_action_allowed("fl_history", {"tool_prefix": 42})
+    assert not console_server.is_action_allowed("fl_history", {"bogus": 1})
+    assert not console_server.is_action_allowed("fl_take_discard", {"take_id": "t1", "extra": True})
+    assert not console_server.is_action_allowed("fl_take_discard", {"take_id": ""})
+    assert not console_server.is_action_allowed("fl_job_cancel", {"job_id": "j1", "extra": 1})
+    assert not console_server.is_action_allowed("fl_job_cancel", {"job_id": ""})
+    assert not console_server.is_action_allowed("fl_job_list", {"limit": 0})
+    assert not console_server.is_action_allowed("fl_job_list", {"include_finished": "true"})
+    assert not console_server.is_action_allowed("fl_take_list", {"include_resolved": 1})
+    assert not console_server.is_action_allowed(
+        "project_version_diff", {"project_path": str(flp), "version_a": "v1", "version_b": "v2", "extra": 1},
+    )
+    assert not console_server.is_action_allowed(
+        "project_version_diff", {"project_path": str(flp), "version_a": "", "version_b": "v2"},
+    )
+    assert not console_server.is_action_allowed(
+        "project_sync_status", {"project_path": str(flp), "extra": 1},
+    )
+
+
+def test_mp1_sec7_journal_recording_and_safe_job_cancel_preserves_peer_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from fl_studio_mcp import job_manager, sound_design, variations
+
+    state_dir = tmp_path / "sec7_state"
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_dir))
+    monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "1")
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    monkeypatch.delenv("FLMCP_JOURNAL_PERSIST", raising=False)
+    job_manager.reset_job_manager()
+
+    # Fail loudly if console fl_job_cancel ever calls get_job_manager()!
+    monkeypatch.setattr(
+        job_manager,
+        "get_job_manager",
+        lambda *a, **kw: pytest.fail("Console fl_job_cancel must NEVER instantiate job_manager.get_job_manager()"),
+    )
+
+    # Seed jobs.json with two active peer jobs (dead fake PID 999999 would be marked 'interrupted' if get_job_manager ran!)
+    state_store.save_state(
+        job_manager._JOBS_STATE_NAMESPACE,
+        {
+            "jobs": [
+                {
+                    "job_id": "peer-active-1",
+                    "kind": "stem_separation",
+                    "label": "Stems A",
+                    "status": "running",
+                    "progress": 0.4,
+                    "message": "running",
+                    "owner_pid": 999999,
+                    "created_at": time.time(),
+                    "cancel_requested": False,
+                },
+                {
+                    "job_id": "peer-active-2",
+                    "kind": "render",
+                    "label": "Render B",
+                    "status": "running",
+                    "progress": 0.2,
+                    "message": "rendering",
+                    "owner_pid": 999999,
+                    "created_at": time.time(),
+                    "cancel_requested": False,
+                },
+                {
+                    "job_id": "peer-done-3",
+                    "kind": "render",
+                    "label": "Old",
+                    "status": "completed",
+                    "progress": 1.0,
+                    "message": "done",
+                    "owner_pid": 999999,
+                    "created_at": time.time(),
+                    "cancel_requested": False,
+                },
+            ]
+        },
+        base_dir=state_dir,
+    )
+
+    bridge_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _MorphBridge:
+        def is_connected(self) -> bool:
+            return True
+
+        def call(self, action: str, **params: Any) -> dict[str, Any]:
+            bridge_calls.append((action, params))
+            if action == "plugins.name":
+                return {"ok": True, "name": "Sytrus"}
+            if action == "plugins.setParam":
+                return {"ok": True}
+            return {"ok": True}
+
+        def call_batch(self, edits: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+            return [self.call(action, **params) for action, params in edits]
+
+    fake = _MorphBridge()
+    monkeypatch.setattr(bridge_client, "get_client", lambda: fake)
+    monkeypatch.setattr(action_journal, "get_client", lambda: fake)
+    monkeypatch.setattr(
+        sound_design,
+        "load_patch_snapshot",
+        lambda name: {
+            "name": name,
+            "plugin": "Sytrus",
+            "params": {"0": 0.2 if name == "warm" else 0.8},
+        },
+    )
+
+    peer_takes = variations.TakesStore(persist=True, state_dir=state_dir)
+    batch = peer_takes.register_batch(
+        kind="compose",
+        label="Bass",
+        takes=[{"label": "A", "note_count": 4}, {"label": "B", "note_count": 6}],
+    )
+    t0_id = batch["takes"][0]["take_id"]
+    t1_id = batch["takes"][1]["take_id"]
+
+    with console_server.ConsoleServer(port=0) as srv:
+        # 1. Safe fl_job_cancel sets cancel_requested=True on peer-active-1 ONLY, leaving peer-active-2 untouched!
+        c_ok = srv.dispatch("fl_job_cancel", {"job_id": "peer-active-1"})
+        assert c_ok["ok"] is True
+        assert c_ok["job_id"] == "peer-active-1"
+        assert c_ok["status"] == "cancelling"
+        assert c_ok["cancel_requested"] is True
+
+        disk_jobs = {j["job_id"]: j for j in state_store.load_state("jobs", base_dir=state_dir)["jobs"]}
+        assert disk_jobs["peer-active-1"]["cancel_requested"] is True
+        assert disk_jobs["peer-active-1"]["status"] == "running"
+        assert disk_jobs["peer-active-2"]["cancel_requested"] is False
+        assert disk_jobs["peer-active-2"]["status"] == "running"  # NEVER marked interrupted!
+
+        # Finished & missing jobs return clean structured errors
+        c_fin = srv.dispatch("fl_job_cancel", {"job_id": "peer-done-3"})
+        assert c_fin["ok"] is False and "completed" in c_fin["reason"]
+        c_miss = srv.dispatch("fl_job_cancel", {"job_id": "no-such-job"})
+        assert c_miss["ok"] is False and c_miss["error"] == "job_not_found"
+
+        # 2. Mutating console actions (fl_take_discard, fl_take_keep, plugin_patch_morph) record into ActionJournal!
+        assert srv.dispatch("fl_take_discard", {"take_id": t1_id})["ok"] is True
+        assert srv.dispatch("fl_take_keep", {"take_id": t0_id})["ok"] is True
+        morph_res = srv.dispatch(
+            "plugin_patch_morph",
+            {"action": "morph", "snapshot_a": "warm", "snapshot_b": "bright", "t": 0.5, "dry_run": False},
+        )
+        assert morph_res["ok"] is True and morph_res["applied_count"] == 1
+
+        hist = srv.dispatch("fl_history", {"limit": 10})
+        recorded_tools = [e["tool"] for e in hist["entries"]]
+        assert recorded_tools[:3] == ["plugin_patch_morph", "fl_take_keep", "fl_take_discard"]
+
+        # Clicking Undo (steps=1, dry_run=False, allow_global_undo=True) reverts THIS session's Console morph
+        # without skipping it and without needing allow_prior_session=True!
+        undo_res = srv.dispatch("fl_rollback", {"steps": 1, "dry_run": False, "allow_global_undo": True})
+        assert undo_res["ok"] is True and undo_res["count"] == 1
+        assert undo_res["results"][0]["tool"] == "plugin_patch_morph"
+        assert ("project.undo", {}) in bridge_calls
+
+    variations.reset_takes_store()
+    job_manager.reset_job_manager()
+
+
+def test_adaptive_sse_live_bridge_polling_intervals(monkeypatch: pytest.MonkeyPatch):
+    srv = console_server.ConsoleServer(port=0)
+    assert srv._next_watch_interval(playing=True, probe_bridge=True) == pytest.approx(0.2)
+    assert srv._next_watch_interval(playing=False, probe_bridge=True) == pytest.approx(1.0)
+
+    # Simulate _watch_state_loop transitions: idle -> playing -> stopped -> disconnected
+    probes = iter([
+        ("fp1", (True, {"is_playing": True})),
+        ("fp2", (True, {"is_playing": True})),
+        ("fp3", (True, {"is_playing": False})),
+        ("fp4", (False, None)),
+    ])
+    waits: list[float] = []
+
+    class _FakeStop:
+        def wait(self, timeout: float) -> bool:
+            waits.append(timeout)
+            return len(waits) > 4
+
+        def is_set(self) -> bool:
+            return len(waits) > 4
+
+    srv._stop_event = _FakeStop()  # type: ignore[assignment]
+    srv._sse_subscribers[object()] = None  # type: ignore[index]
+    monkeypatch.setattr(srv, "_compute_state_fingerprint", lambda probe_bridge=False: next(probes))
+    monkeypatch.setattr(srv, "notify_state_changed", lambda *a, **kw: 1)
+
+    srv._watch_state_loop()
+    assert waits == [pytest.approx(1.0), pytest.approx(0.2), pytest.approx(0.2), pytest.approx(1.0), pytest.approx(1.0)]
+
+
+def test_mp1_sec11_telemetry_monotonic_lww_and_disk_reload_caps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    state_dir = tmp_path / "sec11_state"
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_dir))
+    monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "1")
+    session_console.clear_telemetry()
+
+    # 1. Monotonic per-field LWW merge: stale write MUST NOT overwrite newer field!
+    session_console._persist_telemetry_fields(
+        {"meters": {"lufs_integrated": -9.0, "true_peak_db": -0.5, "correlation": 0.8}},
+        ts=200.0,
+    )
+    session_console._persist_telemetry_fields(
+        {
+            "meters": {"lufs_integrated": -18.0, "true_peak_db": -4.0, "correlation": 0.2},
+            "energy": {
+                "sections": [{"name": "Drop", "start_bar": 0, "end_bar": 8}],
+                "current": [{"bar": 0, "lufs": -9.0}],
+                "axis_unit": "bar",
+            },
+        },
+        ts=150.0,
+    )
+    disk = state_store.load_state(session_console.TELEMETRY_STATE_NAMESPACE, base_dir=state_dir)
+    assert disk["meters"]["lufs_integrated"] == -9.0
+    assert disk["field_updated_at"]["meters"] == 200.0
+    assert disk["energy"]["sections"][0]["name"] == "Drop"
+    assert disk["field_updated_at"]["energy"] == 150.0
+
+    # 2. Reload from disk re-enforces MAX_PERSISTED_AB_URI_CHARS and MAX_PERSISTED_ENERGY_POINTS!
+    huge_uri = "data:audio/wav;base64," + ("A" * (session_console.MAX_PERSISTED_AB_URI_CHARS + 500))
+    huge_points = [{"bar": i, "lufs": -12.0} for i in range(session_console.MAX_PERSISTED_ENERGY_POINTS + 100)]
+    state_store.save_state(
+        session_console.TELEMETRY_STATE_NAMESPACE,
+        {
+            "ab_audio": {
+                "label": "Tampered",
+                "before_uri": huge_uri,
+                "after_uri": "data:audio/wav;base64,AAAA",
+            },
+            "energy": {
+                "sections": [{"name": f"S{i}", "start_bar": i, "end_bar": i + 1} for i in range(600)],
+                "current": huge_points,
+                "reference": huge_points,
+                "axis_unit": "bar",
+            },
+            "updated_at": 500.0,
+            "field_updated_at": {"ab_audio": 500.0, "energy": 500.0},
+        },
+        base_dir=state_dir,
+    )
+    with session_console._TELEMETRY_LOCK:
+        session_console._TELEMETRY.clear()
+        session_console._TELEMETRY_TS.clear()
+
+    loaded = session_console.get_telemetry()
+    assert loaded["ab_audio"]["before_uri"] is None
+    assert loaded["ab_audio"]["before_preview_omitted"] is True
+    assert loaded["ab_audio"]["after_uri"] == "data:audio/wav;base64,AAAA"
+    assert len(loaded["energy"]["sections"]) == session_console.MAX_PERSISTED_ENERGY_POINTS
+    assert len(loaded["energy"]["current"]) == session_console.MAX_PERSISTED_ENERGY_POINTS
+    assert len(loaded["energy"]["reference"]) == session_console.MAX_PERSISTED_ENERGY_POINTS
+    session_console.clear_telemetry()
+
+
+def test_edm_p0_1_audio_synthesize_oneshot_new_kinds_and_pitch_locked_riser(tmp_path: Path):
+    import anyio
+    from mcp.client import Client
+    from fl_studio_mcp import audio_synth
+
+    reg = _ToolCollector()
+    audio_tools.register(reg)
+    synth_fn = reg.tools["audio_synthesize_oneshot"]
+
+    # 1. clap, crash, downlifter, and pitched riser work via audio_synthesize_oneshot
+    clap_wav = tmp_path / "clap.wav"
+    res_clap = synth_fn(kind="clap", output_path=str(clap_wav), spread_ms=14.0, brightness=0.8)
+    assert res_clap["ok"] is True and res_clap["kind"] == "clap" and res_clap["spread_ms"] == pytest.approx(14.0)
+    assert clap_wav.is_file()
+
+    clap_snap_wav = tmp_path / "clap_snap.wav"
+    res_clap_snap = synth_fn(kind="clap", output_path=str(clap_snap_wav), punch=1.0)
+    assert res_clap_snap["ok"] is True and res_clap_snap["spread_ms"] == pytest.approx(6.0)
+
+    crash_wav = tmp_path / "crash.wav"
+    res_crash = synth_fn(kind="crash", output_path=str(crash_wav), brightness=0.9, duration_sec=1.0)
+    assert res_crash["ok"] is True and res_crash["kind"] == "crash" and res_crash["brightness"] == pytest.approx(0.9)
+
+    down_wav = tmp_path / "downlifter.wav"
+    res_down = synth_fn(
+        kind="downlifter", output_path=str(down_wav), style="pitch_down",
+        root_note="F2", duration_bars=1.0, bpm=140.0,
+    )
+    f2_hz = audio_synth.note_to_hz("F2")
+    assert res_down["ok"] is True and res_down["kind"] == "downlifter"
+    assert res_down["fundamental_hz"] == pytest.approx(f2_hz, abs=0.05)
+
+    # 2. Compact MCP router fl_audio(action='synthesize_oneshot', kind='riser', style='pitch_up', root_note='F2')
+    # validates Literal kinds and pitch-locks within +-5 cents!
+    riser_wav = tmp_path / "riser_f2.wav"
+    app = server.build_app(toolsets="compact")
+
+    async def _call_riser() -> Any:
+        async with Client(app) as client:
+            return await client.call_tool(
+                "fl_audio",
+                {
+                    "action": "synthesize_oneshot",
+                    "args": {
+                        "kind": "riser",
+                        "output_path": str(riser_wav),
+                        "style": "pitch_up",
+                        "root_note": "F2",
+                        "duration_bars": 2.0,
+                        "bpm": 140.0,
+                    },
+                },
+            )
+
+    mcp_res = anyio.run(_call_riser)
+    assert not mcp_res.is_error, mcp_res.content
+    sc = mcp_res.structured_content
+    assert sc["ok"] is True
+    assert sc["root_note"] == "F2"
+    assert sc["fundamental_hz"] == pytest.approx(f2_hz, abs=0.05)
+    assert sc["start_hz"] == pytest.approx(f2_hz, abs=0.05)
+
+    # Measure actual rendered WAV fundamental in the initial 12% anchor -> within +-5 cents of F2!
+    if importlib.util.find_spec("numpy") and importlib.util.find_spec("soundfile"):
+        import numpy as np
+        import soundfile as sf
+
+        data, sr = sf.read(str(riser_wav), always_2d=True, dtype="float64")
+        anchor = data[int(0.015 * sr) : int(0.11 * len(data))].mean(axis=1)
+        seg = anchor * np.hanning(len(anchor))
+        nfft = 1 << 20
+        spec = np.abs(np.fft.rfft(seg, nfft))
+        freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+        band = (freqs >= 60.0) & (freqs <= 130.0)
+        measured_hz = float(freqs[band][int(np.argmax(spec[band]))])
+        cents_err = abs(1200.0 * math.log2(measured_hz / f2_hz))
+        assert cents_err <= 5.0, f"riser pitch drifted {cents_err:.1f} cents from F2 ({f2_hz:.2f} Hz vs {measured_hz:.2f} Hz)"
+
+
+def test_beatmaker_p1_9_search_samples_category_hihat_and_mp1_sec13_delivery_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    import anyio
+    from mcp.client import Client
+    from fl_studio_mcp import loudness, sample_library
+
+    # 1. Beatmaker P1 #9: fl_audio(action='search_samples', args={'category': 'hihat'}) normalizes to 'hat' with no ValidationError!
+    seen_cats: list[Any] = []
+
+    def _fake_search(**kw: Any) -> dict[str, Any]:
+        seen_cats.append(kw.get("category"))
+        return {"ok": True, "returned": 1, "results": [{"path": "hat01.wav", "category": kw.get("category")}]}
+
+    monkeypatch.setattr(sample_library, "search_samples", _fake_search)
+    app = server.build_app(toolsets="compact")
+
+    async def _call_search() -> Any:
+        async with Client(app) as client:
+            return await client.call_tool(
+                "fl_audio",
+                {"action": "search_samples", "args": {"category": "hihat", "limit": 5}},
+            )
+
+    res = anyio.run(_call_search)
+    assert not res.is_error, res.content
+    assert seen_cats == ["hat"]
+    assert res.structured_content["results"][0]["category"] == "hat"
+
+    # 2. MP1-SEC-13: audio_delivery_check uses guarded Path for both is_file() and report(str(guarded), -14.0),
+    # supporting `~` expansion cleanly and blocking sensitive paths!
+    fake_home = tmp_path / "home"
+    master_wav = _write_wav(fake_home / "master.wav", seconds=0.5)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    seen_report_paths: list[str] = []
+    real_report = loudness.report
+
+    def _spy_report(p: str, target_lufs: float = -14.0) -> dict[str, Any]:
+        seen_report_paths.append(p)
+        return real_report(p, target_lufs)
+
+    monkeypatch.setattr(loudness, "report", _spy_report)
+    reg = _ToolCollector()
+    audio_tools.register(reg)
+    chk = reg.tools["audio_delivery_check"]("~/master.wav")
+    assert chk["ok"] is True
+    assert seen_report_paths == [str(master_wav.resolve())]
+
+    with pytest.raises(ValueError):
+        reg.tools["audio_delivery_check"]("~/.ssh/id_rsa")

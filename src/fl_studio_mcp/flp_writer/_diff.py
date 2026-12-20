@@ -510,3 +510,114 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         "automation_links": auto_links_diff,
         "arrangements": arr_diffs,
     }
+
+
+def summarize_diff(diff: dict[str, Any]) -> dict[str, Any]:
+    """Produce a compact (< 2 KB) structured summary of a `diff_flp()` result without raw note/clip arrays."""
+    if not isinstance(diff, dict) or diff.get("ok") is False:
+        out: dict[str, Any] = {"ok": False}
+        if isinstance(diff, dict):
+            for k in ("error", "side", "path"):
+                if k in diff:
+                    out[k] = diff[k]
+        return out
+    meta = diff.get("metadata") or {}
+    ch = diff.get("channels") or {}
+    ch_added = ch.get("added") or ()
+    pat = diff.get("patterns") or {}
+    pnotes = diff.get("pattern_notes") or ()
+    arrs = diff.get("arrangements") or ()
+    if isinstance(arrs, dict):
+        arr_summary = dict(arrs)
+    else:
+        arr_summary = {
+            "clips_added_count": sum(int(a.get("clips_added_count", 0)) for a in arrs),
+            "clips_removed_count": sum(int(a.get("clips_removed_count", 0)) for a in arrs),
+            "markers_added": sum(max(0, int(a.get("markers_after", 0)) - int(a.get("markers_before", 0))) for a in arrs),
+            "markers_removed": sum(max(0, int(a.get("markers_before", 0)) - int(a.get("markers_after", 0))) for a in arrs),
+        }
+
+    def _counts(block: Any) -> dict[str, Any]:
+        if not isinstance(block, dict):
+            return {"added_count": 0, "removed_count": 0, "changed_count": 0}
+        res: dict[str, Any] = {
+            "added_count": int(block.get("added_count", len(block.get("added") or ()))),
+            "removed_count": int(block.get("removed_count", len(block.get("removed") or ()))),
+            "changed_count": int(block.get("changed_count", len(block.get("changed") or ()))),
+        }
+        if block.get("error"):
+            res["error"] = block["error"]
+        return res
+
+    added_names = ch.get("added_names")
+    if added_names is None:
+        added_names = [c.get("name") for c in list(ch_added)[:12]]
+    return {
+        "ok": True,
+        "identical": bool(diff.get("identical")),
+        "byte_identical": bool(diff.get("byte_identical")),
+        "musically_identical": bool(diff.get("musically_identical")),
+        "unclassified_binary_changes": bool(diff.get("unclassified_binary_changes")),
+        "tempo_changed": "tempo" in meta,
+        "metadata": dict(meta),
+        "channels": {
+            "added_count": int(ch.get("added_count", len(ch_added))),
+            "removed_count": int(ch.get("removed_count", len(ch.get("removed") or ()))),
+            "changed_count": int(ch.get("changed_count", len(ch.get("changed") or ()))),
+            "added_names": list(added_names)[:12],
+        },
+        "patterns": {
+            "added_count": int(pat.get("added_count", len(pat.get("added") or ()))),
+            "removed_count": int(pat.get("removed_count", len(pat.get("removed") or ()))),
+            "changed_count": int(pat.get("changed_count", len(pat.get("changed") or ()))),
+            "total_notes_added": int(pat.get("total_notes_added", sum(int(p.get("added_count", 0)) for p in pnotes))),
+            "total_notes_removed": int(pat.get("total_notes_removed", sum(int(p.get("removed_count", 0)) for p in pnotes))),
+            "total_notes_changed": int(pat.get("total_notes_changed", sum(int(p.get("changed_count", 0)) for p in pnotes))),
+        },
+        "arrangements": arr_summary,
+        "automation_envelopes": _counts(diff.get("automation_envelopes")),
+        "automation_links": _counts(diff.get("automation_links")),
+        "mixer_routing": _counts(diff.get("mixer_routing")),
+        "mixer_fx_slots_changed": len(diff.get("mixer_fx_slots") or ()),
+        "time_signature_changed": bool((diff.get("time_signature") or {}).get("changed")),
+    }
+
+
+def _compact_tx_diff(diff: dict[str, Any]) -> dict[str, Any]:
+    """Compact transaction diff (< 4 KB) combining `summarize_diff` with small capped structural lists."""
+    if not isinstance(diff, dict) or diff.get("ok") is False:
+        return diff
+    out = summarize_diff(diff)
+    ch = diff.get("channels") or {}
+    out["channels"]["added"] = [
+        {k: c[k] for k in ("index", "name", "kind", "plugin", "mixer_track") if c.get(k) is not None}
+        for c in list(ch.get("added") or ())[:8]
+    ]
+    pat = diff.get("patterns") or {}
+    out["patterns"]["added"] = [
+        {k: p[k] for k in ("index", "name", "note_count") if p.get(k) is not None}
+        for p in list(pat.get("added") or ())[:8]
+    ]
+    pnotes = list(diff.get("pattern_notes") or ())
+    compact_pnotes: list[dict[str, Any]] = []
+    for p in pnotes[:8]:
+        row: dict[str, Any] = {
+            k: p[k]
+            for k in ("index", "notes_before", "notes_after", "added_count", "removed_count", "changed_count", "reordered")
+            if k in p
+        }
+        if len(pnotes) <= 4 and int(p.get("changed_count", 0)) <= 4 and p.get("changed"):
+            row["changed"] = list(p["changed"])[:4]
+        compact_pnotes.append(row)
+    out["pattern_notes"] = compact_pnotes
+    for key in ("automation_links", "mixer_routing"):
+        raw_blk = diff.get(key)
+        if isinstance(raw_blk, dict):
+            for sub in ("added", "removed", "changed"):
+                out[key][sub] = list(raw_blk.get(sub) or ())[:8]
+    return out
+
+
+_pkg_mod = sys.modules.get(__package__)
+if _pkg_mod is not None and not hasattr(_pkg_mod, "summarize_diff"):
+    setattr(_pkg_mod, "summarize_diff", summarize_diff)

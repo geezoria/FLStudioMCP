@@ -1,4 +1,4 @@
-"""Musical sound-design macros (12 core + 7 EDM-native archetypes) and aliases.
+"""Musical sound-design macros (12 core + 9 EDM-native archetypes) and unified aliases.
 
 Pure stdlib, Python 3.10+. Never prints to stdout.
 """
@@ -13,7 +13,7 @@ def _macro(mode: str, description: str, values: dict[str, float]) -> dict[str, A
     return {"mode": mode, "description": description, key: values}
 
 
-# Musical Sound-Design Macros (19 canonical intents: 12 core + 7 EDM-native)
+# Musical Sound-Design Macros (21 canonical intents: 12 core + 9 EDM-native)
 # mode="relative": target = clamp(current + delta * intensity, safe_lo, safe_hi)
 # mode="toward":   target = clamp(current + (goal - current) * intensity, safe_lo, safe_hi)
 SOUND_MACROS: dict[str, dict[str, Any]] = {
@@ -77,7 +77,7 @@ SOUND_MACROS: dict[str, dict[str, Any]] = {
         "Shorten attack/decay/release envelopes and boost filter envelope bite for crisp transients.",
         {"env_attack": -0.26, "env_decay": -0.20, "env_release": -0.22, "attack_ms": -0.22, "release_ms": -0.18, "filter_env_amount": +0.26, "wet": -0.14, "mix": -0.12},
     ),
-    # ---------------- EDM-Native Electronic Macros (7) ----------------
+    # ---------------- EDM-Native Electronic Macros (9) ----------------
     "supersaw": _macro(
         "toward",
         "Wide detuned festival supersaw stack with dense unison voices, bright cutoff, crisp attack, and spacious shimmer.",
@@ -216,6 +216,52 @@ SOUND_MACROS: dict[str, dict[str, Any]] = {
             "decay_time": 0.30,
         },
     ),
+    "wobble_sub": _macro(
+        "toward",
+        "Dubstep/DnB LFO-modulated wobble sub-bass with mono low-end lock, resonant filter motion, deep LFO depth, and gritty drive.",
+        {
+            "sub_level": 0.88,
+            "cutoff": 0.30,
+            "resonance": 0.42,
+            "lfo_rate": 0.48,
+            "lfo_depth": 0.82,
+            "filter_drive": 0.50,
+            "drive": 0.45,
+            "saturation": 0.40,
+            "detune": 0.05,
+            "stereo_width": 0.05,
+            "mono_legato": 1.0,
+            "glide": 0.22,
+            "env_attack": 0.02,
+            "env_decay": 0.50,
+            "env_sustain": 0.90,
+            "env_release": 0.16,
+            "mix": 0.0,
+            "wet": 0.0,
+        },
+    ),
+    "sub_drop": _macro(
+        "toward",
+        "Cinematic/EDM mono sub-bass impact drop with instant attack, long sustained boom decay, pure low cutoff, and zero stereo spread.",
+        {
+            "sub_level": 0.96,
+            "cutoff": 0.16,
+            "resonance": 0.08,
+            "detune": 0.0,
+            "unison_voices": 0.0,
+            "stereo_width": 0.0,
+            "drive": 0.22,
+            "saturation": 0.25,
+            "mono_legato": 1.0,
+            "glide": 0.45,
+            "env_attack": 0.01,
+            "env_decay": 0.86,
+            "env_sustain": 0.15,
+            "env_release": 0.72,
+            "mix": 0.0,
+            "wet": 0.0,
+        },
+    ),
 }
 
 MACRO_ALIASES: dict[str, str] = {
@@ -224,9 +270,11 @@ MACRO_ALIASES: dict[str, str] = {
     "pad": "pad_swell", "swell": "pad_swell", "punchy": "punchier",
     "warm": "warmer", "wide": "wider", "narrow": "narrower",
     "mono": "narrower", "wet": "wetter", "dry": "drier", "snappy": "snappier",
-    # EDM macro aliases
+    # Unified EDM macro aliases
     "super_saw": "supersaw",
+    "supersaw_lead": "supersaw",
     "reese": "reese_mid",
+    "reese_bass": "reese_mid",
     "pure_sub": "sub_pure",
     "clean_sub": "sub_pure",
     "mono_sub": "sub_pure",
@@ -234,8 +282,14 @@ MACRO_ALIASES: dict[str, str] = {
     "growl": "neuro_growl",
     "303": "acid_303",
     "acid": "acid_303",
+    "pluck_arp": "fm_pluck",
+    "fm_arp": "fm_pluck",
     "stab": "chord_stab",
     "house_stab": "chord_stab",
+    "wobble": "wobble_sub",
+    "wobble_bass": "wobble_sub",
+    "sub_boom": "sub_drop",
+    "808_drop": "sub_drop",
 }
 
 __all__ = [

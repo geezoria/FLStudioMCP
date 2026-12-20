@@ -44,6 +44,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import wave
@@ -84,7 +85,7 @@ _DEFAULT_TEMPO_BPM = 130.0
 _AUTO_BLOCK_SIZE = 128
 _SILENCE_DBFS = -120.0
 _SILENCE_RMS_THRESH_DBFS = -85.0
-_SOFT_CLIP_CEILING_DBFS = -0.3
+_SOFT_CLIP_CEILING_DBFS = -1.0
 
 # Security & resource ceilings (prevent OOM, decompression bombs, AST DoS, oracle reads).
 MAX_SAMPLE_FILE_BYTES = 64 * 1024 * 1024
@@ -155,8 +156,25 @@ _HPF_PARAM_HINT_RE = re.compile(
 _FILTER_PARAM_HINT_RE = re.compile(r"\b(?:cut(?:off)?|filter|lp[f]?|low[\s_-]?pass|freq)\b", re.IGNORECASE)
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
-# Lightweight cache for Crate Digger indexed sample roots: (db_path_str, mtime_ns) -> list[Path].
-_CRATE_ROOTS_CACHE: tuple[str, int, list[Path]] | None = None
+# Broad OS/user directories that must never be auto-trusted as recursive sample roots.
+_BROAD_AUTO_TRUSTED_DIRS: frozenset[str] = frozenset({
+    "documents",
+    "downloads",
+    "desktop",
+    "pictures",
+    "videos",
+    "music",
+    "windows",
+    "system32",
+    "programdata",
+    "users",
+})
+_FORBIDDEN_AUTO_ANCESTORS: frozenset[str] = frozenset({"windows", "system32", "programdata"})
+
+# Thread-safe cache for Crate Digger exact indexed audio paths:
+# (cache_key_tuple, normalized frozenset[Path]).
+_CRATE_ROOTS_LOCK = threading.Lock()
+_CRATE_ROOTS_CACHE: tuple[tuple[Any, ...], frozenset[Path]] | None = None
 _SANDBOX_HINT = (
     "Add this folder via FLMCP_ALLOWED_DIRS, add it in FL Studio Options > File > Browser extra search folders, "
     "or index it with Crate Digger (audio_index_samples)."
@@ -444,48 +462,173 @@ def _split_clean_rel_parts(raw_tail: str) -> list[str] | None:
     return parts or None
 
 
-def _crate_digger_sample_roots() -> list[Path]:
-    """Return distinct sample directories indexed in Crate Digger's SQLite DB (zero crash if absent)."""
+def _is_safe_auto_trusted_root(raw_path: str | os.PathLike[str]) -> bool:
+    """Validate an auto-discovered sample root BEFORE calling ``is_dir()`` or ``resolve()``.
+
+    Rejects UNC paths (``\\\\``, ``//``), Windows device namespaces (``\\\\?\\``, ``\\\\.\\``),
+    ASCII control characters / NUL, relative paths, drive/filesystem roots (``len(parts) < 2``),
+    ``$HOME``, broad OS/user directories (Documents, Downloads, Desktop, Pictures, Videos,
+    Music, Windows, System32, ProgramData, Users), and ``path_guard.is_sensitive_path(...)``.
+    """
+    if not isinstance(raw_path, (str, os.PathLike)):
+        return False
+    text = os.fspath(raw_path).strip()
+    if not text:
+        return False
+    if "\x00" in text or any(ord(c) < 0x20 for c in text):
+        return False
+    norm_slash = text.replace("/", "\\")
+    if (
+        text.startswith(("\\\\", "//"))
+        or norm_slash.startswith(("\\\\", "\\\\?\\", "\\\\.\\"))
+        or norm_slash in ("\\\\?", "\\\\.")
+    ):
+        return False
+    try:
+        expanded_str = os.path.expandvars(text)
+    except Exception:
+        return False
+    if not expanded_str or "\x00" in expanded_str or any(ord(c) < 0x20 for c in expanded_str):
+        return False
+    exp_norm = expanded_str.replace("/", "\\")
+    if (
+        expanded_str.startswith(("\\\\", "//"))
+        or exp_norm.startswith(("\\\\", "\\\\?\\", "\\\\.\\"))
+        or exp_norm in ("\\\\?", "\\\\.")
+    ):
+        return False
+    try:
+        expanded = Path(expanded_str).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    exp_path_str = str(expanded)
+    if (
+        "\x00" in exp_path_str
+        or any(ord(c) < 0x20 for c in exp_path_str)
+        or exp_path_str.startswith(("\\\\", "//"))
+        or exp_path_str.replace("/", "\\").startswith("\\\\")
+    ):
+        return False
+    if not (expanded.is_absolute() or bool(_WIN_DRIVE_RE.match(exp_path_str))):
+        return False
+    parts = expanded.parts
+    if len(parts) < 2 or expanded.parent == expanded:
+        return False
+    try:
+        home_raw = Path.home()
+    except (OSError, RuntimeError, ValueError):
+        home_raw = None
+    if home_raw is not None:
+        exp_key = path_guard._path_key(expanded)
+        if exp_key == path_guard._path_key(home_raw):
+            return False
+        try:
+            home_res = home_raw.resolve(strict=False)
+            if exp_key == path_guard._path_key(home_res):
+                return False
+        except (OSError, RuntimeError, ValueError):
+            pass
+    leaf_low = expanded.name.rstrip("/\\").casefold()
+    if not leaf_low or leaf_low in _BROAD_AUTO_TRUSTED_DIRS:
+        return False
+    for seg in parts[1:]:
+        if seg.rstrip("/\\").casefold() in _FORBIDDEN_AUTO_ANCESTORS:
+            return False
+    try:
+        if path_guard.is_sensitive_path(expanded) is not None:
+            return False
+    except ValueError:
+        return False
+    return True
+
+
+def _is_safe_crate_file_entry(raw_path: str) -> bool:
+    """Validate a raw Crate Digger DB file path BEFORE resolving or checking membership."""
+    text = raw_path.strip()
+    if not text or "\x00" in text or any(ord(c) < 0x20 for c in text):
+        return False
+    norm_slash = text.replace("/", "\\")
+    if (
+        text.startswith(("\\\\", "//"))
+        or norm_slash.startswith(("\\\\", "\\\\?\\", "\\\\.\\"))
+        or norm_slash in ("\\\\?", "\\\\.")
+    ):
+        return False
+    if not _has_allowed_audio_ext(text):
+        return False
+    try:
+        if path_guard.is_sensitive_path(text) is not None:
+            return False
+    except ValueError:
+        return False
+    return True
+
+
+def _crate_digger_sample_roots() -> frozenset[Path]:
+    """Return normalized exact indexed audio file paths from Crate Digger's SQLite DB.
+
+    Skipped completely when ``FLMCP_ALLOWED_DIRS`` is configured. Never recursively
+    trusts broad parent directories: callers verify exact membership against this
+    ``frozenset[Path]``. Cache is guarded by a ``threading.Lock`` and keyed on both
+    the main DB and ``-wal`` file's ``(st_mtime_ns, st_size)``.
+    """
     global _CRATE_ROOTS_CACHE
+    if path_guard.allowed_roots():
+        return frozenset()
     try:
         db_path = paths.sample_index_db_path()
         if not db_path.is_file():
-            return []
+            return frozenset()
         st = db_path.stat()
-        key_str = str(db_path.resolve(strict=False))
-        if _CRATE_ROOTS_CACHE is not None and _CRATE_ROOTS_CACHE[0] == key_str and _CRATE_ROOTS_CACHE[1] == st.st_mtime_ns:
-            return list(_CRATE_ROOTS_CACHE[2])
-        home_res = Path.home().resolve(strict=False)
+        wal_path = Path(f"{db_path}-wal")
+        if wal_path.is_file():
+            wal_st = wal_path.stat()
+            wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+        else:
+            wal_sig = (0, 0)
+        cache_key = (
+            str(db_path.resolve(strict=False)),
+            st.st_mtime_ns,
+            st.st_size,
+            wal_sig[0],
+            wal_sig[1],
+        )
+        with _CRATE_ROOTS_LOCK:
+            if _CRATE_ROOTS_CACHE is not None and _CRATE_ROOTS_CACHE[0] == cache_key:
+                return _CRATE_ROOTS_CACHE[1]
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)
         try:
             rows = conn.execute("SELECT path FROM samples").fetchall()
         finally:
             conn.close()
-        seen: set[Path] = set()
-        roots: list[Path] = []
+        indexed: set[Path] = set()
         for (raw_p,) in rows:
-            if not isinstance(raw_p, str) or not raw_p.strip():
+            if not isinstance(raw_p, str) or not _is_safe_crate_file_entry(raw_p):
                 continue
             try:
-                parent = Path(raw_p).expanduser().resolve(strict=False).parent
+                resolved = Path(raw_p.strip()).expanduser().resolve(strict=False)
+                if not _has_allowed_audio_ext(resolved):
+                    continue
+                if path_guard.is_sensitive_path(resolved) is not None:
+                    continue
+                indexed.add(Path(str(path_guard._path_key(resolved))))
             except (OSError, RuntimeError, ValueError):
                 continue
-            if len(parent.parts) < 2 or parent == home_res:
-                continue
-            if parent not in seen:
-                seen.add(parent)
-                roots.append(parent)
-        _CRATE_ROOTS_CACHE = (key_str, st.st_mtime_ns, roots)
-        return list(roots)
+        frozen = frozenset(indexed)
+        with _CRATE_ROOTS_LOCK:
+            _CRATE_ROOTS_CACHE = (cache_key, frozen)
+        return frozen
     except Exception:
-        return []
+        return frozenset()
 
 
 def _fl_browser_search_roots() -> list[Path]:
-    """Return FL Studio Browser Search Paths (registry SearchPaths/Search paths + sample_search_dirs)."""
-    roots: list[Path] = []
+    """Return safe FL Studio Browser Search Paths (skipped when ``FLMCP_ALLOWED_DIRS`` is set)."""
+    if path_guard.allowed_roots():
+        return []
+    raw_candidates: list[str | Path] = []
     try:
-        roots.extend(paths.sample_search_dirs())
+        raw_candidates.extend(paths.sample_search_dirs())
     except Exception:
         pass
     if sys.platform == "win32":
@@ -515,28 +658,44 @@ def _fl_browser_search_roots() -> list[Path]:
                                     except OSError:
                                         break
                                     if isinstance(val, str) and val.strip():
-                                        p = Path(os.path.expandvars(val.strip())).expanduser()
-                                        if p.is_dir():
-                                            roots.append(p)
+                                        raw_candidates.append(val.strip())
                         except OSError:
                             continue
         except Exception:
             pass
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for raw_val in raw_candidates:
+        if not _is_safe_auto_trusted_root(raw_val):
+            continue
+        try:
+            p = Path(os.path.expandvars(os.fspath(raw_val).strip())).expanduser()
+            if not p.is_dir():
+                continue
+            resolved = p.resolve(strict=False)
+            if not _is_safe_auto_trusted_root(resolved):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
     return roots
 
 
 def _trusted_sample_roots(project_dir: Path) -> list[Path]:
-    """Return resolved trusted roots allowed for direct absolute ``ev 196`` sample reads."""
+    """Return resolved trusted directory roots allowed for direct absolute ``ev 196`` sample reads."""
     roots: list[Path] = []
     seen: set[Path] = set()
+    explicit_allowed = path_guard.allowed_roots()
     candidates: list[Path | None] = [
         project_dir,
         paths.fl_install_dir(),
         paths.user_data_dir(),
-        *path_guard.allowed_roots(),
-        *_fl_browser_search_roots(),
-        *_crate_digger_sample_roots(),
+        *explicit_allowed,
     ]
+    if not explicit_allowed:
+        candidates.extend(_fl_browser_search_roots())
     for candidate in candidates:
         if candidate is None:
             continue
@@ -729,6 +888,10 @@ def _resolve_sample_path_safe(
             _record_sandbox_block(blocked_out, raw_path, "non_audio_extension", channel_name)
             return None
         in_trusted = any(path_guard._is_within(guarded, root) for root in trusted_roots)
+        if not in_trusted and not path_guard.allowed_roots():
+            crate_files = _crate_digger_sample_roots()
+            if crate_files and Path(str(path_guard._path_key(guarded))) in crate_files:
+                in_trusted = True
         if in_trusted and guarded.is_file():
             return guarded
 
@@ -1991,11 +2154,12 @@ def _synth_generator_voice(
                 g_l, g_r = _pan_gains(pan_v)
                 left += v * g_l
                 right += v * g_r
-        # Subtle high-shelf air presence (diff emphasis) so full open supersaw shimmers up to Nyquist.
-        left = 0.55 * left + 0.95 * np.diff(left, prepend=left[0])
-        right = 0.55 * right + 0.95 * np.diff(right, prepend=right[0])
-        norm = 0.092 * vel_gain
-        stereo = np.stack([left * env * norm, right * env * norm], axis=1)
+        # Sample-rate-invariant bilinear high-shelf biquad (+3.0 dB @ 4000 Hz, Q=0.707)
+        # so Supersaw sounds tonally consistent between 22050 Hz and 44100 Hz.
+        raw_stereo = np.stack([left, right], axis=1)
+        eq_stereo = _high_shelf_biquad_stereo(raw_stereo, sr, fc=4000.0, gain_db=3.0, q=0.707)
+        norm = 0.068 * vel_gain
+        stereo = eq_stereo * (env * norm)[:, None]
         return stereo.astype(np.float32)
 
     if role == "pad":
@@ -2342,25 +2506,203 @@ def _topological_mixer_order(
 
 
 # ---------------------------------------------------------------------------
-# WAV writing & master safety soft-clipper
+# Sample-rate-invariant EQ, WAV writing & 4x true-peak master safety limiter
 # ---------------------------------------------------------------------------
 
-def _soft_clip_master(stereo: Any, ceiling_dbfs: float = _SOFT_CLIP_CEILING_DBFS) -> Any:
-    """Transparent soft-clip safety ceiling at ``ceiling_dbfs`` (linear below 85% of ceiling)."""
+def _high_shelf_biquad_stereo(
+    stereo: Any,
+    sr: int,
+    *,
+    fc: float = 4000.0,
+    gain_db: float = 3.0,
+    q: float = 0.707,
+) -> Any:
+    """Apply a sample-rate-invariant RBJ bilinear high-shelf biquad to ``(N, 2)`` audio."""
     import numpy as np
 
-    ceiling = float(10.0 ** (ceiling_dbfs / 20.0))
-    knee = 0.85 * ceiling
-    span = ceiling - knee
-    ax = np.abs(stereo)
-    if float(np.max(ax)) <= knee:
+    if stereo.shape[0] < 4:
         return stereo
-    over = ax > knee
-    out = stereo.copy()
-    mag = ax[over]
-    shaped = knee + span * np.tanh((mag - knee) / max(span, 1e-6))
-    out[over] = np.sign(stereo[over]) * shaped
-    return np.clip(out, -ceiling, ceiling)
+    eff_fc = max(20.0, min(float(fc), 0.44 * float(sr)))
+    a_amp = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * math.pi * eff_fc / float(sr)
+    cos_w0 = math.cos(w0)
+    sin_w0 = math.sin(w0)
+    alpha = sin_w0 / (2.0 * max(0.1, float(q)))
+    two_sqrt_a_alpha = 2.0 * math.sqrt(a_amp) * alpha
+
+    b0 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha)
+    b1 = -2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0)
+    b2 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha)
+    a0 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha
+    a1 = 2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0)
+    a2 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha
+    b = [b0 / a0, b1 / a0, b2 / a0]
+    a = [1.0, a1 / a0, a2 / a0]
+
+    try:
+        from scipy.signal import lfilter
+
+        return lfilter(b, a, stereo, axis=0)
+    except ImportError:
+        b0n, b1n, b2n = b
+        a1n, a2n = a[1], a[2]
+        out = np.empty_like(stereo, dtype=np.float64)
+        z1 = np.zeros(stereo.shape[1], dtype=np.float64)
+        z2 = np.zeros(stereo.shape[1], dtype=np.float64)
+        for i in range(stereo.shape[0]):
+            xi = stereo[i]
+            yi = b0n * xi + z1
+            z1 = b1n * xi - a1n * yi + z2
+            z2 = b2n * xi - a2n * yi
+            out[i] = yi
+        return out
+
+
+def _oversampled_4x_peak_per_sample(stereo: Any, *, threshold: float = 0.0) -> Any:
+    """Compute per-sample 4x oversampled true-peak envelope for ``(N, 2)`` stereo audio.
+
+    When ``threshold > 0``, only spans containing samples exceeding ``threshold`` (with
+    64-sample FIR halo context on each side) are oversampled via ``resample_poly``, keeping
+    normal mixes fast while preserving exact 4x true-peak accuracy on every loud transient.
+    """
+    import numpy as np
+
+    n = int(stereo.shape[0])
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    sample_peak = np.max(np.abs(stereo.astype(np.float64)), axis=1)
+    if n < 8:
+        return sample_peak
+
+    def _run_4x(seg: Any) -> Any:
+        sn = int(seg.shape[0])
+        try:
+            from scipy.signal import resample_poly
+
+            up = resample_poly(seg.astype(np.float32, copy=False), 4, 1, axis=0)
+            usable = min(sn * 4, int(up.shape[0]))
+            full_n = usable // 4
+            p4 = np.max(np.abs(up[: full_n * 4].reshape(full_n, 4, 2)), axis=(1, 2)).astype(np.float64)
+            if full_n < sn:
+                p4 = np.pad(p4, (0, sn - full_n), mode="edge")
+            return p4
+        except ImportError:
+            # Pure-NumPy 4x Catmull-Rom cubic polyphase interpolation fallback.
+            x = np.pad(seg.astype(np.float64), ((1, 2), (0, 0)), mode="edge")
+            p0, p1, p2, p3 = x[:-3], x[1:-2], x[2:-1], x[3:]
+            peak = np.max(np.abs(p1), axis=1)
+            for t in (0.25, 0.5, 0.75):
+                t2 = t * t
+                t3 = t2 * t
+                interp = 0.5 * (
+                    (2.0 * p1)
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+                )
+                peak = np.maximum(peak, np.max(np.abs(interp), axis=1))
+            return peak
+
+    if threshold > 0.0 and n > 8192:
+        blk = 1024
+        n_blk = (n + blk - 1) // blk
+        pad_n = n_blk * blk - n
+        sp_pad = np.pad(sample_peak, (0, pad_n), mode="constant") if pad_n else sample_peak
+        blk_max = np.max(sp_pad.reshape(n_blk, blk), axis=1)
+        active = np.flatnonzero(blk_max > threshold)
+        if active.size == 0:
+            return sample_peak
+        if active.size * 2 < n_blk:
+            halo = 64
+            out_peak = sample_peak.copy()
+            # Coalesce nearby active blocks into contiguous spans with FIR context halo.
+            spans: list[tuple[int, int]] = []
+            for bi in active:
+                s = max(0, int(bi) * blk - halo)
+                e = min(n, (int(bi) + 1) * blk + halo)
+                if spans and s <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], e))
+                else:
+                    spans.append((s, e))
+            for s, e in spans:
+                seg_p4 = _run_4x(stereo[s:e])
+                out_peak[s:e] = np.maximum(out_peak[s:e], seg_p4)
+            return out_peak
+
+    return np.maximum(sample_peak, _run_4x(stereo))
+
+
+def _smooth_lookahead_gain(g_raw: Any, win: int) -> Any:
+    """Compute a smooth lookahead gain-reduction curve that never exceeds ``g_raw``."""
+    import numpy as np
+
+    n = len(g_raw)
+    if n <= 2:
+        return g_raw
+    w = max(3, min(int(win) | 1, n if (n & 1) else (n - 1)))
+    half = w // 2
+    try:
+        from scipy.ndimage import minimum_filter1d
+
+        g_min = minimum_filter1d(g_raw, size=w, mode="nearest")
+    except ImportError:
+        padded = np.pad(g_raw, (half, half), mode="edge")
+        windows = np.lib.stride_tricks.sliding_window_view(padded, w)
+        g_min = np.min(windows, axis=1)
+    kernel = np.hanning(w + 2)[1:-1]
+    kernel /= float(np.sum(kernel))
+    padded_m = np.pad(g_min, (half, half), mode="edge")
+    g_smooth = np.convolve(padded_m, kernel, mode="valid")[:n]
+    return np.minimum(g_smooth, g_raw)
+
+
+def _soft_clip_master(
+    stereo: Any,
+    ceiling_dbfs: float = _SOFT_CLIP_CEILING_DBFS,
+    *,
+    sr: int = 44100,
+) -> Any:
+    """4x oversampled true-peak safe soft-clip + lookahead limiter strictly ``<= ceiling_dbfs``."""
+    import numpy as np
+
+    if stereo.size == 0:
+        return stereo
+    ceiling = float(10.0 ** (float(ceiling_dbfs) / 20.0))
+    # Leave ~0.06 dB headroom below ceiling so 16-bit PCM quantization & block-edge resampling stay <= ceiling_dbfs.
+    target_tp = ceiling * 0.993
+    knee = 0.85 * target_tp
+    span = max(target_tp - knee, 1e-6)
+
+    out = stereo.astype(np.float32, copy=False)
+    ax = np.abs(out)
+    max_abs = float(np.max(ax))
+    if max_abs > knee:
+        out = out.copy()
+        over = ax > knee
+        mag = ax[over].astype(np.float64)
+        shaped = knee + span * np.tanh((mag - knee) / span)
+        out[over] = (np.sign(out[over]) * shaped).astype(np.float32)
+        max_abs = float(np.max(np.abs(out)))
+
+    # Skip 4x oversampling when peak is safely below any possible inter-sample overshoot.
+    oversample_thresh = 0.70 * target_tp
+    if max_abs <= oversample_thresh:
+        return out
+
+    p4 = _oversampled_4x_peak_per_sample(out, threshold=oversample_thresh)
+    tp_max = float(np.max(p4)) if p4.size else 0.0
+    if tp_max > target_tp:
+        g_raw = np.minimum(1.0, target_tp / np.maximum(p4, 1e-9))
+        win = max(7, min(65, int(round(0.0015 * max(8000, int(sr)))) | 1))
+        g_env = _smooth_lookahead_gain(g_raw, win).astype(np.float32)
+        out = (out * g_env[:, None]).astype(np.float32)
+        # Verification pass guarantees strict true-peak compliance on extreme transients.
+        p4_after = _oversampled_4x_peak_per_sample(out, threshold=oversample_thresh)
+        tp_after = float(np.max(p4_after)) if p4_after.size else 0.0
+        if tp_after > target_tp:
+            out = (out * np.float32(target_tp / tp_after)).astype(np.float32)
+
+    return np.clip(out, -target_tp, target_tp).astype(np.float32)
 
 
 def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int, *, overwrite: bool = True) -> None:
@@ -3072,10 +3414,11 @@ def render_flp_preview(
             ch_buf[:, 1] *= np.float32(g_r)
 
         # Channel filter automation: highpass sweep (channel_hpf / filter_hpf / HPF-hinted) & lowpass sweep.
-        ch_hpf_lane = (
+        ch_hpf_direct = (
             auto_lanes.get(("channel_hpf", None, ch_idx, None, None, None))
             or auto_lanes.get(("filter_hpf", None, ch_idx, None, None, None))
         )
+        ch_hpf_lane = ch_hpf_direct
         if ch_hpf_lane is None:
             for lk_key, segs in auto_lanes.items():
                 if lk_key[0] in ("plugin_param", "channel_cutoff") and lk_key[2] == ch_idx:
@@ -3083,6 +3426,12 @@ def render_flp_preview(
                         ch_hpf_lane = segs
                         break
         if ch_hpf_lane:
+            if ch_hpf_direct is not None:
+                warnings.append(
+                    f"HPF preview note (channel '{ch['name']}'): emulated channel_hpf (0x0013 = REC_Chan_OfsFCut) "
+                    "as a high-pass sweep; in live FL Studio 2026, 0x0013 modulates Channel Filter Cutoff Offset "
+                    "(LPF unless the channel filter mode is switched to HPF)."
+                )
             blk = _eval_lane_blocks(
                 ch_hpf_lane,
                 default_val=0.0,
@@ -3228,11 +3577,13 @@ def render_flp_preview(
         if mt_muted:
             buf.fill(0.0)
         else:
-            # 1a. Mixer track highpass sweep (mixer_hpf / filter_hpf / HPF-hinted mixer plugin_param).
-            mx_hpf_lane = (
+            # 1a. Mixer track highpass sweep (mixer_hpf / mixer_eq_low_freq / filter_hpf / HPF-hinted plugin_param).
+            mx_hpf_direct = (
                 auto_lanes.get(("mixer_hpf", t_idx, None, None, None, None))
+                or auto_lanes.get(("mixer_eq_low_freq", t_idx, None, None, None, None))
                 or auto_lanes.get(("filter_hpf", t_idx, None, None, None, None))
             )
+            mx_hpf_lane = mx_hpf_direct
             if mx_hpf_lane is None:
                 for lk_key, segs in auto_lanes.items():
                     if lk_key[0] == "plugin_param" and lk_key[1] == t_idx:
@@ -3240,6 +3591,12 @@ def render_flp_preview(
                             mx_hpf_lane = segs
                             break
             if mx_hpf_lane:
+                if mx_hpf_direct is not None:
+                    warnings.append(
+                        f"HPF preview note (mixer track {t_idx}): emulated mixer_hpf (0x1FD8 = REC_Mixer_EQ_Freq Band 0) "
+                        "as a high-pass sweep; in live FL Studio 2026, 0x1FD8 modulates Track EQ Band 0 Freq "
+                        "(requires Band 0 gain cut or a dedicated HPF insert like Fruity Love Philter / PEQ2)."
+                    )
                 blk = _eval_lane_blocks(
                     mx_hpf_lane,
                     default_val=0.0,
@@ -3364,7 +3721,7 @@ def render_flp_preview(
             t_peak = float(np.max(np.abs(buf)))
             _write_stereo_wav_atomic(
                 stem_path,
-                _soft_clip_master(buf),
+                _soft_clip_master(buf, sr=sample_rate),
                 sample_rate,
                 overwrite=overwrite or (output_path is None),
             )
@@ -3438,7 +3795,7 @@ def render_flp_preview(
             f"Master signal exceeded 0.0 dBFS before safety limiter (raw peak {raw_peak_dbfs:+.2f} dBFS)."
         )
 
-    master_out = _soft_clip_master(master, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS)
+    master_out = _soft_clip_master(master, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
     _flush_subnormals(master_out)
     final_peak = float(np.max(np.abs(master_out))) if master_out.size else 0.0
     final_rms = math.sqrt(float(np.mean(master_out.astype(np.float64) ** 2))) if master_out.size else 0.0

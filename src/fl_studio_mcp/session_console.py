@@ -322,6 +322,8 @@ def _persist_telemetry_fields(updates: dict[str, Any], ts: float) -> None:
         doc = copy.deepcopy(existing) if isinstance(existing, dict) else {}
         field_ts = dict(doc.get("field_updated_at")) if isinstance(doc.get("field_updated_at"), dict) else {}
         for k, v in sanitized.items():
+            if (_fnum(field_ts.get(k)) or 0.0) > ts:
+                continue
             doc[k] = v
             field_ts[k] = ts
         doc["field_updated_at"] = field_ts
@@ -363,7 +365,14 @@ def _sanitize_persisted_ab(raw: Any) -> dict[str, Any] | None:
     out = copy.deepcopy(raw)
     for side_key in ("before_uri", "after_uri"):
         if side_key in out:
-            out[side_key] = _ab_audio_uri(out[side_key])
+            valid = _ab_audio_uri(out[side_key])
+            if valid is not None and len(valid) <= MAX_PERSISTED_AB_URI_CHARS:
+                out[side_key] = valid
+            else:
+                out[side_key] = None
+                if valid is not None:
+                    side = "before" if side_key == "before_uri" else "after"
+                    out[f"{side}_preview_omitted"] = True
     return out
 
 
@@ -376,9 +385,9 @@ def _sanitize_persisted_energy(raw: Any) -> dict[str, Any] | None:
     if not any(isinstance(x, list) and x for x in (sections, current, reference)):
         return None
     out: dict[str, Any] = {
-        "sections": copy.deepcopy(sections) if isinstance(sections, list) else [],
-        "current": copy.deepcopy(current) if isinstance(current, list) else [],
-        "reference": copy.deepcopy(reference) if isinstance(reference, list) else [],
+        "sections": copy.deepcopy(sections[:MAX_PERSISTED_ENERGY_POINTS]) if isinstance(sections, list) else [],
+        "current": copy.deepcopy(current[:MAX_PERSISTED_ENERGY_POINTS]) if isinstance(current, list) else [],
+        "reference": copy.deepcopy(reference[:MAX_PERSISTED_ENERGY_POINTS]) if isinstance(reference, list) else [],
         "axis_unit": "sec" if raw.get("axis_unit") == "sec" else "bar",
     }
     if raw.get("planned") is True:

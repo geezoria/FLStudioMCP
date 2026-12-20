@@ -96,6 +96,8 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fx", ("fx", "sfx", "riser", "sweep", "impact", "downlifter", "uplifter", "foley", "noise", "transition", "whoosh")),
 )
 
+_CANONICAL_CATEGORIES: frozenset[str] = frozenset(cat for cat, _words in _CATEGORY_RULES)
+
 _CATEGORY_ALIASES: dict[str, str] = {
     "hihat": "hat",
     "hi-hat": "hat",
@@ -499,15 +501,121 @@ def _goertzel_power(samples: list[float], sr: int, freq_hz: float) -> float:
     return max(0.0, power) / (n * n)
 
 
+def _fft_sub_fundamental_peak(
+    seg: list[float],
+    sr: int,
+    fmin: float,
+    fmax: float,
+) -> tuple[float | None, float, float]:
+    """Compute `(peak_hz, spectral_centroid_hz, peak_concentration)` for low-register sub cross-check."""
+    n = len(seg)
+    if n < 128 or sr < 4000:
+        return None, 9999.0, 0.0
+    try:
+        import numpy as np
+
+        arr = np.asarray(seg, dtype=np.float64)
+        arr = np.where(np.abs(arr) < 1e-30, 0.0, arr)
+        win = np.hanning(n)
+        n_fft = max(8192, 1 << (n + 1).bit_length())
+        spec = np.fft.rfft(arr * win, n=n_fft)
+        pwr = spec.real * spec.real + spec.imag * spec.imag
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+        total_p = float(np.sum(pwr))
+        if total_p <= 1e-20:
+            return None, 9999.0, 0.0
+        centroid = float(np.sum(freqs * pwr) / total_p)
+        if centroid >= 120.0:
+            return None, centroid, 0.0
+
+        sub_hi = min(160.0, fmax)
+        mask = (freqs >= max(20.0, fmin)) & (freqs <= sub_hi)
+        idx_band = np.flatnonzero(mask)
+        if idx_band.size < 3:
+            return None, centroid, 0.0
+        band_p = pwr[idx_band]
+        max_p = float(np.max(band_p))
+        if max_p <= 1e-20:
+            return None, centroid, 0.0
+
+        # Pick the lowest strong local spectral peak (>= 45% of max) to avoid locking onto the 2nd harmonic.
+        peak_k = int(idx_band[int(np.argmax(band_p))])
+        for k in idx_band:
+            ki = int(k)
+            if 0 < ki < len(pwr) - 1 and float(pwr[ki]) >= 0.45 * max_p:
+                if float(pwr[ki]) >= float(pwr[ki - 1]) and float(pwr[ki]) >= float(pwr[ki + 1]):
+                    peak_k = ki
+                    break
+
+        # Parabolic log-magnitude interpolation for sub-0.1 Hz fundamental precision.
+        df = float(sr) / float(n_fft)
+        if 0 < peak_k < len(pwr) - 1:
+            y0 = 0.5 * math.log(max(float(pwr[peak_k - 1]), 1e-30))
+            y1 = 0.5 * math.log(max(float(pwr[peak_k]), 1e-30))
+            y2 = 0.5 * math.log(max(float(pwr[peak_k + 1]), 1e-30))
+            denom = y0 - 2.0 * y1 + y2
+            delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom)) if abs(denom) > 1e-12 else 0.0
+            peak_hz = (peak_k + delta) * df
+        else:
+            peak_hz = peak_k * df
+
+        lo_n = max(0, peak_k - 4)
+        hi_n = min(len(pwr), peak_k + 5)
+        conc = float(np.sum(pwr[lo_n:hi_n])) / total_p
+        return peak_hz, centroid, conc
+    except ImportError:
+        # Pure-stdlib Goertzel sweep for sub-bass fundamentals (30..160 Hz in 0.5 Hz steps).
+        probe_freqs = [f for f in (40.0, 70.0, 110.0, 220.0, 440.0, 880.0, 2000.0) if f < sr * 0.48]
+        p_num = 0.0
+        p_den = 0.0
+        for pf in probe_freqs:
+            gp = _goertzel_power(seg, sr, pf)
+            p_num += pf * gp
+            p_den += gp
+        centroid = p_num / p_den if p_den > 1e-18 else 9999.0
+        if centroid >= 120.0:
+            return None, centroid, 0.0
+        best_f = None
+        best_gp = 0.0
+        total_gp = 0.0
+        f_cur = max(28.0, fmin)
+        f_lim = min(160.0, fmax, sr * 0.48)
+        while f_cur <= f_lim:
+            gp = _goertzel_power(seg, sr, f_cur)
+            total_gp += gp
+            if gp > best_gp:
+                best_gp = gp
+                best_f = f_cur
+            f_cur += 0.5
+        if best_f is None or best_gp <= 1e-18:
+            return None, centroid, 0.0
+        conc = min(1.0, (best_gp * 4.0) / max(total_gp, 1e-18))
+        return best_f, centroid, conc
+
+
 def _estimate_pitch_autocorr(samples: list[float], sr: int, fmin: float = 30.0, fmax: float = 500.0) -> tuple[float | None, float]:
-    """Estimate fundamental pitch (Hz) and periodicity confidence (0..1) via autocorrelation."""
+    """Estimate fundamental pitch (Hz) and periodicity confidence (0..1) via post-transient autocorrelation + sub FFT check."""
     if len(samples) < 256 or sr < 4000:
         return None, 0.0
-    # Use an active 0.15 s slice near peak energy.
-    win = min(len(samples), max(512, int(sr * 0.12)))
+
+    # Shift analysis window past the initial 50 ms attack/pitch-drop transient using a 200 ms sustained window,
+    # falling back gracefully on very short samples so sub 808 bodies are measured cleanly.
+    win = min(len(samples), max(512, int(sr * 0.20)))
     peak_i = max(range(len(samples)), key=lambda i: abs(samples[i]))
-    start = max(0, min(len(samples) - win, peak_i))
-    seg = samples[start : start + win]
+    peak_amp = abs(samples[peak_i])
+    post_start = peak_i + int(0.05 * sr)
+    min_post_len = max(256, int(sr * 0.08))
+
+    seg: list[float] | None = None
+    if post_start + min_post_len <= len(samples):
+        cand = samples[post_start : min(len(samples), post_start + win)]
+        cand_rms = math.sqrt(sum(x * x for x in cand) / len(cand))
+        if peak_amp > 0.0 and cand_rms >= 0.04 * peak_amp:
+            seg = cand
+    if seg is None:
+        start = max(0, min(len(samples) - win, peak_i))
+        seg = samples[start : start + win]
+
     mean = sum(seg) / len(seg)
     seg = [x - mean for x in seg]
     energy = sum(x * x for x in seg)
@@ -519,29 +627,82 @@ def _estimate_pitch_autocorr(samples: list[float], sr: int, fmin: float = 30.0, 
     if max_lag <= min_lag:
         return None, 0.0
 
-    best_lag = 0
-    best_corr = 0.0
+    # Compute normalized autocorrelation (vectorized FFT when numpy is present, pure Python fallback otherwise).
+    corrs: list[float] = [0.0] * (max_lag + 1)
     n = len(seg)
-    for lag in range(min_lag, max_lag + 1):
-        num = 0.0
-        den1 = 0.0
-        den2 = 0.0
-        limit = n - lag
-        for j in range(limit):
-            a = seg[j]
-            b = seg[j + lag]
-            num += a * b
-            den1 += a * a
-            den2 += b * b
-        denom = math.sqrt(den1 * den2)
-        corr = num / denom if denom > 1e-12 else 0.0
-        if corr > best_corr:
-            best_corr = corr
-            best_lag = lag
+    try:
+        import numpy as np
 
-    if best_lag <= 0 or best_corr < 0.55:
+        x = np.asarray(seg, dtype=np.float64)
+        x = np.where(np.abs(x) < 1e-30, 0.0, x)
+        n_fft = 1 << (2 * n - 1).bit_length()
+        xf = np.fft.rfft(x, n=n_fft)
+        ac = np.fft.irfft(xf * np.conj(xf), n=n_fft)[: max_lag + 1]
+        sq = x * x
+        csq = np.concatenate(([0.0], np.cumsum(sq)))
+        lags = np.arange(min_lag, max_lag + 1)
+        den1 = csq[n - lags]
+        den2 = csq[n] - csq[lags]
+        denom = np.sqrt(np.maximum(0.0, den1 * den2))
+        vals = np.where(denom > 1e-12, ac[lags] / np.maximum(denom, 1e-12), 0.0)
+        for lag_i, v in zip(lags.tolist(), vals.tolist()):
+            corrs[lag_i] = float(v)
+    except ImportError:
+        for lag in range(min_lag, max_lag + 1):
+            num = 0.0
+            den1 = 0.0
+            den2 = 0.0
+            limit = n - lag
+            for j in range(limit):
+                a = seg[j]
+                b = seg[j + lag]
+                num += a * b
+                den1 += a * a
+                den2 += b * b
+            denom_f = math.sqrt(den1 * den2)
+            corrs[lag] = num / denom_f if denom_f > 1e-12 else 0.0
+
+    best_corr = max(corrs[min_lag : max_lag + 1], default=0.0)
+    best_lag = 0
+    if best_corr >= 0.55:
+        # Prefer the first strong local peak (>= 93% of global max) so low subs never jump down an octave.
+        peak_thresh = max(0.55, 0.93 * best_corr)
+        for lag in range(min_lag, max_lag + 1):
+            c_val = corrs[lag]
+            if c_val < peak_thresh:
+                continue
+            prev_ok = (lag == min_lag) or (c_val >= corrs[lag - 1])
+            next_ok = (lag == max_lag) or (c_val >= corrs[lag + 1])
+            if prev_ok and next_ok:
+                best_lag = lag
+                best_corr = c_val
+                break
+        if best_lag == 0:
+            best_lag = max(range(min_lag, max_lag + 1), key=lambda i: corrs[i])
+            best_corr = corrs[best_lag]
+
+    f_ac: float | None = None
+    if best_lag > 0 and best_corr >= 0.55:
+        refined_lag = float(best_lag)
+        if min_lag < best_lag < max_lag:
+            a, b, c = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
+            denom_p = a - 2.0 * b + c
+            if abs(denom_p) > 1e-12:
+                shift = max(-0.5, min(0.5, 0.5 * (a - c) / denom_p))
+                refined_lag = best_lag + shift
+        f_ac = sr / max(1e-6, refined_lag)
+
+    # FFT fundamental peak cross-check for low-centroid sub samples (< 120 Hz).
+    f_fft, seg_centroid, fft_conc = _fft_sub_fundamental_peak(seg, sr, fmin, fmax)
+    if seg_centroid < 120.0 and f_fft is not None and fft_conc >= 0.25:
+        eff_conf = max(best_corr, min(0.99, 0.65 + 0.34 * fft_conc))
+        if f_ac is None or abs(12.0 * math.log2(max(f_ac, 1e-6) / max(f_fft, 1e-6))) > 0.35:
+            return f_fft, round(eff_conf, 3)
+        return f_fft, round(eff_conf, 3)
+
+    if f_ac is None:
         return None, round(best_corr, 3)
-    return sr / best_lag, round(best_corr, 3)
+    return f_ac, round(best_corr, 3)
 
 
 def _freq_to_note(freq_hz: float) -> tuple[str, int]:
@@ -917,13 +1078,15 @@ def _extract_features(path: Path) -> dict[str, Any]:
             work_samples, sr, peak_idx, work_peak, freqs, pwr, total_p,
         )
 
-        # Autocorrelation pitch on downsampled window centered around peak energy (handles fade-ins!).
+        # Autocorrelation + sub-FFT pitch on downsampled window with room past the 50 ms attack transient.
         step = max(1, sr // 8000)
+        ds_sr = max(1, sr // step)
         ds_all = work_samples[::step]
         ds_peak = min(len(ds_all) - 1, peak_idx // step) if len(ds_all) else 0
-        w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
-        ds = ds_all[w_start : w_start + 1600].tolist()
-        f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step), fmin=30.0, fmax=1000.0)
+        slice_len = max(3200, int(ds_sr * 0.40))
+        w_start = max(0, min(max(0, len(ds_all) - slice_len), ds_peak - int(ds_sr * 0.02)))
+        ds = ds_all[w_start : w_start + slice_len].tolist()
+        f0_hz, tonality = _estimate_pitch_autocorr(ds, ds_sr, fmin=30.0, fmax=1000.0)
     else:
         n = len(samples)
         if n == 0:
@@ -970,11 +1133,13 @@ def _extract_features(path: Path) -> dict[str, Any]:
         )
 
         step = max(1, sr // 8000)
+        ds_sr = max(1, sr // step)
         ds_all = work_samples_std[::step]
         ds_peak = min(len(ds_all) - 1, peak_idx // step) if ds_all else 0
-        w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
-        ds = ds_all[w_start : w_start + 1600]
-        f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step), fmin=30.0, fmax=1000.0)
+        slice_len = max(3200, int(ds_sr * 0.40))
+        w_start = max(0, min(max(0, len(ds_all) - slice_len), ds_peak - int(ds_sr * 0.02)))
+        ds = ds_all[w_start : w_start + slice_len]
+        f0_hz, tonality = _estimate_pitch_autocorr(ds, ds_sr, fmin=30.0, fmax=1000.0)
 
     rms_dbfs = round(20.0 * math.log10(rms), 2) if rms > 1e-9 else -96.0
     peak_dbfs = round(20.0 * math.log10(peak), 2) if peak > 1e-9 else -96.0
@@ -2101,7 +2266,29 @@ def search_samples(
             effective_mode = "acoustic"
 
     compiled_sem = _compile_semantic_weights(sem_tokens) if sem_tokens else ()
-    raw_cat_syns = frozenset(_TOKEN_SYNONYMS.get(w, w) for w in raw_words)
+    raw_cat_syns = frozenset(
+        c
+        for w in raw_words
+        for c in (_TOKEN_SYNONYMS.get(w, w), _normalize_category(w) or w)
+    )
+    query_implied_cat: str | None = None
+    if (
+        norm_category is None
+        and len(raw_words) == 1
+        and effective_mode != "literal"
+        and similar_to is None
+        and clap_query_vec is None
+    ):
+        cand_cat = _normalize_category(raw_words[0])
+        if cand_cat in _CANONICAL_CATEGORIES:
+            query_implied_cat = cand_cat
+    has_implied_cat_matches = bool(
+        query_implied_cat
+        and any(
+            str(r[3]).lower() == query_implied_cat or raw_words[0] in fn_h
+            for r, _bb, _h, fn_h in active_rows
+        )
+    )
     inv_raw_len = 1.0 / max(1, len(raw_words))
     inv_q_len = 1.0 / max(1, len(q_words))
     clap_weight = 2.6 if semantic_mode == "clap" else 1.8
@@ -2126,7 +2313,8 @@ def search_samples(
         if q_words and effective_mode != "literal":
             literal_hits = sum(1 for w in raw_words if w in fn_hay)
             cat_hit = 1 if cat_lo in raw_cat_syns else 0
-            filename_bonus = (0.55 * literal_hits * inv_raw_len) + (0.12 * cat_hit)
+            cat_bonus = 0.60 if (query_implied_cat and cat_lo == query_implied_cat) else (0.18 * cat_hit)
+            filename_bonus = (0.55 * literal_hits * inv_raw_len) + cat_bonus
             if compiled_sem:
                 prof = _perceptual_profile_vals(
                     row[4], row[8], row[10], row[11], row[12], row[13], row[9], row[14], row[15], cat_lo,
@@ -2135,8 +2323,26 @@ def search_samples(
                     row[19] if has_v2_cols else None,
                 )
                 sem_score = sum(w * prof[fn] for fn, w in compiled_sem)
+                # Relevance floor: exclude clearly unrelated samples from polluting query tails.
+                if similar_to is None and clap_query_vec is None:
+                    if query_implied_cat is not None:
+                        if cat_lo != query_implied_cat and literal_hits == 0:
+                            floor = 0.50 if has_implied_cat_matches else 0.32
+                            if sem_score < floor:
+                                continue
+                    elif effective_mode in ("acoustic", "hybrid") and literal_hits == 0 and cat_hit == 0:
+                        if sem_score < 0.18:
+                            continue
                 score += sem_score * 2.4 + filename_bonus
             else:
+                if (
+                    query_implied_cat is not None
+                    and similar_to is None
+                    and clap_query_vec is None
+                    and cat_lo != query_implied_cat
+                    and literal_hits == 0
+                ):
+                    continue
                 score += filename_bonus
             if clap_query_vec is not None:
                 cvec = clap_rows.get(row[0])

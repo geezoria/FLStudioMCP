@@ -105,6 +105,7 @@ ELECTRONIC_FUZZY_SPECS: tuple[
         "wt_warp",
         (
             (r"\b(?:osc\s*[a1]?\s*)?(?:wt|wave\s*table|wavetable)?\s*warp(?:\s*(?:amt|amount|val(?:ue)?))?\b", 0.89),
+            (r"\b(?:osc\s*[a1]?\s*)?phase\s*distortion(?:\s*(?:amt|amount|val(?:ue)?))?\b", 0.89),
             (r"\b(?:osc\s*[a1]?\s*)?(?:spectral\s*morph|pulse\s*width|pwm|sync\s*amt|prism\s*amount)\b", 0.82),
         ),
         (r"\bmode\b", r"\btype\b", r"\bmenu\b", r"\blfo\b", r"\bosc\s*[b23]\b"),

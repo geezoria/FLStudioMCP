@@ -2750,7 +2750,7 @@ def h_project_metadata(_):
         if (isinstance(ticks, (int, float)) and not isinstance(ticks, bool)
                 and isinstance(ppq, (int, float)) and not isinstance(ppq, bool) and ppq > 0):
             beats = _beats_per_bar()
-            song_pos_bars = round(float(ticks) / float(ppq * beats), 3) if beats > 0 else None
+            song_pos_bars = round(1.0 + float(ticks) / float(ppq * beats), 3) if beats > 0 else None
     if (isinstance(song_pos_bars, bool)
             or not isinstance(song_pos_bars, (int, float))
             or not math.isfinite(float(song_pos_bars))):
