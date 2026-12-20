@@ -135,6 +135,7 @@ def converge_eq2_master(
     master_track: int = 0,
     max_step_db: float = 2.5,
     ceiling_dbtp: float = -1.0,
+    target_lufs: float | None = None,
     tolerance_db: float = 0.7,
     min_improvement_db: float = 0.05,
     true_peak_tolerance_db: float = 0.15,
@@ -163,6 +164,10 @@ def converge_eq2_master(
     ceiling_dbtp = _finite(ceiling_dbtp, "ceiling_dbtp")
     if not -6.0 <= ceiling_dbtp <= 0.0:
         raise ValueError("ceiling_dbtp must be between -6.0 and 0.0")
+    if target_lufs is not None:
+        target_lufs = _finite(target_lufs, "target_lufs")
+        if not -30.0 <= target_lufs <= -3.0:
+            raise ValueError("target_lufs must be between -30.0 and -3.0")
 
     if save_checkpoint_fn is None or restore_checkpoint_fn is None:
         from .. import mix_session
@@ -196,15 +201,22 @@ def converge_eq2_master(
 
         try:
             state = read_state_fn(bridge, master_track)
+            plan_kwargs: dict[str, Any] = {
+                "max_step_db": max_step_db,
+                "ceiling_dbtp": ceiling_dbtp,
+                "current_bands": state["current_bands"],
+                "current_limiter_ceiling_db": state["current_limiter_ceiling_db"],
+                "tolerance_db": tolerance_db,
+                "report_fn": report_fn,
+            }
+            if state.get("current_limiter_gain_db") is not None:
+                plan_kwargs["current_limiter_gain_db"] = state["current_limiter_gain_db"]
+            if target_lufs is not None:
+                plan_kwargs["target_lufs"] = target_lufs
             plan = plan_iter_fn(
                 wav_path,
                 target,
-                max_step_db=max_step_db,
-                ceiling_dbtp=ceiling_dbtp,
-                current_bands=state["current_bands"],
-                current_limiter_ceiling_db=state["current_limiter_ceiling_db"],
-                tolerance_db=tolerance_db,
-                report_fn=report_fn,
+                **plan_kwargs,
             )
             return plan, provenance
         finally:

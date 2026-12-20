@@ -405,7 +405,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         ],
         band: Annotated[
             int,
-            Field(description="Built-in Mixer EQ band index: 0 = Low shelf, 1 = Mid peaking, 2 = High shelf."),
+            Field(ge=0, le=2, description="Built-in Mixer EQ band index: 0 = Low shelf, 1 = Mid peaking, 2 = High shelf."),
         ],
         gain: Annotated[
             float | None,
@@ -435,6 +435,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         and real-unit readback; for surgical multi-band filtering, load `Fruity Parametric EQ 2`
         via `mixer_load_effect`.
         """
+        if isinstance(band, bool) or not isinstance(band, int) or not 0 <= band <= 2:
+            raise ValueError(f"band must be an integer between 0 and 2 (0=low, 1=mid, 2=high), got {band!r}")
         client = _pkg().get_client()
         result = client.call(
             "mixer.setEQBand",
@@ -881,6 +883,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         master_track=master_track,
                         max_step_db=max_step_db,
                         ceiling_dbtp=ceiling_dbtp,
+                        target_lufs=target_lufs,
                         apply_width=apply_width,
                         auto_load_plugins=auto_load_plugins,
                         load_effect=mixer_load_effect,

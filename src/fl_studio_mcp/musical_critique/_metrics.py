@@ -37,20 +37,56 @@ def _count_clip_runs(abs_channel: Any, threshold: float = 0.999, min_run: int = 
     return int(qual.size), int(np.sum(qual)) if qual.size else 0
 
 
-def measure_clipping_and_headroom(raw_audio: Any, sr: int) -> dict[str, Any]:
-    """Measure raw peak headroom, float overs (> 0 dBFS), and hard-clipped PCM rails.
+def _measure_true_peak_linear(arr: Any, sr: int) -> float:
+    """Compute 4x oversampled BS.1770 true-peak linear magnitude in bounded blocks."""
+    import numpy as np
 
-    Returns calibrated ``score_penalty``, hard ``score_cap`` (guaranteeing a severely
-    clipping mix such as +5 dBFS cannot score above 75/100), and actionable issues.
+    n_frames = int(arr.shape[0])
+    if n_frames < 4 or sr < 4000:
+        return float(np.max(np.abs(arr))) if arr.size else 0.0
+    try:
+        from scipy import signal
+    except ImportError:
+        return float(np.max(np.abs(arr))) if arr.size else 0.0
+
+    safe = np.where(np.abs(arr) < 1e-30, 0.0, arr)
+    blocksize = max(4096, min(n_frames, int(sr * 2)))
+    if n_frames <= blocksize:
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            up = signal.resample_poly(safe, 4, 1, axis=0)
+        return float(np.max(np.abs(up))) if up.size else 0.0
+
+    tp = 0.0
+    tail = np.empty((0, safe.shape[1]), dtype=np.float64)
+    for start in range(0, n_frames, blocksize):
+        chunk = safe[start : start + blocksize]
+        joined = np.concatenate([tail, chunk], axis=0) if tail.size else chunk
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            up = signal.resample_poly(joined, 4, 1, axis=0)
+        left = max(0, len(tail) - 32) * 4
+        is_last = (start + len(chunk)) >= n_frames
+        right = len(up) if is_last else len(up) - 32 * 4
+        if right > left:
+            tp = max(tp, float(np.max(np.abs(up[left:right]))))
+        tail = joined[-64:]
+    return tp
+
+
+def measure_clipping_and_headroom(raw_audio: Any, sr: int) -> dict[str, Any]:
+    """Measure raw sample peak, 4x true peak (dBTP), float overs (> 0 dBFS), and hard-clipped PCM rails.
+
+    Returns calibrated ``score_penalty``, hard ``score_cap`` (guaranteeing +0.5 dBFS / dBTP or
+    higher clipping cannot score above 75/100 and catching inter-sample overs > -0.1 dBTP),
+    and actionable issues.
     """
     import numpy as np
 
-    _ = sr
     arr = np.asarray(raw_audio, dtype=np.float64)
     if arr.size == 0:
         return {
             "peak_linear": 0.0,
             "peak_dbfs": -120.0,
+            "true_peak_dbtp": -120.0,
             "rms_dbfs": -120.0,
             "crest_db": 0.0,
             "overs_samples": 0,
@@ -71,8 +107,10 @@ def measure_clipping_and_headroom(raw_audio: Any, sr: int) -> dict[str, Any]:
 
     abs_arr = np.abs(arr)
     peak_linear = float(np.max(abs_arr)) if abs_arr.size else 0.0
+    true_peak_linear = max(peak_linear, _measure_true_peak_linear(arr, sr)) if peak_linear > 1e-12 else 0.0
     rms_linear = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
     peak_dbfs = 20.0 * math.log10(peak_linear) if peak_linear > 1e-12 else -120.0
+    true_peak_dbtp = 20.0 * math.log10(true_peak_linear) if true_peak_linear > 1e-12 else -120.0
     rms_dbfs = 20.0 * math.log10(rms_linear) if rms_linear > 1e-12 else -120.0
     crest_db = max(0.0, peak_dbfs - rms_dbfs) if peak_linear > 1e-12 and rms_linear > 1e-12 else 0.0
 
@@ -92,32 +130,44 @@ def measure_clipping_and_headroom(raw_audio: Any, sr: int) -> dict[str, Any]:
     score_penalty = 0.0
     score_cap = 100.0
     issues: list[dict[str, Any]] = []
+    eff_peak_db = max(peak_dbfs, true_peak_dbtp)
 
-    if peak_dbfs > 0.0 or overs_samples > 0:
+    if peak_dbfs > 0.0 or overs_samples > 0 or true_peak_dbtp > 0.0:
         is_clipping = True
-        severity = "high" if (peak_dbfs >= 0.5 or overs_ratio >= 0.001) else "medium"
-        score_penalty = min(45.0, 12.0 + 4.5 * max(0.0, peak_dbfs) + min(15.0, overs_ratio * 200.0))
-        if peak_dbfs >= 3.0:
-            score_cap = max(55.0, 75.0 - (peak_dbfs - 3.0) * 3.0)
-        elif peak_dbfs >= 1.0:
+        intersample_only = (peak_dbfs <= 0.0 and overs_samples == 0 and true_peak_dbtp > 0.0)
+        severity = "high" if (eff_peak_db >= 0.3 or overs_ratio >= 0.001) else "medium"
+        score_penalty = min(45.0, 12.0 + 4.5 * max(0.0, eff_peak_db) + min(15.0, overs_ratio * 200.0))
+        if eff_peak_db >= 3.0:
+            score_cap = max(55.0, 75.0 - (eff_peak_db - 3.0) * 3.0)
+        elif eff_peak_db >= 0.5:
             score_cap = 75.0
         else:
-            score_cap = 82.0
+            score_cap = 80.0
+        if intersample_only:
+            msg = (
+                f"Inter-sample true-peak clipping detected: true peak reaches {true_peak_dbtp:+.2f} dBTP "
+                f"(sample peak {peak_dbfs:+.2f} dBFS). Pull down master/bus gain or "
+                f"insert a true-peak limiter with ceiling <= -1.0 dBTP."
+            )
+        else:
+            msg = (
+                f"Digital clipping detected: peak reaches {peak_dbfs:+.2f} dBFS "
+                f"(true peak {true_peak_dbtp:+.2f} dBTP, {overs_samples} sample(s) over 0 dBFS). "
+                f"Pull down master/bus gain or insert a true-peak limiter with ceiling <= -1.0 dBTP."
+            )
         issues.append({
             "severity": severity,
             "category": "digital_clipping",
-            "message": (
-                f"Digital clipping detected: peak reaches {peak_dbfs:+.2f} dBFS "
-                f"({overs_samples} sample(s) over 0 dBFS). Pull down master/bus gain or "
-                f"insert a true-peak limiter with ceiling <= -1.0 dBTP."
-            ),
+            "message": msg,
             "bar": None,
             "time_sec": 0.0,
             "metric": {
                 "peak_dbfs": _rf(peak_dbfs, 2),
+                "true_peak_dbtp": _rf(true_peak_dbtp, 2),
                 "overs_samples": overs_samples,
                 "overs_ratio": _rf(overs_ratio, 5),
                 "clipped_runs": clipped_runs,
+                "intersample_overs": bool(intersample_only),
             },
         })
     elif clipped_runs >= 5:
@@ -128,34 +178,38 @@ def measure_clipping_and_headroom(raw_audio: Any, sr: int) -> dict[str, Any]:
             "severity": "high",
             "category": "digital_clipping",
             "message": (
-                f"Hard PCM rail clipping detected: peak {peak_dbfs:+.2f} dBFS with "
-                f"{clipped_runs} flat-top clipped runs ({clipped_samples} samples at >= -0.01 dBFS). "
+                f"Hard PCM rail clipping detected: peak {peak_dbfs:+.2f} dBFS "
+                f"(true peak {true_peak_dbtp:+.2f} dBTP) with {clipped_runs} flat-top clipped runs "
+                f"({clipped_samples} samples at >= -0.01 dBFS). "
                 f"Back off limiter drive/bus gain and leave >= 1.0 dB true-peak headroom."
             ),
             "bar": None,
             "time_sec": 0.0,
             "metric": {
                 "peak_dbfs": _rf(peak_dbfs, 2),
+                "true_peak_dbtp": _rf(true_peak_dbtp, 2),
                 "overs_samples": overs_samples,
                 "clipped_runs": clipped_runs,
                 "clipped_samples": clipped_samples,
             },
         })
-    elif peak_dbfs > -0.1:
-        is_clipping = peak_dbfs >= -0.02 or clipped_runs >= 3
-        score_penalty = _clamp(6.0 + 40.0 * max(0.0, peak_dbfs + 0.1), 6.0, 12.0)
-        score_cap = 88.0 if not is_clipping else 82.0
+    elif peak_dbfs > -0.1 or true_peak_dbtp > -0.1:
+        is_clipping = eff_peak_db >= -0.02 or clipped_runs >= 3
+        score_penalty = _clamp(6.0 + 40.0 * max(0.0, eff_peak_db + 0.1), 6.0, 12.0)
+        score_cap = 88.0 if not is_clipping else 80.0
         issues.append({
             "severity": "medium",
             "category": "digital_clipping",
             "message": (
-                f"Insufficient peak headroom: peak is {peak_dbfs:+.2f} dBFS (> -0.10 dBFS ceiling), "
+                f"Insufficient peak headroom: true peak is {true_peak_dbtp:+.2f} dBTP "
+                f"(sample peak {peak_dbfs:+.2f} dBFS, > -0.10 dB ceiling), "
                 f"risking inter-sample clipping on streaming codecs. Set master ceiling to -1.0 dBTP."
             ),
             "bar": None,
             "time_sec": 0.0,
             "metric": {
                 "peak_dbfs": _rf(peak_dbfs, 2),
+                "true_peak_dbtp": _rf(true_peak_dbtp, 2),
                 "overs_samples": overs_samples,
                 "clipped_runs": clipped_runs,
             },
@@ -164,6 +218,7 @@ def measure_clipping_and_headroom(raw_audio: Any, sr: int) -> dict[str, Any]:
     return {
         "peak_linear": _rf(peak_linear, 5),
         "peak_dbfs": _rf(peak_dbfs, 2),
+        "true_peak_dbtp": _rf(true_peak_dbtp, 2),
         "rms_dbfs": _rf(rms_dbfs, 2),
         "crest_db": _rf(crest_db, 2),
         "overs_samples": overs_samples,

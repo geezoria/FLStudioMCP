@@ -216,10 +216,14 @@ def _compute_hires_bass_chroma(
 def _tolerated_modal_pcs(root: int, scale: str) -> set[int]:
     """Return standard modal-interchange pitch classes allowed without false-positive clashes.
 
-    In minor keys, the harmonic minor raised leading tone (interval 11, e.g. E in F minor for
-    the V / V7 chord) is universally consonant. Phrygian and harmonic_minor similarly tolerate
-    their standard natural/leading-tone interchange.
+    In major keys, tolerates standard Pop/R&B modal interchange: ``b6`` / ``#5`` (interval 8,
+    used in borrowed ``iv`` and secondary dominant ``V/vi``, e.g. ``Fm`` and ``E7`` in C major)
+    and ``b7`` (interval 10, used in borrowed ``bVII`` / ``I7`` when consonant with the bar's
+    chord). In minor keys, tolerates the harmonic minor raised leading tone (interval 11).
+    Phrygian and harmonic_minor similarly tolerate their standard natural/leading-tone interchange.
     """
+    if scale == "major":
+        return {(root + 8) % 12, (root + 10) % 12}
     if scale == "minor":
         return {(root + 11) % 12}
     if scale == "harmonic_minor":
@@ -455,6 +459,8 @@ def analyze_tonal_and_harmonic_clash(
     b2_pc = (use_root + 1) % 12
     iv_pc = (use_root + 5) % 12
     b6_pc = (use_root + 8) % 12
+    b7_pc = (use_root + 10) % 12
+    maj7_pc = (use_root + 11) % 12
 
     for (
         w_idx, t_start, t_end, c_vec, h_vec, _lm_w_vec, w_ton,
@@ -476,6 +482,12 @@ def analyze_tonal_and_harmonic_clash(
             eval_vec, eval_sum = b_hires_vec, b_hires_sum
         else:
             eval_vec, eval_sum = c_vec, c_sum
+        # In major keys, tolerate b7 (e.g. bVII / I7) only when it does not rub a simultaneous
+        # minor-2nd clash against the major 7th (scale degree 7) inside the same bar.
+        win_clash_pcs = clash_scale_pcs
+        if use_scale == "major" and eval_sum > 1e-18:
+            if (float(eval_vec[b7_pc]) / eval_sum) >= 0.15 and (float(eval_vec[maj7_pc]) / eval_sum) >= 0.15:
+                win_clash_pcs = clash_scale_pcs - {b7_pc}
         peakiness = float(np.max(eval_vec)) / max(eval_sum / 12.0, 1e-18)
         clash_vec: Any = None
         clash_sum = 0.0
@@ -485,7 +497,7 @@ def analyze_tonal_and_harmonic_clash(
             w_ton < 0.35 or peakiness < 1.8 or sustained_run_sec < 0.15
             or ew_steadiness < 0.72 or (sustained_duty < 0.25 and sustained_run_sec < 0.25)
         ):
-            out_ratio = _clamp(1.0 - (float(sum(eval_vec[pc] for pc in clash_scale_pcs)) / eval_sum), 0.0, 1.0)
+            out_ratio = _clamp(1.0 - (float(sum(eval_vec[pc] for pc in win_clash_pcs)) / eval_sum), 0.0, 1.0)
             if out_ratio > 0.28:
                 clash_vec, clash_sum, clash_out_ratio = eval_vec, eval_sum, out_ratio
 
@@ -497,8 +509,8 @@ def analyze_tonal_and_harmonic_clash(
             if b_raw_sum >= 0.12 * c_sum and b_raw_sum > max(1e-16, 0.05 * med_win_e):
                 b_eval, b_eval_sum = (b_hires_vec, b_hires_sum) if b_hires_sum > 1e-24 else (b_vec, b_raw_sum)
                 b_conc = float(np.max(b_eval)) / max(b_eval_sum, 1e-24)
-                b_out_ratio = _clamp(1.0 - (float(sum(b_eval[pc] for pc in clash_scale_pcs)) / max(b_eval_sum, 1e-24)), 0.0, 1.0)
-                b_top_out_share = max((float(b_eval[pc]) / max(b_eval_sum, 1e-24) for pc in range(12) if pc not in clash_scale_pcs), default=0.0)
+                b_out_ratio = _clamp(1.0 - (float(sum(b_eval[pc] for pc in win_clash_pcs)) / max(b_eval_sum, 1e-24)), 0.0, 1.0)
+                b_top_out_share = max((float(b_eval[pc]) / max(b_eval_sum, 1e-24) for pc in range(12) if pc not in win_clash_pcs), default=0.0)
                 if (
                     b_conc >= 0.45 and b_out_ratio > 0.35 and b_top_out_share >= 0.30
                     and bass_ew_steadiness >= 0.80 and bass_run_sec >= 0.18
@@ -508,7 +520,7 @@ def analyze_tonal_and_harmonic_clash(
 
         if clash_vec is not None:
             out_pcs = sorted(
-                ((float(clash_vec[pc]) / clash_sum, pc) for pc in range(12) if pc not in clash_scale_pcs),
+                ((float(clash_vec[pc]) / clash_sum, pc) for pc in range(12) if pc not in win_clash_pcs),
                 reverse=True,
             )
             b2_only_phrygian = False

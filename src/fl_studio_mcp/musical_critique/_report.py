@@ -68,13 +68,25 @@ def _build_recommendations(
         seen_cats.add(cat)
 
         if cat == "digital_clipping":
+            metric = issue.get("metric") or {}
+            pk_vals = [
+                float(metric[k])
+                for k in ("peak_dbfs", "true_peak_dbtp")
+                if isinstance(metric.get(k), (int, float))
+                and not isinstance(metric.get(k), bool)
+                and math.isfinite(float(metric[k]))
+            ]
+            over_peak = max(pk_vals) if pk_vals else 0.0
+            trim_db = round(-max(1.0, over_peak - (-1.0)), 2)
             recs.append({
-                "tool": "mixer_set_volume_db",
+                "tool": "mixer_gain_stage",
                 "router": "fl_mixer",
-                "action": "set_volume_db",
-                "args": {"track": 0, "db": -3.0},
+                "action": "gain_stage",
+                "args": {"target_master_db": -1.0, "dry_run": True},
+                "trim_db": trim_db,
                 "why": (
-                    "Pull down Master/bus gain and enforce a true-peak limiter ceiling <= -1.0 dBTP "
+                    f"Pull Master/bus gain down relatively by ~{trim_db:+.2f} dB (avoid hardcoding an "
+                    "absolute Master fader dB) and enforce a true-peak limiter ceiling <= -1.0 dBTP "
                     "to eliminate digital clipping and inter-sample overs."
                 ),
             })
@@ -85,7 +97,7 @@ def _build_recommendations(
                     "action": "fit_eq2_master",
                     "args": {
                         "audio_path": audio_path,
-                        "target": genre or "modern_trap",
+                        "target": genre or "streaming_pop",
                         "ceiling_dbtp": -1.0,
                         "apply": False,
                     },
@@ -319,7 +331,7 @@ def critique_samples(
             "sub_scores": sub_scores, "low_end": low_end, "groove": groove,
             "tonal": tonal, "arrangement": arrangement,
             "headroom": {
-                "peak_dbfs": -120.0, "rms_dbfs": -120.0, "crest_db": 0.0,
+                "peak_dbfs": -120.0, "true_peak_dbtp": -120.0, "rms_dbfs": -120.0, "crest_db": 0.0,
                 "overs_samples": 0, "clipped_runs": 0, "is_clipping": False,
                 "score_penalty": 0.0, "score_cap": 100.0,
             },
@@ -392,6 +404,19 @@ def critique_samples(
     )
     penalized_overall = raw_overall - float(headroom["score_penalty"])
     score_cap = float(headroom["score_cap"])
+
+    # Hard cap <= 70.0 whenever audible stereo sub-bass suffers phase inversion or severe mono cancellation
+    # so total mono sub cancellation can never receive a B+ / 80+ overall score!
+    has_sub_energy = (
+        is_stereo
+        and float(low_end.get("sub_rms_dbfs", -90.0)) > -55.0
+        and float(low_end.get("sub_energy_ratio", 0.0)) > 1e-4
+    )
+    if has_sub_energy and (
+        float(low_end.get("sub_correlation", 1.0)) < 0.0
+        or float(low_end.get("mono_loss_db", 0.0)) < -6.0
+    ):
+        score_cap = min(score_cap, 70.0)
 
     ref_cmp: dict[str, Any] | None = None
     if reference_audio is not None and reference_sr is not None:
