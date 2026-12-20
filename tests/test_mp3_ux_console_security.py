@@ -514,8 +514,8 @@ def test_prompts_make_beat_maps_every_genre_to_valid_flp_sketch_beat_style(
     expected_mappings = {
         "drill": "uk_drill",
         "drum_and_bass": "dnb",
-        "lofi": "boom_bap",
-        "lo_fi": "boom_bap",
+        "lofi": "lofi",
+        "lo_fi": "lofi",
         "hip_hop": "boom_bap",
         "boombap": "boom_bap",
         "deep_house": "house",

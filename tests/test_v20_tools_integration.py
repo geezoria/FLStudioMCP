@@ -989,7 +989,7 @@ def test_mp1_wired_tools_sketch_beat_delivery_check_curve_preset_and_replace_sam
             deliv = deliv_res.structured_content
             assert deliv["ok"] is True
             assert set(deliv["platforms"]) == {
-                "spotify", "apple_music", "youtube", "tidal_amazon", "club_dj", "broadcast_sync",
+                "spotify", "apple_music", "youtube", "tidal_amazon", "club_dj", "broadcast_sync", "vinyl",
             }
 
             # 3) Rhythmic curve_preset on project_flp_add_automation through fl_flp

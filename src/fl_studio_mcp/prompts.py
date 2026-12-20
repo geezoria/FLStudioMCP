@@ -33,17 +33,17 @@ MAX_COMPLETIONS = 20
 _NOTES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 KEYS: tuple[str, ...] = tuple(f"{note} {mode}" for mode in ("minor", "major") for note in _NOTES)
 MOODS = ("dark", "dreamy", "uplifting", "melancholic", "aggressive", "chill", "euphoric", "cinematic")
-TEMPLATES = ("pop_standard", "trap_banger", "house_club", "dnb_roller", "edm_festival")
+TEMPLATES = ("pop_standard", "trap_banger", "uk_drill_banger", "house_club", "dnb_roller", "edm_festival")
 TARGET_LUFS = ("-14", "-11", "-9", "-8", "-6")
 BPMS = ("90", "120", "124", "128", "140", "150", "174")
 BARS = ("4", "8", "16", "32")
 DRUM_GENRES = ("trap", "house", "boom_bap", "drum_and_bass", "techno", "drill", "lofi", "reggaeton",
                "afrobeats", "uk_garage", "dubstep", "breakbeat")
-KIT_STYLES = ("trap", "dark_trap", "house", "dnb", "boom_bap", "rnb", "pop", "techno")
-VOCAL_STYLES = ("modern_pop", "rap_dry", "airy_rnb", "radio_podcast", "aggressive_trap")
+KIT_STYLES = ("trap", "dark_trap", "uk_drill", "house", "dnb", "boom_bap", "lofi", "rnb", "pop", "techno")
+VOCAL_STYLES = ("modern_pop", "rap_dry", "airy_rnb", "intimate_acoustic", "rock", "radio_podcast", "aggressive_trap")
 
 _SKETCH_STYLES: frozenset[str] = frozenset({
-    "dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb",
+    "dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb", "lofi",
 })
 _GENRE_TO_SKETCH_STYLE: dict[str, str] = {
     "dark_trap": "dark_trap",
@@ -58,8 +58,9 @@ _GENRE_TO_SKETCH_STYLE: dict[str, str] = {
     "boombap": "boom_bap",
     "hip_hop": "boom_bap",
     "hiphop": "boom_bap",
-    "lofi": "boom_bap",
-    "lo_fi": "boom_bap",
+    "lofi": "lofi",
+    "lo_fi": "lofi",
+    "chillhop": "lofi",
     "rnb": "boom_bap",
     "r_and_b": "boom_bap",
     "house": "house",

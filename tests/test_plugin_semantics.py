@@ -91,11 +91,11 @@ _PROFILE_SAMPLE_PARAMS: dict[str, list[tuple[str, str]]] = {
     ],
     "FabFilter Pro-L 2": [
         ("Gain", "drive"), ("Output Level", "ceiling"), ("Attack", "attack_ms"),
-        ("Release", "release_ms"), ("Channel Linking", "stereo_width"),
+        ("Release", "release_ms"),
     ],
     "Valhalla VintageVerb": [
         ("Mix", "mix"), ("Decay", "decay_time"), ("PreDelay", "pre_delay"),
-        ("LowCut", "highpass_hz"), ("HighCut", "lowpass_hz"), ("Size", "stereo_width"),
+        ("LowCut", "highpass_hz"), ("HighCut", "lowpass_hz"),
     ],
     "Valhalla Room": [
         ("Mix", "mix"), ("Decay", "decay_time"), ("PreDelay", "pre_delay"),
@@ -228,7 +228,7 @@ _PROFILE_SAMPLE_PARAMS: dict[str, list[tuple[str, str]]] = {
     ],
     "Fruity Stereo Shaper": [
         ("Stereo separation", "stereo_width"), ("Stereo delay", "delay_time"),
-        ("Phase offset", "pre_delay"), ("Mix", "mix"), ("Post gain", "output_gain"),
+        ("Mix", "mix"), ("Post gain", "output_gain"),
     ],
     "Fruity WaveShaper": [
         ("Pre-amp", "drive"), ("Tension", "saturation"),
@@ -1864,7 +1864,7 @@ def test_mp2_4_fruity_stereo_shaper_and_removed_false_mappings():
     assert shaper["controls"]["stereo_width"]["index"] == 0
     assert shaper["controls"]["stereo_width"]["polarity"] == -1
     assert shaper["controls"]["delay_time"]["index"] == 1
-    assert shaper["controls"]["pre_delay"]["index"] == 2
+    assert "pre_delay" not in shaper["controls"]
 
     # EDM P1-2: 4 false mappings removed
     gb = plugin_semantics.map_plugin_parameters(

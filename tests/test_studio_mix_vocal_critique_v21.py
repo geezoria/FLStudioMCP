@@ -426,7 +426,7 @@ def test_delivery_compliance_check_all_six_platforms_and_auto_embed(tmp_path):
     club_rep = {"integrated_lufs": -8.0, "true_peak_dbtp": -0.7, "loudness_range_lu": 5.5}
     club_cmp = loudness.delivery_compliance_check(club_rep)
     assert set(club_cmp["platforms"]) == {
-        "spotify", "apple_music", "youtube", "tidal_amazon", "club_dj", "broadcast_sync",
+        "spotify", "apple_music", "youtube", "tidal_amazon", "club_dj", "broadcast_sync", "vinyl",
     }
     assert club_cmp["platforms"]["club_dj"]["status"] == "pass"
     assert club_cmp["platforms"]["club_dj"]["true_peak_ok"] is True

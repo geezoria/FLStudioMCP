@@ -84,7 +84,7 @@ class FakeTx:
 
 
 def test_every_style_has_a_complete_blueprint():
-    expected = {"trap", "dark_trap", "house", "dnb", "boom_bap", "rnb", "pop", "techno"}
+    expected = {"trap", "dark_trap", "uk_drill", "house", "dnb", "boom_bap", "lofi", "rnb", "pop", "techno"}
     assert set(kit_builder.KIT_STYLES) == expected
     for name, bp in kit_builder.KIT_STYLES.items():
         for key in ("label", "bpm", "default_key", "scale", "insert_offset", "color", "characters", "synth",

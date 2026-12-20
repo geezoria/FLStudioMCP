@@ -151,7 +151,7 @@ def test_key_list_has_all_24_keys():
         ("master_to_reference", "target_lufs", "-1", ("-14", "-11")),
         ("arrange_from_reference", "template", "", prompts.TEMPLATES),
         ("arrange_from_reference", "template", "club", ("house_club",)),
-        ("vocal_production", "style", "r", ("rap_dry", "radio_podcast", "modern_pop", "airy_rnb", "aggressive_trap")),
+        ("vocal_production", "style", "r", ("rap_dry", "rock", "radio_podcast", "modern_pop", "airy_rnb", "aggressive_trap")),
         ("build_kit_workflow", "style", "", prompts.KIT_STYLES),
         ("build_kit_workflow", "key", "f# m", ("F# minor", "F# major")),
         ("build_kit_workflow", "project_path", "", ()),

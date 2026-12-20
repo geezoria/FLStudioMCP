@@ -330,8 +330,8 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `piano_roll_export_fsc` | output_path, notes, ppq?, beats_per_bar?, channel?, overwrite? | write ⚠ | Write notes to a native FL Studio Score file (`.fsc`) offline, verified by re-parsing the bytes before an atomic write. |
 | `piano_roll_import_fsc` | path | read | Parse an FL Studio Score (`.fsc`) file offline into note dicts without touching FL Studio. |
 | `fl_script_list` | kind?, include_installed?, target_dir? | read | List curated FL Studio 2026 Patcher VFX & Piano Roll script templates alongside scripts currently installed in FL Studio's user folders. |
-| `fl_script_generate` | template_id?, code?, kind?, params?, custom_name?, simulate?, input_notes?, trigger_voices?, form_values?, ppq?, ticks?, max_preview_events? | read | Generate an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` from a curated template (or audit custom Python code), run strict AST sandbox validation, and simulate deterministically offline. |
-| `fl_script_install` | name, code?, template_id?, params?, kind?, target_dir?, overwrite?, dry_run? | write | Validate via strict AST sandbox and safely install an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` into FL Studio's user scripts folder. |
+| `fl_script_generate` | template_id?, code?, kind?, params?, custom_name?, simulate?, input_notes?, trigger_voices?, form_values?, ppq?, tsnum?, tsden?, ticks?, is_playing?, max_preview_events? | read | Generate an FL Studio 2026 Patcher VFX Script or Piano Roll `.pyscript` from a curated template (or audit custom Python code), run strict AST sandbox validation, and simulate deterministically offline. |
+| `fl_script_install` | name, code?, template_id?, params?, kind?, target_dir?, overwrite?, dry_run? | write | Validate via strict AST sandbox and safely install an FL Studio 2026 Patcher VFX Script `.fst` preset or Piano Roll `.pyscript` into FL Studio's user folders. |
 
 ## `generators` — Scales, chords, melodies, basslines and drum patterns (16)
 

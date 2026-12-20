@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "flmcp_version": "1.2.1",
+  "platform": "win32",
+  "python": "3.12.10",
+  "timestamp_utc": "2026-12-20T02:50:28.737804+00:00",
+  "total_duration_sec": 32.231,
+  "pillars": {
+    "preview": {
+      "pillar": "preview",
+      "available": true,
+      "render_8bar_ms": 229.3,
+      "onset_f1": 0.9677,
+      "chroma_cosine": 0.9814,
+      "automation_delta_db": 107.08,
+      "broken_flp_catch_rate": 1.0,
+      "pedalboard_available": false,
+      "duration_sec": 1.298
+    },
+    "convergence": {
+      "pillar": "convergence",
+      "closed_sound_available": true,
+      "closed_mix_available": true,
+      "open_loop_timbral_reduction_pct": 32.22,
+      "closed_loop_timbral_reduction_pct": 96.05,
+      "sound_non_regression_rate": 1.0,
+      "multitrack_score_gain": 34.38,
+      "masking_reduction_db": 10.07,
+      "mix_true_peak_violations": 0,
+      "mix_non_regression_rate": 1.0,
+      "duration_sec": 0.015
+    },
+    "audio_ai": {
+      "pillar": "audio_ai",
+      "opaque_recall_at_5": 1.0,
+      "opaque_mrr": 1.0,
+      "opaque_ndcg_at_5": 1.0,
+      "sample_query_latency_ms": 1.01,
+      "audio_similarity_p_at_3": 1.0,
+      "clap_supported": true,
+      "bs_roformer_supported": true,
+      "dsp_mean_si_sdr_db": 4.56,
+      "drum_onset_f1": 1.0,
+      "bass_note_f1": 1.0,
+      "chord_frame_accuracy": 1.0,
+      "groove_extraction_available": true,
+      "duration_sec": 1.224
+    },
+    "platform_v2": {
+      "pillar": "platform_v2",
+      "script_studio_available": true,
+      "script_templates_count": 18,
+      "script_sandbox_pass_rate": 1.0,
+      "script_simulation_pass_rate": 1.0,
+      "http_auth_available": true,
+      "http_auth_pass_rate": 1.0,
+      "console_sse_supported": true,
+      "console_update_latency_ms": 5.5,
+      "duration_sec": 2.837
+    },
+    "ux_eval": {
+      "pillar": "ux_eval",
+      "flbench_passed": 100,
+      "flbench_total": 100,
+      "flbench_pass_rate": 1.0,
+      "agent_eval_passed": 30,
+      "agent_eval_total": 30,
+      "compact_tool_count": 15,
+      "flat_tool_count": 289,
+      "compact_schema_chars": 26468,
+      "schema_reduction_pct": 94.92,
+      "js_console_tests_passed": 50,
+      "duration_sec": 26.857
+    }
+  }
+}
