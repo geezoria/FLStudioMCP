@@ -209,8 +209,156 @@ def _stem_stats(arr: Any) -> dict[str, float]:
     }
 
 
+def _extract_sub_kick_transients(bass: Any, perc: Any, sr: int) -> Any:
+    """Isolate sub-120 Hz impulsive kick attacks leaking into the HPSS harmonic bass layer.
+
+    STFT HPSS uses a 17-bin vertical median (~180–365 Hz wide), which attenuates narrow-band
+    50 Hz kick fundamentals and lets >50% of kick energy bleed into `bass`. This pass detects
+    impulsive sub-120 Hz attacks (rapid rise + short decay, or rise above a sustained bass floor
+    coincident with a percussive transient) and builds a smooth energy-conserving transfer mask
+    so kick attacks move back to `drums` while steady bass tones remain intact in `bass`.
+    """
+    import numpy as np
+    from scipy import signal
+
+    n_samples = bass.shape[0]
+    if n_samples < 512 or sr < 4000:
+        return np.zeros_like(bass, dtype=np.float32)
+
+    nyq = 0.5 * sr
+    sub_cut = min(120.0, nyq * 0.45)
+    sos_sub = signal.butter(4, sub_cut, btype="lowpass", fs=sr, output="sos")
+    padlen = min(27, max(0, n_samples - 1))
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        sub120 = signal.sosfiltfilt(sos_sub, bass, axis=0, padlen=padlen).astype(np.float64)
+    sub120[np.abs(sub120) < 1e-30] = 0.0
+
+    sub_mono = sub120.mean(axis=1)
+    perc_mono = perc[:n_samples].mean(axis=1).astype(np.float64)
+    if float(np.max(np.abs(sub_mono))) < 1e-5:
+        return np.zeros_like(bass, dtype=np.float32)
+
+    hop = max(1, int(round(0.005 * sr)))   # 5 ms hop
+    win = max(8, int(round(0.025 * sr)))   # 25 ms window (~1.25 cycles at 50 Hz, 2 cycles at 80 Hz)
+    n_frames = 1 + max(0, (n_samples - win) // hop)
+    if n_frames < 8:
+        return np.zeros_like(bass, dtype=np.float32)
+
+    def _frame_rms(sig: Any) -> Any:
+        cs = np.concatenate([[0.0], np.cumsum(sig * sig)])
+        starts = np.arange(n_frames) * hop
+        ends = np.minimum(n_samples, starts + win)
+        return np.sqrt(np.maximum(0.0, (cs[ends] - cs[starts]) / np.maximum(ends - starts, 1)))
+
+    e_sub = _frame_rms(sub_mono)
+    e_perc = _frame_rms(perc_mono)
+    global_sub_pk = float(np.max(e_sub))
+    if global_sub_pk < 1e-5:
+        return np.zeros_like(bass, dtype=np.float32)
+    global_perc_pk = float(np.max(e_perc))
+    med_perc = float(np.median(e_perc))
+
+    hop_sec = hop / float(sr)
+    refractory_frames = max(4, int(round(0.095 / hop_sec)))
+    mask = np.zeros(n_samples, dtype=np.float64)
+    last_kick = -refractory_frames
+
+    k = 0
+    while k < n_frames - 2:
+        # Look for a rising sub-120 Hz leading edge (or start-of-file burst at k=0).
+        if k > 0 and e_sub[k + 1] <= e_sub[k]:
+            k += 1
+            continue
+        if k - last_kick < refractory_frames:
+            k += 1
+            continue
+
+        pre_lo = max(0, k - 14)  # -70 ms
+        pre_hi = max(0, k - 3)   # -15 ms
+        pre_lvl = float(np.min(e_sub[pre_lo:pre_hi])) if pre_hi > pre_lo else (0.0 if k <= 2 else float(e_sub[0]))
+
+        pk_hi = min(n_frames, k + 9)  # +45 ms
+        rel_pk = int(np.argmax(e_sub[k:pk_hi]))
+        pk_idx = k + rel_pk
+        pk_lvl = float(e_sub[pk_idx])
+
+        if pk_lvl < 0.14 * global_sub_pk:
+            k += 1
+            continue
+        # Must actually surge above the pre-onset level.
+        if pk_lvl < max(1.55 * max(pre_lvl, 1e-6), pre_lvl + 0.14 * global_sub_pk):
+            k += 1
+            continue
+
+        # Measure post-attack tail at 150..290 ms after peak to separate impulsive kicks from held bass notes.
+        tail_lo = min(n_frames - 1, pk_idx + 30)
+        tail_hi = min(n_frames, pk_idx + 58)
+        if tail_hi > tail_lo + 1:
+            tail_lvl = float(np.median(e_sub[tail_lo:tail_hi]))
+        elif pk_idx + 6 < n_frames:
+            tail_lvl = float(np.min(e_sub[pk_idx + 6 : n_frames]))
+        else:
+            tail_lvl = pk_lvl
+
+        # Check concurrent percussive energy (kick click / pitch-sweep harmonics in HPSS perc layer).
+        p_lo = max(0, k - 3)
+        p_hi = min(n_frames, pk_idx + 4)
+        perc_burst = float(np.max(e_perc[p_lo:p_hi])) if p_hi > p_lo else 0.0
+        has_perc_click = (
+            global_perc_pk > 1e-5
+            and perc_burst >= max(2.0 * max(med_perc, 1e-6), 0.12 * global_perc_pk)
+        )
+
+        # Pure impulsive kick decays strongly within 150-290 ms; kick over sustained bass shows
+        # both a sub-120 Hz surge above the bass floor AND a concurrent percussive transient.
+        is_impulsive_decay = tail_lvl <= 0.58 * pk_lvl
+        is_layered_kick = (
+            has_perc_click
+            and tail_lvl <= 0.78 * pk_lvl
+            and (pk_lvl - pre_lvl) >= 0.16 * global_sub_pk
+        )
+        if not (is_impulsive_decay or is_layered_kick):
+            k += 1
+            continue
+
+        # Transfer only the kick's excess energy above any steady underlying bass floor.
+        floor_lvl = min(pre_lvl, tail_lvl)
+        if floor_lvl <= 0.15 * pk_lvl:
+            depth = 0.96
+        else:
+            depth = float(np.clip((pk_lvl - 0.85 * floor_lvl) / max(pk_lvl, 1e-9), 0.25, 0.92))
+
+        # Locate how long this kick burst rings before dropping back near floor (clamped to 120..260 ms).
+        decay_target = floor_lvl + 0.12 * max(0.0, pk_lvl - floor_lvl)
+        d_end = pk_idx + 1
+        max_decay_idx = min(n_frames - 1, pk_idx + 52)  # <= 260 ms
+        while d_end < max_decay_idx and e_sub[d_end] > decay_target:
+            d_end += 1
+        decay_sec = max(0.11, min(0.24, (d_end - k) * hop_sec))
+
+        t_on = k * hop_sec
+        s_pre = max(0, int(round((t_on - 0.008) * sr)))
+        s_on = max(s_pre + 1, int(round(t_on * sr)))
+        s_hold = min(n_samples, int(round((t_on + 0.55 * decay_sec) * sr)))
+        s_end = min(n_samples, int(round((t_on + decay_sec + 0.04) * sr)))
+
+        if s_on > s_pre:
+            ramp_up = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, s_on - s_pre))) * depth
+            mask[s_pre:s_on] = np.maximum(mask[s_pre:s_on], ramp_up)
+        if s_hold > s_on:
+            mask[s_on:s_hold] = np.maximum(mask[s_on:s_hold], depth)
+        if s_end > s_hold:
+            ramp_dn = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, s_end - s_hold))) * depth
+            mask[s_hold:s_end] = np.maximum(mask[s_hold:s_end], ramp_dn)
+
+        last_kick = k
+        k = max(k + 1, pk_idx + 4)
+
+    return (sub120 * mask[:, None]).astype(np.float32)
+
+
 def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
-    """Zero-model 4-stem DSP separator using STFT median HPSS + Mid/Side vocal isolation + LR4 bass split."""
+    """Zero-model 4-stem DSP separator using STFT median HPSS + sub-120 Hz kick pass + Mid/Side vocal isolation + LR4 bass split."""
     import numpy as np
     import soundfile as sf
     from scipy import ndimage, signal
@@ -231,42 +379,49 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
     harm = np.zeros_like(work)
     perc = np.zeros_like(work)
     kernel = 17
-    for ch in range(2):
-        _f, _t, Z = signal.stft(work[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
-        mag = np.abs(Z)
-        # Median across time enhances harmonic lines; median across frequency enhances percussive transients.
-        h_mag = ndimage.median_filter(mag, size=(1, min(kernel, max(1, mag.shape[1]))))
-        p_mag = ndimage.median_filter(mag, size=(min(kernel, max(1, mag.shape[0])), 1))
-        denom = (h_mag * h_mag) + (p_mag * p_mag) + 1e-12
-        h_mask = (h_mag * h_mag) / denom
-        p_mask = (p_mag * p_mag) / denom
-        _, h_rec = signal.istft(Z * h_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        _, p_rec = signal.istft(Z * p_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        harm[:, ch] = h_rec[:n_work]
-        perc[:, ch] = p_rec[:n_work]
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        for ch in range(2):
+            _f, _t, Z = signal.stft(work[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
+            mag = np.abs(Z)
+            # Median across time enhances harmonic lines; median across frequency enhances percussive transients.
+            h_mag = ndimage.median_filter(mag, size=(1, min(kernel, max(1, mag.shape[1]))))
+            p_mag = ndimage.median_filter(mag, size=(min(kernel, max(1, mag.shape[0])), 1))
+            denom = (h_mag * h_mag) + (p_mag * p_mag) + 1e-12
+            h_mask = (h_mag * h_mag) / denom
+            p_mask = (p_mag * p_mag) / denom
+            _, h_rec = signal.istft(Z * h_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
+            _, p_rec = signal.istft(Z * p_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
+            harm[:, ch] = h_rec[:n_work]
+            perc[:, ch] = p_rec[:n_work]
 
-    # 2. Sub/Bass split on harmonic layer (< 220 Hz) via zero-phase Butterworth crossover.
-    nyq = sr * 0.5
-    bass_cut = min(220.0, nyq * 0.45)
-    sos_lp = signal.butter(4, bass_cut, btype="lowpass", fs=sr, output="sos")
-    sos_hp = signal.butter(4, bass_cut, btype="highpass", fs=sr, output="sos")
-    bass = signal.sosfiltfilt(sos_lp, harm, axis=0)[:n_samples].astype(np.float32)
-    upper_harm = signal.sosfiltfilt(sos_hp, harm, axis=0)[:n_samples].astype(np.float32)
+        # 2. Sub/Bass split on harmonic layer (< 220 Hz) via zero-phase Butterworth crossover.
+        nyq = sr * 0.5
+        bass_cut = min(220.0, nyq * 0.45)
+        sos_lp = signal.butter(4, bass_cut, btype="lowpass", fs=sr, output="sos")
+        sos_hp = signal.butter(4, bass_cut, btype="highpass", fs=sr, output="sos")
+        bass = signal.sosfiltfilt(sos_lp, harm, axis=0)[:n_samples].astype(np.float32)
+        upper_harm = signal.sosfiltfilt(sos_hp, harm, axis=0)[:n_samples].astype(np.float32)
 
-    # 3. Center-panned vocal band isolation (240 Hz - 6000 Hz Mid component).
-    mid = 0.5 * (upper_harm[:, 0] + upper_harm[:, 1])
-    side = 0.5 * (upper_harm[:, 0] - upper_harm[:, 1])
-    vox_hi = min(6000.0, nyq * 0.85)
-    vox_lo = min(240.0, vox_hi * 0.5)
-    sos_vox = signal.butter(4, [vox_lo, vox_hi], btype="bandpass", fs=sr, output="sos")
-    vox_pad = min(27, max(0, len(mid) - 1))
-    vox_mid = signal.sosfiltfilt(sos_vox, mid, padlen=vox_pad).astype(np.float32) if len(mid) > 3 else mid.astype(np.float32)
-    vocals = np.stack([vox_mid, vox_mid], axis=1)
+        # 3. Center-panned vocal band isolation (240 Hz - 6000 Hz Mid component).
+        mid = 0.5 * (upper_harm[:, 0] + upper_harm[:, 1])
+        side = 0.5 * (upper_harm[:, 0] - upper_harm[:, 1])
+        vox_hi = min(6000.0, nyq * 0.85)
+        vox_lo = min(240.0, vox_hi * 0.5)
+        sos_vox = signal.butter(4, [vox_lo, vox_hi], btype="bandpass", fs=sr, output="sos")
+        vox_pad = min(27, max(0, len(mid) - 1))
+        vox_mid = signal.sosfiltfilt(sos_vox, mid, padlen=vox_pad).astype(np.float32) if len(mid) > 3 else mid.astype(np.float32)
+        vocals = np.stack([vox_mid, vox_mid], axis=1)
 
-    # Residual harmonic + stereo side energy becomes `other`.
-    other_mid = mid - vox_mid
-    other = np.stack([other_mid + side, other_mid - side], axis=1).astype(np.float32)
-    drums = perc[:n_samples].astype(np.float32)
+        # Residual harmonic + stereo side energy becomes `other`.
+        other_mid = mid - vox_mid
+        other = np.stack([other_mid + side, other_mid - side], axis=1).astype(np.float32)
+        drums = perc[:n_samples].astype(np.float32)
+
+        # 4. Sub-120 Hz percussive onset/transient pass: route 50 Hz kick attacks back to `drums`.
+        if n_samples >= 2048:
+            kick_sub = _extract_sub_kick_transients(bass, drums, sr)
+            bass = (bass - kick_sub).astype(np.float32)
+            drums = (drums + kick_sub).astype(np.float32)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stems_info: dict[str, dict[str, Any]] = {}
@@ -798,6 +953,262 @@ def _synthesize_remix_oneshots(
     return made
 
 
+_PATCH_ID_RE = re.compile(r"^(?:patch:|id:|#)?(\d+)$", re.IGNORECASE)
+_PATH_CHAN_INDEX_RE = re.compile(r"^(.+):(\d+)$")
+_PATH_BAD_COLON_RE = re.compile(r"^(.+\.(?:flp|fst)):(.*)$", re.IGNORECASE)
+
+
+def _score_808_channel(ch: dict[str, Any]) -> tuple[int, int]:
+    """Score a harvested FLP channel for 808/bass suitability (higher wins, lower index breaks ties)."""
+    tags = set(ch.get("role_tags") or ())
+    name_low = str(ch.get("name") or "").lower()
+    plug_low = str(ch.get("plugin") or "").lower()
+    score = 0
+    if "808" in tags or "808" in name_low:
+        score += 100
+    if "bass" in tags or any(tok in name_low for tok in ("bass", "sub", "reese")):
+        score += 50
+    if any(tok in plug_low for tok in ("boobass", "transistor bass")):
+        score += 30
+    if ch.get("ch_type") == 2:
+        score += 10
+    if "drums" in tags and "808" not in tags and "bass" not in tags:
+        score -= 20
+    return (score, -int(ch.get("channel_index", 0)))
+
+
+def _resolve_patch_mine_808(spec: str | int) -> dict[str, Any]:
+    """Resolve `patch_mine_808` from a `patch_id`, `'path:channel_index'`, `.fst`, or `.flp` (auto-selecting 808/bass)."""
+    from . import patch_mine
+
+    if isinstance(spec, bool):
+        raise ValueError(f"patch_mine_808 must be a path, 'path:channel_index', or integer patch_id, got {spec!r}")
+    if isinstance(spec, int):
+        if spec < 1:
+            raise ValueError(f"patch_mine_808 patch_id must be >= 1, got {spec}")
+        graft = patch_mine.get_patch_graft(spec)
+        if graft.get("kind") != "channel":
+            raise ValueError(f"Indexed patch {spec} is a {graft.get('kind')!r} patch, not a generator channel")
+        if graft.get("source_path"):
+            path_guard.guard_path(graft["source_path"], mode="read", purpose="808 patch", allow_missing=True)
+        return graft
+
+    if not isinstance(spec, (str, os.PathLike)):
+        raise ValueError(f"patch_mine_808 must be a path or patch_id, got {type(spec).__name__}")
+    text = os.fspath(spec).strip()
+    m_id = _PATCH_ID_RE.fullmatch(text)
+    if m_id:
+        patch_id = int(m_id.group(1))
+        if patch_id < 1:
+            raise ValueError(f"patch_mine_808 patch_id must be >= 1, got {patch_id}")
+        graft = patch_mine.get_patch_graft(patch_id)
+        if graft.get("kind") != "channel":
+            raise ValueError(f"Indexed patch {patch_id} is a {graft.get('kind')!r} patch, not a generator channel")
+        if graft.get("source_path"):
+            path_guard.guard_path(graft["source_path"], mode="read", purpose="808 patch", allow_missing=True)
+        return graft
+
+    explicit_index: int | None = None
+    raw_path = text
+    m_col = _PATH_CHAN_INDEX_RE.fullmatch(text)
+    if m_col and len(m_col.group(1)) >= 2:
+        raw_path = m_col.group(1)
+        explicit_index = int(m_col.group(2))
+    else:
+        m_bad = _PATH_BAD_COLON_RE.fullmatch(text)
+        if m_bad:
+            raise ValueError(
+                f"Invalid channel_index suffix in patch_mine_808 {text!r}; expected non-negative integer 'path:index'"
+            )
+
+    guarded = path_guard.guard_path(raw_path, mode="read", purpose="808 patch", allow_missing=True)
+    if explicit_index is not None:
+        return patch_mine.extract_channel_graft(str(guarded), channel_index=explicit_index)
+
+    if guarded.suffix.lower() == ".flp" and guarded.is_file():
+        harvested = patch_mine.harvest_file(guarded).get("channels") or []
+        if harvested:
+            best = max(harvested, key=_score_808_channel)
+            return patch_mine.extract_channel_graft(str(guarded), channel_index=int(best["channel_index"]))
+
+    return patch_mine.extract_channel_graft(str(guarded))
+
+
+def _ks_key_scores(pc_hist: list[float]) -> dict[tuple[int, str], float]:
+    """Compute Krumhansl-Schmuckler correlation for all 24 `(root_pc, scale)` keys."""
+    total = sum(pc_hist)
+    if total <= 1e-12:
+        return {}
+    out: dict[tuple[int, str], float] = {}
+    for root in range(12):
+        rotated = [pc_hist[(root + i) % 12] for i in range(12)]
+        out[(root, "major")] = compose_context._pearson(rotated, compose_context._KS_MAJOR)
+        out[(root, "minor")] = compose_context._pearson(rotated, compose_context._KS_MINOR)
+    return out
+
+
+def _notes_pc_histogram(notes: list[dict[str, Any]]) -> list[float]:
+    hist = [0.0] * 12
+    for n in notes:
+        dur = max(0.05, float(n.get("duration_bars", 0.25)))
+        vel = float(n.get("velocity", 0.8))
+        hist[int(n["midi"]) % 12] += dur * (0.5 + 0.5 * vel)
+    return hist
+
+
+def _estimate_full_mix_key_scores(src: Path) -> tuple[dict[tuple[int, str], float], list[float]]:
+    """Estimate full-mix 12-bin chroma and 24-key KS scores purely via stereo-safe numpy/scipy."""
+    try:
+        from . import stem_transcription
+
+        stereo, sr = stem_transcription._load_stereo_audio(src)
+        n = stereo.shape[0]
+        if n < 256:
+            return {}, [0.0] * 12
+        # Sample up to 8 evenly spaced 2-second slices across the track for fast, accurate full-mix chroma.
+        slice_len = min(n, int(sr * 2.0))
+        if n <= slice_len * 2:
+            starts = [0]
+            slice_len = n
+        else:
+            n_slices = min(8, max(2, n // slice_len))
+            step = max(1, (n - slice_len) // max(1, n_slices - 1))
+            starts = [min(n - slice_len, i * step) for i in range(n_slices)]
+        acc = [0.0] * 12
+        for s0 in starts:
+            c, _ = stem_transcription._window_chroma_stereo(stereo[s0 : s0 + slice_len], sr)
+            for pc in range(12):
+                acc[pc] += float(c[pc])
+        if sum(acc) <= 1e-9:
+            return {}, acc
+        return _ks_key_scores(acc), acc
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Full-mix key analysis skipped: %s", exc)
+        return {}, [0.0] * 12
+
+
+def _derive_consensus_key(
+    *,
+    chord_notes: list[dict[str, Any]],
+    detected_chords: list[dict[str, Any]],
+    bass_carriers: list[dict[str, Any]],
+    src: Path,
+) -> dict[str, Any]:
+    """Derive project key & 808 root via harmonic + bass stem consensus, falling back to full-mix chroma."""
+    harm_scores = _ks_key_scores(_notes_pc_histogram(chord_notes)) if (detected_chords and chord_notes) else {}
+    bass_scores = _ks_key_scores(_notes_pc_histogram(bass_carriers)) if len(bass_carriers) >= 2 else {}
+    mix_scores, _ = _estimate_full_mix_key_scores(src)
+
+    if harm_scores and bass_scores:
+        weights = (0.45, 0.35, 0.20 if mix_scores else 0.0)
+        key_source = "harmonic+bass_consensus"
+    elif harm_scores:
+        weights = (0.65, 0.0, 0.35 if mix_scores else 0.0)
+        key_source = "harmonic_stem"
+    elif bass_scores:
+        weights = (0.0, 0.60, 0.40 if mix_scores else 0.0)
+        key_source = "bass_stem"
+    elif mix_scores:
+        weights = (0.0, 0.0, 1.0)
+        key_source = "full_mix"
+    else:
+        return {
+            "root": "A",
+            "root_pc": 9,
+            "scale": "minor",
+            "confidence": 0.0,
+            "source": "fallback",
+        }
+
+    w_sum = sum(weights) or 1.0
+    wh, wb, wm = (w / w_sum for w in weights)
+
+    # Tonic anchors: first detected chord root/quality + dominant/bar-1 bass root.
+    first_chord_pc: int | None = None
+    first_chord_scale: str | None = None
+    if detected_chords:
+        r_name = str(detected_chords[0].get("root") or "")
+        if r_name in compose_context.NOTE_NAMES:
+            first_chord_pc = compose_context.NOTE_NAMES.index(r_name)
+        q_low = str(detected_chords[0].get("quality") or "").lower()
+        if q_low.startswith("min"):
+            first_chord_scale = "minor"
+        elif q_low in ("major", "maj7", "maj9"):
+            first_chord_scale = "major"
+
+    bass_anchor_pc: int | None = None
+    if bass_carriers:
+        bass_hist = _notes_pc_histogram(bass_carriers)
+        first_bass_pc = int(bass_carriers[0]["midi"]) % 12
+        top_bass_pc = max(range(12), key=lambda pc: bass_hist[pc])
+        bass_anchor_pc = first_bass_pc if bass_hist[first_bass_pc] >= 0.6 * bass_hist[top_bass_pc] else top_bass_pc
+
+    best_key = (9, "minor")
+    best_score = -1e9
+    best_corr = 0.0
+    for root in range(12):
+        for sc in ("major", "minor"):
+            k = (root, sc)
+            corr = (
+                wh * harm_scores.get(k, 0.0)
+                + wb * bass_scores.get(k, 0.0)
+                + wm * mix_scores.get(k, 0.0)
+            )
+            bonus = 0.0
+            if first_chord_pc == root:
+                bonus += 0.14 if (first_chord_scale == sc) else 0.06
+            if bass_anchor_pc == root:
+                bonus += 0.14
+            total_s = corr + bonus
+            if total_s > best_score:
+                best_score = total_s
+                best_corr = corr
+                best_key = k
+
+    if key_source == "full_mix" and best_corr < 0.25:
+        return {
+            "root": "A",
+            "root_pc": 9,
+            "scale": "minor",
+            "confidence": round(max(0.0, min(1.0, (best_corr + 1.0) / 2.0)), 3),
+            "source": "fallback",
+        }
+
+    return {
+        "root": compose_context.NOTE_NAMES[best_key[0]],
+        "root_pc": best_key[0],
+        "scale": best_key[1],
+        "confidence": round(max(0.0, min(1.0, (best_corr + 1.0) / 2.0)), 3),
+        "source": key_source,
+    }
+
+
+def _apply_groove_to_notes(
+    source_notes: list[dict[str, Any]],
+    notes: list[dict[str, Any]],
+    *,
+    pattern_bars: int,
+    timing_strength: float = 0.65,
+    velocity_strength: float = 0.35,
+) -> tuple[list[dict[str, Any]], int]:
+    """Apply extracted drum micro-timing groove to compiled MIDI notes while keeping bar bounds valid."""
+    if not source_notes or not notes:
+        return notes, 0
+    res = compose_context.transfer_groove(
+        source_notes,
+        notes,
+        timing_strength=timing_strength,
+        velocity_strength=velocity_strength,
+    )
+    max_t = max(0.0, float(pattern_bars) - 0.015625)
+    out: list[dict[str, Any]] = []
+    for n in res.get("notes") or []:
+        t_b = max(0.0, min(max_t, float(n.get("time_bars", 0.0))))
+        d_b = max(0.015625, min(float(n.get("duration_bars", 0.0625)), float(pattern_bars) - t_b))
+        out.append({**n, "time_bars": round(t_b, 5), "duration_bars": round(d_b, 5)})
+    return out, int(res.get("modified_count", 0))
+
+
 def remix_audio_to_flp(
     audio_path: str | Path,
     output_flp: str | Path,
@@ -813,7 +1224,7 @@ def remix_audio_to_flp(
     dry_run: bool = True,
     use_transcribed_drums: bool = True,
     synthesize_oneshots: bool = True,
-    patch_mine_808: str | None = None,
+    patch_mine_808: str | int | None = None,
     transcribe_bass: bool = True,
     transcribe_chords: bool = True,
     extract_groove: bool = True,
@@ -826,18 +1237,16 @@ def remix_audio_to_flp(
     when fewer than 2 bass notes are detected). `transcribe_chords` recognizes chords on
     the isolated harmonic (`other`) stem and emits a playable `Remix Chords` pattern +
     factory-grafted generator channel whenever polyphonic chords are detected.
+    Project key and 808 tuning are derived from `transcribe_harmonic_stem` +
+    `transcribe_bass_stem` consensus (falling back to full-mix chroma analysis).
     `extract_groove` extracts per-step drum micro-timing offsets and swing into
-    `groove_template`. `synthesize_oneshots` renders a key-tuned 808 and style-matched
-    kick / snare / hi-hat into `<stems_dir>/oneshots/` and wires them as playable
-    Sampler channels. `patch_mine_808` (a generator `.fst` or `.flp`) grafts that
-    plugin state as the Remix 808 instead of the sampled 808. A dry run works in a
-    temporary folder that is always removed.
-
-    The source tempo comes from the full mix first, then from the drum stem's own
-    onsets, and the style's default tempo only as a last resort;
-    `musical_analysis.bpm_source` says which ("source_mix", "drum_stem" or
-    "style_default"). With `overwrite=False` the run refuses to replace existing
-    stems in the explicit `stems_dir` or the default `<output_flp_stem>_stems`.
+    `groove_template` and transfers that pocket onto compiled MIDI remix patterns.
+    `synthesize_oneshots` renders a key-tuned 808 and style-matched kick / snare / hi-hat
+    into `<stems_dir>/oneshots/` and wires them as playable Sampler channels.
+    `patch_mine_808` accepts a generator `.fst`, a `'path:channel_index'` spec, an
+    indexed integer `patch_id`, or an `.flp` (auto-selecting the best 808/bass channel).
+    Replaced or tempo-clashing instrumental stems are muted while keeping `vocals`
+    unmuted and gain-staging all remix channels for clean headroom (`<= -1 dBFS`).
     """
     if style not in _REMIX_DRUM_GRIDS:
         raise ValueError(f"Unknown remix style {style!r}. Choose from {', '.join(_REMIX_DRUM_GRIDS)}")
@@ -863,12 +1272,7 @@ def remix_audio_to_flp(
         patch_mine_808 = None  # an empty form field means "no Patch Mine 808"
     graft_808: dict[str, Any] | None = None
     if patch_mine_808 is not None and include_bass:
-        patch_mine_808 = str(
-            path_guard.guard_path(patch_mine_808, mode="read", purpose="808 patch", allow_missing=True)
-        )
-        from . import patch_mine
-
-        graft_808 = patch_mine.extract_channel_graft(patch_mine_808)  # raises ValueError early
+        graft_808 = _resolve_patch_mine_808(patch_mine_808)  # raises ValueError early
     if not overwrite and not dry_run:
         existing_stems = [f"{n}.wav" for n in STEM_NAMES if (final_stems_dir / f"{n}.wav").exists()]
         if existing_stems:
@@ -896,13 +1300,10 @@ def remix_audio_to_flp(
             return sep
 
         stems = sep["stems"]
-        # Extract harmony from the cleanest available melodic stem (lazy lookup!).
-        harmonic_entry = next((stems[k] for k in ("other", "vocals", "bass", "drums") if k in stems), None)
-        if harmonic_entry is None:
+        if not any(k in stems for k in STEM_NAMES):
             return {"ok": False, "error": "Stem separation produced no usable stem WAV files"}
-        harmonic_path = Path(harmonic_entry["path"])
         default_bpm = 174.0 if style == "dnb" else (140.0 if style == "trap" else (124.0 if style == "house" else 92.0))
-        pattern_bars = min(4, bars)
+        pattern_bars = bars
 
         # Tempo: the source mix first, then the drum stem's own estimate, and only then
         # the style's default (which would otherwise mis-time every transcribed hit).
@@ -926,20 +1327,153 @@ def remix_audio_to_flp(
         if detected_bpm is None:
             detected_bpm, bpm_source = default_bpm, "style_default"
         detected_bpm = round(float(detected_bpm), 2)
-        extracted_notes = _extract_stem_harmony(harmonic_path, bpm=detected_bpm)
         project_bpm = float(target_bpm) if target_bpm is not None else detected_bpm
 
-        if not extracted_notes:
-            # Safe A-minor seed when source audio is purely percussive/atonal.
-            extracted_notes = [
-                {"midi": 57, "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8},
-                {"midi": 60, "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8},
-                {"midi": 64, "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8},
+        # 1. Transcribe harmonic (`other`) and `bass` stems FIRST (skipping near-silent residuals)
+        #    so project key and 808 root come from harmonic + bass consensus (or full-mix chroma),
+        #    NEVER from monophonic pyin on a quiet residual stem.
+        chord_notes: list[dict[str, Any]] = []
+        detected_chords: list[dict[str, Any]] = []
+        chord_tx_summary: dict[str, Any] = {
+            "source": "none",
+            "used": False,
+            "chord_count": 0,
+            "note_count": 0,
+            "melody_note_count": 0,
+            "progression": "",
+        }
+        other_stem = Path(stems["other"]["path"]) if "other" in stems else None
+        max_stem_rms = max((float(v.get("rms_dbfs", -96.0)) for v in stems.values()), default=-96.0)
+        other_rms = float((stems.get("other") or {}).get("rms_dbfs", -96.0))
+        other_is_residual = other_rms <= max(-50.0, max_stem_rms - 22.0)
+        if transcribe_chords and other_stem is not None and not other_is_residual:
+            try:
+                from . import stem_transcription
+
+                htx = stem_transcription.transcribe_harmonic_stem(
+                    other_stem, bpm=detected_bpm, extract_melody=True,
+                )
+                detected_chords = htx.get("chords") or []
+                for n in htx.get("chord_notes") or []:
+                    t_b = float(n.get("time_bars", 0.0))
+                    if not (0.0 <= t_b < float(pattern_bars)):
+                        continue
+                    dur_b = min(float(n.get("duration_bars", 0.5)), float(pattern_bars) - t_b)
+                    chord_notes.append({
+                        "midi": int(n["midi"]),
+                        "time_bars": round(t_b, 5),
+                        "duration_bars": round(max(0.0625, dur_b), 5),
+                        "velocity": float(n.get("velocity", 0.72)),
+                    })
+                if detected_chords and chord_notes:
+                    chord_tx_summary = {
+                        "source": "transcribed",
+                        "used": True,
+                        "chord_count": len(detected_chords),
+                        "note_count": len(chord_notes),
+                        "melody_note_count": len(htx.get("melody_notes") or []),
+                        "progression": str(htx.get("progression_summary") or ""),
+                        "chords": detected_chords,
+                    }
+            except Exception as exc:  # noqa: BLE001 - safe fallback
+                log.info("Harmonic stem chord transcription failed: %s", exc)
+                chord_tx_summary["error"] = str(exc)
+
+        transcribed_bass: list[dict[str, Any]] = []
+        bass_tx_summary: dict[str, Any] = {"source": "none", "used": False, "note_count": 0, "slide_count": 0}
+        bass_stem = Path(stems["bass"]["path"]) if "bass" in stems else None
+        bass_rms = float((stems.get("bass") or {}).get("rms_dbfs", -96.0))
+        if include_bass and transcribe_bass and bass_stem is not None and bass_rms > -42.0:
+            try:
+                from . import stem_transcription
+
+                btx = stem_transcription.transcribe_bass_stem(
+                    bass_stem,
+                    bpm=detected_bpm,
+                    include_slides=True,
+                )
+                for n in btx.get("notes") or []:
+                    t_b = float(n.get("time_bars", 0.0))
+                    if not (0.0 <= t_b < float(pattern_bars)):
+                        continue
+                    dur_b = min(float(n.get("duration_bars", 0.25)), float(pattern_bars) - t_b)
+                    clean_note: dict[str, Any] = {
+                        "midi": int(n["midi"]),
+                        "time_bars": round(t_b, 5),
+                        "duration_bars": round(max(0.03125, dur_b), 5),
+                        "velocity": float(n.get("velocity", 0.85)),
+                    }
+                    if n.get("slide"):
+                        clean_note["slide"] = True
+                    transcribed_bass.append(clean_note)
+                carrier_cnt = sum(1 for n in transcribed_bass if not n.get("slide"))
+                slide_cnt = sum(1 for n in transcribed_bass if n.get("slide"))
+                if carrier_cnt >= 2:
+                    bass_tx_summary = {
+                        "source": "transcribed",
+                        "used": True,
+                        "note_count": len(transcribed_bass),
+                        "carrier_count": carrier_cnt,
+                        "slide_count": slide_cnt,
+                        "key_hint": btx.get("key_hint"),
+                    }
+                else:
+                    bass_tx_summary = {
+                        "source": "compose_companion",
+                        "used": False,
+                        "note_count": len(transcribed_bass),
+                        "slide_count": slide_cnt,
+                        "reason": f"only {carrier_cnt} bass note(s) detected; fell back to compose_companion",
+                    }
+            except Exception as exc:  # noqa: BLE001 - safe fallback to compose_companion
+                log.info("Bass stem transcription failed: %s", exc)
+                bass_tx_summary = {
+                    "source": "compose_companion",
+                    "used": False,
+                    "note_count": 0,
+                    "slide_count": 0,
+                    "error": str(exc),
+                }
+        elif include_bass:
+            bass_tx_summary = {"source": "compose_companion", "used": False, "note_count": 0, "slide_count": 0}
+
+        bass_carriers = [n for n in transcribed_bass if not n.get("slide")]
+        consensus_key = _derive_consensus_key(
+            chord_notes=chord_notes,
+            detected_chords=detected_chords,
+            bass_carriers=bass_carriers,
+            src=src,
+        )
+
+        # Build musical context anchored to the consensus key (using transcribed chords/bass when present).
+        root_pc = int(consensus_key["root_pc"])
+        scale_name = str(consensus_key["scale"])
+        triad_ivs = (0, 3, 7) if scale_name == "minor" else (0, 4, 7)
+        context_seed_notes = (
+            chord_notes
+            if chord_notes
+            else bass_carriers
+            if len(bass_carriers) >= 2
+            else [
+                {"midi": 48 + ((root_pc + iv) % 12), "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8}
+                for iv in triad_ivs
             ]
+        )
+        ctx = compose_context.analyze_musical_context(context_seed_notes, bars=pattern_bars)
+        ctx["key"] = {
+            **ctx["key"],
+            "root": consensus_key["root"],
+            "root_pc": root_pc,
+            "scale": scale_name,
+            "confidence": consensus_key["confidence"],
+            "source": consensus_key["source"],
+        }
+        if not chord_notes and len(bass_carriers) < 2:
+            # Ensure chords align cleanly with the consensus key when no harmonic/bass notes existed.
+            ctx["chords"] = compose_context.detect_bar_chords(context_seed_notes, pattern_bars, ctx["key"])
+            ctx["progression_summary"] = " | ".join(c["chord"] for c in ctx["chords"])
 
-        ctx = compose_context.analyze_musical_context(extracted_notes, bars=min(4, bars))
-
-        # Build drum notes: the drum stem's own hits, else the chosen style's grid.
+        # 2. Build drum notes: the drum stem's own hits, else the chosen style's grid.
         drum_notes: list[dict[str, Any]] = []
         kick_notes: list[dict[str, Any]] = []
         drum_summary: dict[str, Any] = {"source": "none", "used": False}
@@ -980,8 +1514,7 @@ def remix_audio_to_flp(
                             })
             kick_notes = [{k: v for k, v in n.items() if k != "part"} for n in drum_notes if n["part"] == "kick"]
 
-        # Key-tuned 808 and style-matched drum one-shots (rendered next to the stems).
-        root_pc = int(ctx["key"].get("root_pc", 0))
+        # 3. Synthesize key-tuned 808 (using consensus root_pc) and style-matched drum one-shots.
         root_808 = _sub_808_midi(root_pc)
         oneshots: dict[str, dict[str, Any]] = {}
         oneshot_error: str | None = None
@@ -1004,123 +1537,22 @@ def remix_audio_to_flp(
             return str((final_oneshot_dir / Path(oneshots[kind]["path"]).name).resolve())
 
         bass_notes: list[dict[str, Any]] = []
-        bass_tx_summary: dict[str, Any] = {"source": "none", "used": False, "note_count": 0, "slide_count": 0}
         if include_bass:
-            transcribed_bass: list[dict[str, Any]] = []
-            bass_stem = Path(stems["bass"]["path"]) if "bass" in stems else None
-            if transcribe_bass and bass_stem is not None:
-                try:
-                    from . import stem_transcription
-
-                    btx = stem_transcription.transcribe_bass_stem(
-                        bass_stem,
-                        bpm=detected_bpm,
-                        key=f"{ctx['key']['root']} {ctx['key']['scale']}",
-                        include_slides=True,
-                    )
-                    for n in btx.get("notes") or []:
-                        t_b = float(n.get("time_bars", 0.0))
-                        if not (0.0 <= t_b < float(pattern_bars)):
-                            continue
-                        dur_b = min(float(n.get("duration_bars", 0.25)), float(pattern_bars) - t_b)
-                        clean_note: dict[str, Any] = {
-                            "midi": int(n["midi"]),
-                            "time_bars": round(t_b, 5),
-                            "duration_bars": round(max(0.03125, dur_b), 5),
-                            "velocity": float(n.get("velocity", 0.85)),
-                        }
-                        if n.get("slide"):
-                            clean_note["slide"] = True
-                        transcribed_bass.append(clean_note)
-                    carrier_cnt = sum(1 for n in transcribed_bass if not n.get("slide"))
-                    slide_cnt = sum(1 for n in transcribed_bass if n.get("slide"))
-                    if carrier_cnt >= 2:
-                        bass_notes = transcribed_bass
-                        bass_tx_summary = {
-                            "source": "transcribed",
-                            "used": True,
-                            "note_count": len(transcribed_bass),
-                            "carrier_count": carrier_cnt,
-                            "slide_count": slide_cnt,
-                            "key_hint": btx.get("key_hint"),
-                        }
-                    else:
-                        bass_tx_summary = {
-                            "source": "compose_companion",
-                            "used": False,
-                            "note_count": len(transcribed_bass),
-                            "slide_count": slide_cnt,
-                            "reason": f"only {carrier_cnt} bass note(s) detected; fell back to compose_companion",
-                        }
-                except Exception as exc:  # noqa: BLE001 - safe fallback to compose_companion
-                    log.info("Bass stem transcription failed: %s", exc)
-                    bass_tx_summary = {
-                        "source": "compose_companion",
-                        "used": False,
-                        "note_count": 0,
-                        "slide_count": 0,
-                        "error": str(exc),
-                    }
+            if bass_tx_summary.get("used"):
+                bass_notes = transcribed_bass
             else:
-                bass_tx_summary = {"source": "compose_companion", "used": False, "note_count": 0, "slide_count": 0}
-
-            if not bass_notes:
                 comp = compose_context.compose_companion(
                     ctx,
                     role="bass_locked",
                     kick_notes=kick_notes or None,
-                    bars=min(4, bars),
+                    bars=pattern_bars,
                     include_slides=True,
                 )
                 bass_notes = comp["notes"]
 
-        # Transcribe chords (and melody summary) from isolated harmonic `other` stem.
-        chord_notes: list[dict[str, Any]] = []
-        chord_tx_summary: dict[str, Any] = {
-            "source": "none",
-            "used": False,
-            "chord_count": 0,
-            "note_count": 0,
-            "melody_note_count": 0,
-            "progression": "",
-        }
-        other_stem = Path(stems["other"]["path"]) if "other" in stems else None
-        if transcribe_chords and other_stem is not None:
-            try:
-                from . import stem_transcription
-
-                htx = stem_transcription.transcribe_harmonic_stem(
-                    other_stem, bpm=detected_bpm, extract_melody=True,
-                )
-                detected_chords = htx.get("chords") or []
-                for n in htx.get("chord_notes") or []:
-                    t_b = float(n.get("time_bars", 0.0))
-                    if not (0.0 <= t_b < float(pattern_bars)):
-                        continue
-                    dur_b = min(float(n.get("duration_bars", 0.5)), float(pattern_bars) - t_b)
-                    chord_notes.append({
-                        "midi": int(n["midi"]),
-                        "time_bars": round(t_b, 5),
-                        "duration_bars": round(max(0.0625, dur_b), 5),
-                        "velocity": float(n.get("velocity", 0.72)),
-                    })
-                if detected_chords and chord_notes:
-                    chord_tx_summary = {
-                        "source": "transcribed",
-                        "used": True,
-                        "chord_count": len(detected_chords),
-                        "note_count": len(chord_notes),
-                        "melody_note_count": len(htx.get("melody_notes") or []),
-                        "progression": str(htx.get("progression_summary") or ""),
-                        "chords": detected_chords,
-                    }
-            except Exception as exc:  # noqa: BLE001 - safe fallback
-                log.info("Harmonic stem chord transcription failed: %s", exc)
-                chord_tx_summary["error"] = str(exc)
-
-        # Extract drum micro-timing groove template from isolated drum stem.
+        # 4. Extract drum micro-timing groove template and transfer it onto compiled MIDI remix patterns.
         groove_template_result: dict[str, Any] | None = None
-        groove_tx_summary: dict[str, Any] = {"extracted": False}
+        groove_tx_summary: dict[str, Any] = {"extracted": False, "applied": False}
         if extract_groove and drum_stem is not None:
             try:
                 from . import stem_transcription
@@ -1128,8 +1560,31 @@ def remix_audio_to_flp(
                 gres = stem_transcription.extract_audio_groove(drum_stem, bpm=detected_bpm, grid_steps=16)
                 if gres.get("ok"):
                     groove_template_result = gres.get("groove_template")
+                    groove_source_notes = (groove_template_result or {}).get("source_notes") or []
+                    total_nudged = 0
+                    if groove_source_notes:
+                        if drum_notes:
+                            drum_notes, mod_d = _apply_groove_to_notes(
+                                groove_source_notes, drum_notes, pattern_bars=pattern_bars,
+                                timing_strength=0.65, velocity_strength=0.30,
+                            )
+                            total_nudged += mod_d
+                        if bass_notes:
+                            bass_notes, mod_b = _apply_groove_to_notes(
+                                groove_source_notes, bass_notes, pattern_bars=pattern_bars,
+                                timing_strength=0.65, velocity_strength=0.25,
+                            )
+                            total_nudged += mod_b
+                        if chord_tx_summary.get("used") and chord_notes:
+                            chord_notes, mod_c = _apply_groove_to_notes(
+                                groove_source_notes, chord_notes, pattern_bars=pattern_bars,
+                                timing_strength=0.50, velocity_strength=0.20,
+                            )
+                            total_nudged += mod_c
                     groove_tx_summary = {
                         "extracted": True,
+                        "applied": bool(groove_source_notes),
+                        "modified_notes": total_nudged,
                         "onset_count": gres.get("onset_count", 0),
                         "swing_pct": gres.get("swing_pct", 50.0),
                         "active_slots": len((gres.get("groove") or {}).get("active_slots") or []),
@@ -1138,28 +1593,52 @@ def remix_audio_to_flp(
                 log.info("Drum groove extraction failed: %s", exc)
                 groove_tx_summary["error"] = str(exc)
 
-        # Map channels: 0..k-1 = Audio Clip stems placed onto Playlist lanes 1..k,
-        # followed by Remix 808 / Remix Drums / optional Remix Chords.
+        # 5. Map channels & mixer gain staging:
+        #    - Mute original audio stems replaced by compiled MIDI (drums, bass, and other when chords
+        #      are compiled), AND mute tempo-clashing instrumental stems whenever target_bpm != detected_bpm.
+        #    - Keep `vocals` unmuted (with an explicit time-stretch warning if target_bpm != detected_bpm).
+        #    - Trim Remix Drums / 808 / Chords / active stems so flp_preview guarantees <= -1.0 dBFS.
         stem_colors = {"vocals": "cyan", "drums": "orange", "bass": "purple", "other": "blue"}
         channels: list[dict[str, Any]] = []
-        mixer_tracks: dict[str, str] = {"0": "Master"}
+        mixer_tracks: dict[str, Any] = {"0": "Master"}
         track_names: dict[str, str] = {}
         stem_placements: list[dict[str, Any]] = []
         stem_dur_sec = float(sep.get("duration_sec") or 0.0)
         stem_bars = max(0.25, min(float(bars), stem_dur_sec * (project_bpm / 60.0) / 4.0)) if stem_dur_sec > 0 else float(bars)
 
+        tempo_changed = target_bpm is not None and abs(float(project_bpm) - float(detected_bpm)) > 0.5
+        chords_compiled = bool(chord_tx_summary.get("used") and chord_notes)
+        muted_stems: list[str] = []
+        remix_warnings: list[str] = []
+
         available_stems = [s for s in STEM_NAMES if s in stems]
+        other_will_play = ("other" in available_stems) and not (chords_compiled or tempo_changed)
         for idx, sname in enumerate(available_stems):
             stem_file = str((final_stems_dir / f"{sname}.wav").resolve())
             lane = idx + 1
-            channels.append({
+            should_mute = (
+                (sname == "drums" and (include_drums or tempo_changed))
+                or (sname == "bass" and (include_bass or tempo_changed))
+                or (sname == "other" and (chords_compiled or tempo_changed))
+            )
+            ch_spec: dict[str, Any] = {
                 "name": f"Stem - {sname.title()}",
                 "kind": "audio_clip",
                 "sample_path": stem_file,
                 "mixer_track": lane,
                 "color": stem_colors[sname],
-            })
-            mixer_tracks[str(lane)] = f"Stem {sname.title()}"
+            }
+            if should_mute:
+                ch_spec["volume"] = 0.0
+                mixer_tracks[str(lane)] = {"name": f"Stem {sname.title()}", "volume": 0.0}
+                muted_stems.append(sname)
+            else:
+                if sname == "vocals":
+                    stem_trim_db = -10.0 if other_will_play else -8.5
+                else:
+                    stem_trim_db = -11.0
+                mixer_tracks[str(lane)] = {"name": f"Stem {sname.title()}", "volume_db": stem_trim_db}
+            channels.append(ch_spec)
             track_names[str(lane)] = f"Stem {sname.title()}"
             stem_placements.append({
                 "channel": idx,
@@ -1167,6 +1646,14 @@ def remix_audio_to_flp(
                 "start_bar": 1.0,
                 "length_bars": round(stem_bars, 4),
             })
+
+        if tempo_changed and "vocals" in available_stems:
+            remix_warnings.append(
+                f"Target tempo ({project_bpm:g} BPM) differs from detected source tempo ({detected_bpm:g} BPM): "
+                f"time-stretch 'Stem - Vocals' in FL Studio (Channel Settings -> Time stretching -> Mode: Stretch) "
+                f"to lock vocals to {project_bpm:g} BPM; tempo-clashing instrumental stems "
+                f"({', '.join(muted_stems)}) were muted."
+            )
 
         next_lane = len(available_stems) + 1
         next_mixer_insert = next_lane
@@ -1185,13 +1672,14 @@ def remix_audio_to_flp(
             else:
                 channels.append({"name": "Remix 808", "kind": "generator", "plugin": "3x Osc",
                                  "mixer_track": next_mixer_insert, "color": "red"})
-            mixer_tracks[str(next_mixer_insert)] = "Remix 808"
+            mixer_tracks[str(next_mixer_insert)] = {"name": "Remix 808", "volume_db": -6.5}
             track_names[str(next_lane)] = "Remix 808"
             patterns.append({
                 "index": 1,
                 "name": "Remix 808",
+                "length_bars": pattern_bars,
                 "notes": [
-                    {**n, "channel": bass_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.8)) * 0.58), 3)}
+                    {**n, "channel": bass_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.8)) * 0.52), 3)}
                     for n in pattern_bass
                 ],
             })
@@ -1203,37 +1691,50 @@ def remix_audio_to_flp(
         if include_drums:
             pat_notes: list[dict[str, Any]] = []
             if all(part in oneshots for part in _DRUM_PARTS):
-                # One playable Sampler per drum part, each on its own mixer insert.
+                # One playable Sampler per drum part, each on its own gain-staged mixer insert.
+                part_trim_db = {"kick": -6.0, "snare": -6.5, "hihat": -8.5}
+                part_vel_scale = {"kick": 0.55, "snare": 0.52, "hihat": 0.48}
                 part_channel: dict[str, int] = {}
                 for part in _DRUM_PARTS:
                     part_channel[part] = len(channels)
                     channels.append({"name": _DRUM_PART_NAMES[part], "kind": "sampler",
                                      "sample_path": final_path(part), "mixer_track": next_mixer_insert,
                                      "color": _DRUM_PART_COLORS[part]})
-                    mixer_tracks[str(next_mixer_insert)] = _DRUM_PART_NAMES[part]
+                    mixer_tracks[str(next_mixer_insert)] = {
+                        "name": _DRUM_PART_NAMES[part],
+                        "volume_db": part_trim_db[part],
+                    }
                     next_mixer_insert += 1
                 for n in drum_notes:
                     note = {k: v for k, v in n.items() if k != "part"}
-                    vel = round(max(0.15, float(note.get("velocity", 0.8)) * 0.58), 3)
+                    vel = round(max(0.15, float(note.get("velocity", 0.8)) * part_vel_scale[n["part"]]), 3)
                     pat_notes.append({**note, "midi": _SAMPLER_ROOT_MIDI, "velocity": vel, "channel": part_channel[n["part"]]})
             else:
                 drum_ch = len(channels)
                 channels.append({"name": "Remix Drums", "kind": "generator", "plugin": "FPC",
                                  "mixer_track": next_mixer_insert, "color": "yellow"})
-                mixer_tracks[str(next_mixer_insert)] = "Remix Drums"
+                mixer_tracks[str(next_mixer_insert)] = {"name": "Remix Drums", "volume_db": -6.5}
                 next_mixer_insert += 1
-                pat_notes = [{**{k: v for k, v in n.items() if k != "part"}, "channel": drum_ch} for n in drum_notes]
+                pat_notes = [
+                    {
+                        **{k: v for k, v in n.items() if k != "part"},
+                        "channel": drum_ch,
+                        "velocity": round(max(0.15, float(n.get("velocity", 0.8)) * 0.55), 3),
+                    }
+                    for n in drum_notes
+                ]
             track_names[str(drum_lane)] = "Remix Drums"
             pat_idx = len(patterns) + 1
             patterns.append({
                 "index": pat_idx,
                 "name": f"{style.upper()} Drums",
+                "length_bars": pattern_bars,
                 "notes": pat_notes,
             })
             active_pat_entries.append({"pattern": pat_idx, "track": drum_lane})
             next_lane += 1
 
-        if chord_tx_summary.get("used") and chord_notes:
+        if chords_compiled:
             chords_ch = len(channels)
             chord_lane = next_lane
             channels.append({
@@ -1244,14 +1745,15 @@ def remix_audio_to_flp(
                 "mixer_track": next_mixer_insert,
                 "color": "blue",
             })
-            mixer_tracks[str(next_mixer_insert)] = "Remix Chords"
+            mixer_tracks[str(next_mixer_insert)] = {"name": "Remix Chords", "volume_db": -9.5}
             track_names[str(chord_lane)] = "Remix Chords"
             pat_idx = len(patterns) + 1
             patterns.append({
                 "index": pat_idx,
                 "name": "Remix Chords",
+                "length_bars": pattern_bars,
                 "notes": [
-                    {**n, "channel": chords_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.72)) * 0.72), 3)}
+                    {**n, "channel": chords_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.72)) * 0.55), 3)}
                     for n in chord_notes
                 ],
             })
@@ -1287,6 +1789,8 @@ def remix_audio_to_flp(
             "source_audio": str(src),
             "output_flp": str(out_flp),
             "stems_dir": str(final_stems_dir),
+            "muted_stems": muted_stems,
+            "warnings": remix_warnings,
             "separation": {
                 "backend": sep["backend"],
                 "device": sep["device"],
@@ -1298,6 +1802,7 @@ def remix_audio_to_flp(
                 "bpm_source": bpm_source,
                 "project_bpm": project_bpm,
                 "key": f"{ctx['key']['root']} {ctx['key']['scale']}",
+                "key_source": consensus_key["source"],
                 "progression": effective_progression,
             },
             "drum_transcription": drum_summary,

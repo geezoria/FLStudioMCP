@@ -504,28 +504,50 @@ def _ensure_private_lock_dir(
     return True
 
 
+def _path_is_within(path: Path, root: Path) -> bool:
+    """Return True when ``path`` resolves inside ``root`` (or equals ``root``)."""
+    try:
+        resolved_path = path.expanduser().resolve(strict=False)
+        resolved_root = root.expanduser().resolve(strict=False)
+        resolved_path.relative_to(resolved_root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _journal_lock_target(path: Path) -> tuple[str, Path]:
     """Return ``(namespace, lock_base_dir)`` for cross-process locking of ``path``.
 
-    Stores lock files in a private user-owned directory (preferring
-    ``state_store.state_dir() / ".locks"``, falling back safely to a verified
-    private directory under ``path.parent``) rather than world-accessible ``/tmp``.
+    When ``path`` resides outside ``state_store.state_dir()`` (and ``FLMCP_STATE_DIR``
+    was not explicitly configured), places the `.lock` file under ``path.parent / ".locks"``
+    so isolated/custom journal paths never leak lock files into ``~/.flmcp/state/.locks/``.
+    Otherwise prefers ``state_store.state_dir() / ".locks"`` with safe private fallbacks.
     Raises ``OSError`` if no safe writable lock directory is available.
     """
     norm = state_store._canonical_lock_path_str(path)
     digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
     ns = f"journal_{digest}"
 
-    primary = state_store.state_dir() / ".locks"
-    if _ensure_private_lock_dir(primary, check_parent=True, allow_chmod=True):
-        return ns, primary
+    state_root = state_store.state_dir()
+    state_dir_explicit = bool(os.environ.get(state_store.STATE_DIR_ENV, "").strip())
+    in_state_dir = _path_is_within(path, state_root)
 
-    fallback = path.parent / ".locks"
-    if _ensure_private_lock_dir(fallback, check_parent=True, allow_chmod=True):
-        return ns, fallback
+    if state_dir_explicit or in_state_dir:
+        candidates = (
+            (state_root / ".locks", True, True),
+            (path.parent / ".locks", True, True),
+            (path.parent, False, False),
+        )
+    else:
+        candidates = (
+            (path.parent / ".locks", True, True),
+            (path.parent, False, False),
+            (state_root / ".locks", True, True),
+        )
 
-    if _ensure_private_lock_dir(path.parent, check_parent=False, allow_chmod=False):
-        return ns, path.parent
+    for lock_dir, check_parent, allow_chmod in candidates:
+        if _ensure_private_lock_dir(lock_dir, check_parent=check_parent, allow_chmod=allow_chmod):
+            return ns, lock_dir
 
     raise OSError(f"No safe writable private lock directory available for action journal {path}")
 

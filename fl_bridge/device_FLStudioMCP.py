@@ -318,7 +318,6 @@ def _write_heartbeat(*, force=False, stopped=False):
     now = time.monotonic()
     if not force and now - _last_heartbeat < 1.0:
         return
-    _last_heartbeat = now
     try:
         _write_json(HEARTBEAT_FILE, {
             **_heartbeat_status(),
@@ -326,6 +325,7 @@ def _write_heartbeat(*, force=False, stopped=False):
             "last_id": _last_id,
             "ts": 0 if stopped else time.time(),
         })
+        _last_heartbeat = now
     except Exception as e:
         _log("heartbeat write failed: %s" % e)
 
@@ -524,8 +524,11 @@ def h_transport_stop(_):
 
 def h_transport_record(_):
     refocused = _song_transport()
+    # record() toggles Record arm, and isRecording() lags until the next callback
+    # (just like isPlaying() after start()), so report the toggled state directly.
+    was_recording = transport.isRecording() == 1
     transport.record()
-    return _with_refocus({"is_recording": transport.isRecording() == 1}, refocused)
+    return _with_refocus({"is_recording": not was_recording}, refocused)
 
 
 def h_transport_status(_):
@@ -547,7 +550,11 @@ def h_transport_status(_):
 
 def h_transport_set_position(p):
     unit = p.get("unit", "bars")
-    transport.setSongPos(p.get("position", 0), _position_unit(unit))
+    raw = float(p.get("position", 0))
+    if not math.isfinite(raw):
+        raise ValueError("position must be a finite number")
+    pos = max(0.0, raw)
+    transport.setSongPos(pos, _position_unit(unit))
     return {"position_bars": transport.getSongPos(3)}
 
 
@@ -570,7 +577,10 @@ def h_transport_set_loop_mode(p):
 
 
 def h_transport_set_playback_speed(p):
-    speed = float(p.get("speed", 1.0))
+    raw = float(p.get("speed", 1.0))
+    if not math.isfinite(raw):
+        raise ValueError("speed must be a finite number")
+    speed = max(0.25, min(4.0, raw))
     transport.setPlaybackSpeed(speed)
     return {"speed": speed}
 
@@ -660,25 +670,39 @@ def h_transport_recording_options(_):
 
 def h_transport_set_recording_options(p):
     current = _recording_options()
-    changed = []
-    for key, (fpt_name, _getter) in _RECORDING_OPTIONS.items():
+    pending = []
+    for key, (fpt_name, getter) in _RECORDING_OPTIONS.items():
         want = p.get(key)
         if want is None:
             continue
         if current.get(key) is None:
-            raise ValueError("%s can't be read on this FL version, so it can't be set" % key)
+            return _unsupported(
+                "Setting recording option '%s' (ui.%s)" % (key, getter),
+                "an FL Studio version exposing ui.%s" % getter,
+            )
         if bool(want) != current[key]:
             fpt = _fpt(fpt_name)
             if fpt is None:
-                raise ValueError("midi.%s is not available on this FL version" % fpt_name)
-            transport.globalTransport(fpt, 1)
-            changed.append(key)
-            current[key] = bool(want)
+                return _unsupported(
+                    "Setting recording option '%s' (midi.%s)" % (key, fpt_name),
+                    "an FL Studio version exposing midi.%s" % fpt_name,
+                )
+            pending.append((key, fpt, bool(want)))
+    overdub_fpt = None
     if p.get("toggle_overdub"):
-        fpt = _fpt("FPT_Overdub")
-        if fpt is None:
-            raise ValueError("midi.FPT_Overdub is not available on this FL version")
+        overdub_fpt = _fpt("FPT_Overdub")
+        if overdub_fpt is None:
+            return _unsupported(
+                "Toggling overdub (midi.FPT_Overdub)",
+                "an FL Studio version exposing midi.FPT_Overdub",
+            )
+    changed = []
+    for key, fpt, want_bool in pending:
         transport.globalTransport(fpt, 1)
+        changed.append(key)
+        current[key] = want_bool
+    if overdub_fpt is not None:
+        transport.globalTransport(overdub_fpt, 1)
         changed.append("overdub")
     # The ui getters only see a toggle after this callback returns: report the
     # states that were set rather than reading them again.
@@ -818,6 +842,8 @@ def h_patterns_clone(p):
     """clonePattern(index) copies into the next free slot and selects the copy;
     FL 2026 (API 43+) also accepts a destination index."""
     src = _check_pattern_index(int(p["index"]))
+    if not hasattr(patterns, "clonePattern"):
+        return _unsupported("Cloning patterns (patterns.clonePattern)", "FL Studio 20.9+ (API 20+)")
     dest = p.get("dest_index")
     before = patterns.patternNumber()
     if dest is not None:
@@ -830,7 +856,9 @@ def h_patterns_clone(p):
         patterns.clonePattern(src)
         new_idx = patterns.patternNumber()
         if new_idx in (before, src):
-            new_idx = _used_patterns()[-1]
+            used = _used_patterns()
+            if used:
+                new_idx = used[-1]
     patterns.setPatternName(new_idx, p.get("new_name") or (patterns.getPatternName(src) + " (copy)"))
     return {"source_index": src, "new_index": new_idx, "name": patterns.getPatternName(new_idx)}
 
@@ -839,11 +867,17 @@ STEPS_PER_BEAT = 4  # an FL step is a 16th note
 
 
 def _beats_per_bar():
+    num = _safe(general.getNumerator) if hasattr(general, "getNumerator") else None
+    den = _safe(general.getDenominator) if hasattr(general, "getDenominator") else None
+    if (not isinstance(num, bool) and not isinstance(den, bool)
+            and isinstance(num, (int, float)) and isinstance(den, (int, float))
+            and num > 0 and den > 0):
+        return float(num) * (4.0 / float(den))
     ppq = _safe(general.getRecPPQ)
     ppb = _safe(general.getRecPPB) if hasattr(general, "getRecPPB") else None
     if ppq and ppb:
         return ppb / ppq
-    return 4
+    return 4.0
 
 
 def _unsupported(feature, needs):
@@ -1065,15 +1099,40 @@ def h_channels_solo(p):
     return {"index": idx, "is_solo": channels.isChannelSolo(idx, True) == 1}
 
 
+def _global_to_group_index(index):
+    return next((i for i in range(channels.channelCount())
+                 if channels.getChannelIndex(i) == index), None)
+
+
+def _set_channel_name(index, name):
+    try:
+        channels.setChannelName(index, name, True)
+    except TypeError:
+        relative = _global_to_group_index(index)
+        if relative is None:
+            raise ValueError("Open the Channel Rack group containing the target channel, then retry.")
+        channels.setChannelName(relative, name)
+
+
+def _set_channel_color(index, color_int):
+    try:
+        channels.setChannelColor(index, color_int, True)
+    except TypeError:
+        relative = _global_to_group_index(index)
+        if relative is None:
+            raise ValueError("Open the Channel Rack group containing the target channel, then retry.")
+        channels.setChannelColor(relative, color_int)
+
+
 def h_channels_set_name(p):
     idx = int(p["index"]); name = p.get("name", "")
-    channels.setChannelName(idx, name)
+    _set_channel_name(idx, name)
     return _ch_info(idx)
 
 
 def h_channels_set_color(p):
     idx = int(p["index"])
-    channels.setChannelColor(idx, _color_to_int(p["color"], strict=True))
+    _set_channel_color(idx, _color_to_int(p["color"], strict=True))
     return _ch_info(idx)
 
 
@@ -1091,8 +1150,7 @@ def _set_target_fx_track(index, track):
     try:
         channels.setTargetFxTrack(index, track, True)
     except TypeError:
-        relative = next((i for i in range(channels.channelCount())
-                         if channels.getChannelIndex(i) == index), None)
+        relative = _global_to_group_index(index)
         if relative is None:
             raise ValueError("Open the Channel Rack group containing the target channel, then retry.")
         channels.setTargetFxTrack(relative, track)
@@ -1246,6 +1304,20 @@ def _mx_info(i):
     }
 
 
+def _mixer_track_count():
+    """Total mixer tracks including Master and hidden 'Current' (fallback 127 when absent)."""
+    fn = getattr(mixer, "trackCount", None)
+    count = _safe(fn) if callable(fn) else None
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 2:
+        return count
+    return 127
+
+
+def _is_track_slots_enabled(tr):
+    fn = getattr(mixer, "isTrackSlotsEnabled", None)
+    return _bool_or_none(_safe(fn, tr)) if callable(fn) else None
+
+
 def _mixer_track(value):
     """Validate a mixer track index: 0 is Master, 1..N the inserts of this project.
 
@@ -1254,7 +1326,7 @@ def _mixer_track(value):
     """
     tr = int(value)
     # trackCount() also counts Master and the hidden "Current" track.
-    top = int(_safe(mixer.trackCount) or 127) - 2
+    top = _mixer_track_count() - 2
     if not 0 <= tr <= top:
         raise ValueError("mixer track %d out of range (0 = Master, 1-%d are the inserts of this project)"
                          % (tr, top))
@@ -1264,7 +1336,7 @@ def _mixer_track(value):
 def h_mixer_count(_):
     # trackCount() includes Master and the hidden "Current" track; FL 2025.1+
     # getTrackCount() returns only the inserts.
-    result = {"count": mixer.trackCount()}
+    result = {"count": _mixer_track_count()}
     if hasattr(mixer, "getTrackCount"):
         result["insert_count"] = _safe(mixer.getTrackCount)
     return result
@@ -1291,7 +1363,7 @@ def h_mixer_all_tracks(p):
     include_empty = bool(p.get("include_empty", False))
     layout = bool(p.get("layout", False))
     can_route = hasattr(mixer, "getRouteSendActive")
-    top = int(_safe(mixer.trackCount) or 127) - 2
+    top = _mixer_track_count() - 2
     out = []
     for i in range(top + 1):
         name = mixer.getTrackName(i)
@@ -1426,16 +1498,20 @@ def _bool_or_none(value):
 
 
 def _slot_event(tr, slot, name):
-    """REC event of an FX slot control (REC_Plug_Mute = on/off, REC_Plug_MixLevel = dry/wet)."""
+    """REC event of an FX slot control (REC_Plug_Mute = on/off, REC_Plug_MixLevel = dry/wet),
+    or None if the MIDI constant is unavailable on this FL version."""
     offset = getattr(midi, name, None)  # FL's midi.py has both; the API stubs lack them
     if offset is None:
-        raise ValueError("midi.%s is not available on this FL version" % name)
+        return None
     return mixer.getTrackPluginId(tr, slot) + offset
 
 
 def _slot_enabled(tr, slot):
     # The slot's "mute" control is really its on/off switch: 1 = on.
-    value = _safe(lambda: device.getLinkedValue(_slot_event(tr, slot, "REC_Plug_Mute")))
+    ev = _slot_event(tr, slot, "REC_Plug_Mute")
+    if ev is None or not hasattr(device, "getLinkedValue"):
+        return None
+    value = _safe(device.getLinkedValue, ev)
     return None if value is None else value >= 0.5
 
 
@@ -1444,7 +1520,10 @@ def _slot_mix(tr, slot):
         value = _safe(mixer.getPluginMixLevel, tr, slot)
         if value is not None:
             return float(value)
-    value = _safe(lambda: device.getLinkedValue(_slot_event(tr, slot, "REC_Plug_MixLevel")))
+    ev = _slot_event(tr, slot, "REC_Plug_MixLevel")
+    if ev is None or not hasattr(device, "getLinkedValue"):
+        return None
+    value = _safe(device.getLinkedValue, ev)
     return None if value is None else float(value)
 
 
@@ -1496,26 +1575,46 @@ def h_mixer_fx_slots(p):
         except Exception:
             slots.append({"slot": s, "plugin_id": -1, "valid": False, "name": None})
     return {"slot_count": count, "slots": slots,
-            "slots_enabled": _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))}
+            "slots_enabled": _is_track_slots_enabled(tr)}
 
 
 def h_mixer_set_slot(p):
     """Turn one FX slot on or off and/or set its Mix (dry/wet) knob, 0..1."""
     tr = _mixer_track(p["track"])
     slot = _check_slot(tr, p["slot"])
-    flags = midi.REC_Control | midi.REC_UpdateValue | midi.REC_UpdateControl
     enabled = p.get("enabled")
-    if enabled is not None:
-        general.processRECEvent(_slot_event(tr, slot, "REC_Plug_Mute"),
-                                midi.FromMIDI_Max if enabled else 0, flags)
     mix = p.get("mix")
+    mute_ev = None
+    if enabled is not None:
+        mute_ev = _slot_event(tr, slot, "REC_Plug_Mute")
+        if mute_ev is None:
+            return _unsupported(
+                "FX slot bypass (midi.REC_Plug_Mute)",
+                "an FL Studio build exposing midi.REC_Plug_Mute",
+            )
+    mix_ev = None
     if mix is not None:
         mix = min(1.0, max(0.0, float(mix)))
-        if hasattr(mixer, "setPluginMixLevel"):  # API 37+
-            mixer.setPluginMixLevel(tr, slot, mix)
-        else:
-            general.processRECEvent(_slot_event(tr, slot, "REC_Plug_MixLevel"),
-                                    int(round(mix * midi.FromMIDI_Max)), flags)
+        if not hasattr(mixer, "setPluginMixLevel"):  # API 37+
+            mix_ev = _slot_event(tr, slot, "REC_Plug_MixLevel")
+            if mix_ev is None:
+                return _unsupported(
+                    "FX slot mix level (mixer.setPluginMixLevel / midi.REC_Plug_MixLevel)",
+                    "FL Studio 2024.2+ (API 37+) or midi.REC_Plug_MixLevel",
+                )
+    if mute_ev is not None or mix_ev is not None:
+        flags = (
+            getattr(midi, "REC_Control", 2)
+            | getattr(midi, "REC_UpdateValue", 1)
+            | getattr(midi, "REC_UpdateControl", 16)
+        )
+        from_midi_max = getattr(midi, "FromMIDI_Max", 65536)
+        if mute_ev is not None:
+            general.processRECEvent(mute_ev, from_midi_max if enabled else 0, flags)
+        if mix_ev is not None:
+            general.processRECEvent(mix_ev, int(round(mix * from_midi_max)), flags)
+    if mix is not None and hasattr(mixer, "setPluginMixLevel"):
+        mixer.setPluginMixLevel(tr, slot, mix)
     # FL applies new slot values after this callback returns, so a read here
     # could show the old ones: report the values that were set.
     return {"track": tr, "slot": slot, "name": plugins.getPluginName(tr, slot, 0, False),
@@ -1533,6 +1632,8 @@ def h_mixer_set_slot_mix(p):
 def h_mixer_set_slots_enabled(p):
     """The track's "enable effects slots" switch, which bypasses all FX slots at once."""
     tr = _mixer_track(p["track"])
+    if not hasattr(mixer, "enableTrackSlots"):
+        return _unsupported("Toggling mixer FX slots (mixer.enableTrackSlots)", "FL Studio 2024+ (API 33+)")
     enabled = bool(p.get("enabled", True))
     mixer.enableTrackSlots(tr, enabled)
     return {"track": tr, "slots_enabled": enabled}
@@ -1561,6 +1662,8 @@ def h_mixer_load_effect(p):
     into the track's next free slot, given a path relative to FL's Data/System.
     """
     tr = _mixer_track(p["track"])
+    if not hasattr(ui, "launchAudioEditor"):
+        return _unsupported("Loading mixer effects (ui.launchAudioEditor)", "FL Studio 20.9+ (API 19+)")
     preset = str(p.get("preset") or "")
     if not preset.lower().endswith(".fst") or not os.path.isabs(preset):
         raise ValueError("preset must be an absolute path to an .fst file")
@@ -1599,7 +1702,7 @@ def h_mixer_peaks(p):
     if p.get("track") is not None:
         tracks = [_mixer_track(p["track"])]
     else:
-        tracks = range(int(_safe(mixer.trackCount) or 127) - 1)
+        tracks = range(_mixer_track_count() - 1)
     out = []
     for tr in tracks:
         left = float(mixer.getTrackPeaks(tr, left_mode))
@@ -1661,7 +1764,7 @@ def _mx_routing_and_slots(info, top, can_route):
                 info["send_levels"] = {str(dst): _safe(mixer.getRouteToLevel, tr, dst) for dst in sends}
     info["slots"] = [{"slot": s, "name": name, "enabled": _slot_enabled(tr, s)}
                      for s, name in sorted(_slot_names(tr).items())]
-    info["slots_enabled"] = _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))
+    info["slots_enabled"] = _is_track_slots_enabled(tr)
 
 
 def _mx_eq_summary(tr):
@@ -1680,7 +1783,7 @@ def _mx_eq_summary(tr):
 def h_mixer_snapshot(p):
     """Everything a mix review needs, in one callback: every track's fader, peaks, sends and
     FX slots, plus which insert each channel feeds."""
-    top = int(_safe(mixer.trackCount) or 127) - 2
+    top = _mixer_track_count() - 2
     left_mode = getattr(midi, "PEAK_L", 0)
     right_mode = getattr(midi, "PEAK_R", 1)
     can_route = hasattr(mixer, "getRouteSendActive")
@@ -1717,7 +1820,7 @@ def h_mixer_checkpoint_track(p):
     state["routes"] = None
     if hasattr(mixer, "getRouteSendActive") and tr:
         state["routes"] = {str(dst): (mixer.getRouteToLevel(tr, dst) if hasattr(mixer, "getRouteToLevel")
-                                      else None) for dst in range(mixer.trackCount() - 1)
+                                      else None) for dst in range(_mixer_track_count() - 1)
                            if dst != tr and mixer.getRouteSendActive(tr, dst)}
     return state
 
@@ -1819,14 +1922,29 @@ def h_mixer_set_eq_band(p):
 
 
 def h_mixer_link_channel(p):
-    """Link a channel to a mixer track. `mode` legacy param is kept for API compat."""
-    ch = int(p["channel"]); tr = _mixer_track(p["track"])
+    """Link a 0-based global channel to a mixer track.
+
+    Routes via `_set_target_fx_track(ch, tr)` (global channel index) rather than
+    `mixer.linkChannelToTrack`, which is group-relative in FL Studio. Accepts both
+    `select` (focusing `tr` in the Mixer) and legacy `mode` cleanly.
+    """
+    ch = int(p["channel"])
+    tr = _mixer_track(p["track"])
+    ch_count = channels.channelCount(True)
+    if not 0 <= ch < ch_count:
+        raise ValueError(
+            "channel index %d out of range (0-%d)" % (ch, ch_count - 1)
+            if ch_count > 0
+            else "channel index %d out of range (no channels)" % ch
+        )
+    _set_target_fx_track(ch, tr)
     select = bool(p.get("select", False))
-    if hasattr(mixer, "linkChannelToTrack"):
-        mixer.linkChannelToTrack(ch, tr, select)
-    else:
-        _set_target_fx_track(ch, tr)
-    return {"channel": ch, "track": tr}
+    if select and hasattr(mixer, "setActiveTrack"):
+        _safe(mixer.setActiveTrack, tr)
+    out = {"channel": ch, "track": tr, "selected": select}
+    if p.get("mode") is not None:
+        out["mode"] = str(p["mode"])
+    return out
 
 
 # ---- plugins ---------------------------------------------------------------
@@ -1857,6 +1975,8 @@ def _param_value_string(param, idx, slot, ug):
     pickupMode, useGlobalIndex); FL 26.1.7 takes at most 4 arguments and raises
     TypeError for 5. Try 5 first: 4 arguments on an older FL would silently pass
     useGlobalIndex as pickupMode."""
+    if not hasattr(plugins, "getParamValueString"):
+        return None
     try:
         return plugins.getParamValueString(param, idx, slot, 0, ug)
     except TypeError:
@@ -2072,6 +2192,11 @@ def h_plugins_set_param_value(p):
     target, error = _plugin_target(p)
     if error:
         return error
+    if not hasattr(plugins, "getParamValueString"):
+        return _unsupported(
+            "Setting plugin parameters by display value (plugins.getParamValueString)",
+            "an FL Studio build exposing plugins.getParamValueString",
+        )
     idx, slot, ug = target
     pid = int(p["param"])
     want = _parse_amount(p.get("target"))
@@ -2165,14 +2290,37 @@ def h_plugins_set_preset(p):
 
 
 def h_plugins_show_editor(p):
+    location = p.get("location", "channel")
     idx, slot, ug = _resolve_plugin_loc(p)
     show = p.get("show")
+    if location == "mixer":
+        if not plugins.isValid(idx, slot, False):
+            return {"ok": False, "error": "no plugin at mixer track %d slot %d" % (idx, slot),
+                    "hint": "Use plugin_list_mixer_track to list loaded FX slots on this mixer track."}
+        if show is False:
+            return _unsupported(
+                "Hiding a mixer FX plugin editor",
+                "FL Studio only exposes mixer.focusEditor (focus/show) for mixer effects",
+            )
+        if not hasattr(mixer, "focusEditor"):
+            return _unsupported(
+                "Opening a mixer FX plugin editor (mixer.focusEditor)",
+                "FL Studio 21+ (API 25+)",
+            )
+        mixer.focusEditor(idx, slot)
+        return {"ok": True, "location": "mixer", "track": idx, "slot": slot}
+    if not hasattr(channels, "showEditor"):
+        return _unsupported(
+            "Showing a channel plugin editor (channels.showEditor)",
+            "an FL Studio build exposing channels.showEditor",
+        )
+    val = -1 if show is None else (1 if show else 0)
     try:
         # showEditor(index, value=-1, useGlobalIndex): value -1 toggles.
-        channels.showEditor(idx, -1 if show is None else (1 if show else 0), ug)
-    except Exception:
-        pass
-    return {"ok": True}
+        channels.showEditor(idx, val, ug)
+    except TypeError:
+        channels.showEditor(idx, val)
+    return {"ok": True, "location": "channel", "index": idx}
 
 
 def h_plugins_list_mixer_track(p):
@@ -2210,7 +2358,7 @@ def _pl_info(i):
 
 
 def h_playlist_count(_):
-    return {"count": playlist.trackCount()}
+    return {"count": _playlist_track_count()}
 
 
 def h_playlist_select_tool(p):
@@ -2231,14 +2379,34 @@ def h_playlist_select_tool(p):
     return {"ok": True, "tool": tool, "tool_id": tool_id}
 
 
+def _playlist_track_count():
+    fn = getattr(playlist, "trackCount", None)
+    count = _safe(fn) if callable(fn) else None
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        return count
+    return 0
+
+
+def _check_playlist_track(value):
+    tr = int(value)
+    count = _playlist_track_count()
+    if count > 0:
+        if not 1 <= tr <= count:
+            raise ValueError("playlist track %d out of range (1-%d, 1-based)" % (tr, count))
+    elif tr < 0:
+        raise ValueError("playlist track %d out of range (must be >= 1, 1-based)" % tr)
+    return tr
+
+
 def h_playlist_track_info(p):
-    return _pl_info(int(p["track"]))
+    return _pl_info(_check_playlist_track(p["track"]))
 
 
 def h_playlist_all_tracks(p):
     include_empty = bool(p.get("include_empty", False))
+    count = _playlist_track_count()
     out = []
-    for i in range(playlist.trackCount()):
+    for i in range(1, count + 1):
         info = _pl_info(i)
         if not include_empty and not info["name"]:
             continue
@@ -2247,26 +2415,26 @@ def h_playlist_all_tracks(p):
 
 
 def h_playlist_set_track_name(p):
-    tr = int(p["track"]); name = p.get("name", "")
+    tr = _check_playlist_track(p["track"]); name = p.get("name", "")
     playlist.setTrackName(tr, name)
     return _pl_info(tr)
 
 
 def h_playlist_set_track_color(p):
-    tr = int(p["track"])
+    tr = _check_playlist_track(p["track"])
     playlist.setTrackColor(tr, _color_to_int(p["color"], strict=True))
     return _pl_info(tr)
 
 
 def h_playlist_mute_track(p):
-    tr = int(p["track"]); muted = p.get("muted")
+    tr = _check_playlist_track(p["track"]); muted = p.get("muted")
     # muteTrack(index, value=-1): -1 toggles, 0/1 set explicitly.
     playlist.muteTrack(tr, -1 if muted is None else (1 if muted else 0))
     return _pl_info(tr)
 
 
 def h_playlist_solo_track(p):
-    tr = int(p["track"]); solo = p.get("solo")
+    tr = _check_playlist_track(p["track"]); solo = p.get("solo")
     # soloTrack(index, value=-1, inGroup=False): -1 toggles, 0/1 set explicitly.
     playlist.soloTrack(tr, -1 if solo is None else (1 if solo else 0))
     return _pl_info(tr)
@@ -2277,7 +2445,8 @@ def h_playlist_list_clips(p):
     clips = []
     # FL API: no direct clip enumeration for playlist exists; best effort via liveRange
     try:
-        for t in (range(playlist.trackCount()) if track is None else [int(track)]):
+        count = _playlist_track_count()
+        for t in (range(1, count + 1) if track is None else [_check_playlist_track(track)]):
             # we cannot enumerate clips on a playlist track via the public Python API
             # so expose the track info only and mark this limitation
             pass
@@ -2546,7 +2715,7 @@ def h_arr_play_time(_):
 
 def _seconds_per_bar():
     bpm = mixer.getCurrentTempo() / 1000.0
-    return (60.0 / max(1e-6, bpm)) * 4.0
+    return (60.0 / max(1e-6, bpm)) * _beats_per_bar()
 
 
 def _rec_tempo(bpm):
@@ -2565,6 +2734,21 @@ def _rec_tempo(bpm):
 # arms in one tick, waits for the prompt to be answered (the MCP server answers it
 # on Windows), starts playback in a later tick, and times points from there.
 RECORD_PROMPT_CAPTION = "Recording"
+_RECORD_PROMPT_CAPTIONS = frozenset({
+    "recording",
+    "aufnahme",
+    "enregistrement",
+    "grabación",
+    "grabacion",
+    "registrazione",
+    "gravação",
+    "gravacao",
+    "录制",
+    "錄製",
+    "録音",
+    "녹음",
+    "запись",
+})
 AUTO_START_TIMEOUT = 20.0   # seconds to wait for the prompt and for playback to start
 AUTO_ARM_SETTLE = 0.3       # seconds between arming and starting (the prompt appears late)
 AUTO_LATE_LIMIT = 2.0       # seconds an "unsafe" point is retried past its time
@@ -2579,9 +2763,16 @@ def _set_auto_state(state):
 
 
 def _record_prompt_open():
-    if not hasattr(ui, "getFocusedFormCaption"):
-        return False
-    return _safe(ui.getFocusedFormCaption) == RECORD_PROMPT_CAPTION
+    caption = _safe(ui.getFocusedFormCaption) if hasattr(ui, "getFocusedFormCaption") else None
+    if isinstance(caption, str) and caption.strip().casefold() in _RECORD_PROMPT_CAPTIONS:
+        return True
+    # Localized FL Studio builds show a modal dialog with a translated title and
+    # focused form ID -1 while Record is armed; detect it even for unseen locales.
+    form_id = _safe(ui.getFocusedFormID) if hasattr(ui, "getFocusedFormID") else None
+    is_rec = _safe(transport.isRecording) if hasattr(transport, "isRecording") else None
+    if form_id == -1 and is_rec == 1:
+        return True
+    return False
 
 
 def _abort_automation(reason):
@@ -2599,8 +2790,11 @@ def _enqueue_automation(points, apply_value, value_key="value", label=""):
         spb = _seconds_per_bar()
         sched = []
         for pt in points:
-            t_bars = max(0.0, float(pt.get("time_bars", 0.0)))
-            sched.append((t_bars * spb, float(pt[value_key])))
+            t_bars = float(pt.get("time_bars", 0.0))
+            val = float(pt[value_key])
+            if not math.isfinite(t_bars) or not math.isfinite(val):
+                return {"ok": False, "error": "automation points must have finite time_bars and %s" % value_key}
+            sched.append((max(0.0, t_bars) * spb, val))
         sched.sort(key=lambda x: x[0])
         job = {"sched": sched, "idx": 0, "apply": apply_value, "label": label, "t0": None}
 
@@ -2698,6 +2892,21 @@ def _process_automation():
             _set_auto_state(None)
 
 
+def _check_automation_channel(ch):
+    count = channels.channelCount(True)
+    if not 0 <= ch < count:
+        return {
+            "ok": False,
+            "error": (
+                "channel index %d out of range (0-%d)" % (ch, count - 1)
+                if count > 0
+                else "channel index %d out of range (no channels)" % ch
+            ),
+            "hint": "Use channel_all to list valid 0-based global channel indices.",
+        }
+    return None
+
+
 def h_automation_record_tempo(p):
     return _enqueue_automation(p.get("points", []), _rec_tempo,
                                value_key="bpm", label="tempo")
@@ -2705,6 +2914,9 @@ def h_automation_record_tempo(p):
 
 def h_automation_record_channel_volume(p):
     ch = int(p["channel"])
+    err = _check_automation_channel(ch)
+    if err:
+        return err
     return _enqueue_automation(
         p.get("points", []),
         lambda v: channels.setChannelVolume(ch, v, 0, True),
@@ -2713,6 +2925,9 @@ def h_automation_record_channel_volume(p):
 
 def h_automation_record_channel_pan(p):
     ch = int(p["channel"])
+    err = _check_automation_channel(ch)
+    if err:
+        return err
     return _enqueue_automation(
         p.get("points", []),
         lambda v: channels.setChannelPan(ch, v, 0, True),
@@ -2728,8 +2943,23 @@ def h_automation_record_mixer_volume(p):
 
 
 def h_automation_record_plugin_param(p):
-    idx, slot, ug = _resolve_plugin_loc({**p, "index": p["channel"]})
+    loc = p.get("location", "channel")
+    if loc == "channel":
+        err = _check_automation_channel(int(p["channel"]))
+        if err:
+            return err
+    target, error = _plugin_target({**p, "index": p["channel"]})
+    if error:
+        return error
+    idx, slot, ug = target
     param = int(p["param"])
+    if param < 0:
+        return {"ok": False, "error": "param index %d must be >= 0" % param,
+                "hint": "Use plugin_params or plugin_find_param to resolve valid parameter indices."}
+    param_count = _safe(plugins.getParamCount, idx, slot, ug) if hasattr(plugins, "getParamCount") else None
+    if isinstance(param_count, int) and not isinstance(param_count, bool) and param_count > 0 and param >= param_count:
+        return {"ok": False, "error": "param index %d out of range (0-%d)" % (param, param_count - 1),
+                "hint": "Use plugin_params or plugin_find_param to resolve valid parameter indices."}
     return _enqueue_automation(
         p.get("points", []),
         lambda v: plugins.setParamValue(v, param, idx, slot, 0, ug),
@@ -2775,7 +3005,7 @@ def h_project_metadata(_):
         "ppq": ppq,
         "ppb": ppb,
         "channel_count": channels.channelCount(True),
-        "mixer_tracks": mixer.trackCount(),
+        "mixer_tracks": _mixer_track_count(),
         "pattern_count": patterns.patternCount(),
         "selected_pattern": patterns.patternNumber(),
         "selected_channel": channels.selectedChannel(canBeNone=True, indexGlobal=True),
@@ -2889,12 +3119,25 @@ def h_project_render(p):
 
 
 def h_project_version(_):
-    """FL's getVersion() returns an int; convert to x.y.z string for convenience."""
-    v = _safe(general.getVersion)
-    if isinstance(v, int):
-        return {"version_int": v,
-                "version": "%d.%d.%d" % ((v >> 24) & 0xFF, (v >> 16) & 0xFF, v & 0xFFFF)}
-    return {"version": v or "unknown"}
+    """Return FL Studio's version string (ui.getVersion) alongside integer api_version."""
+    api_ver = _safe(general.getVersion) if hasattr(general, "getVersion") else None
+    if isinstance(api_ver, bool) or not isinstance(api_ver, int):
+        api_ver = None
+    fl_ver = _safe(ui.getVersion) if hasattr(ui, "getVersion") else None
+    if isinstance(fl_ver, str) and fl_ver.strip():
+        fl_version = fl_ver.strip()
+    elif isinstance(fl_ver, int) and not isinstance(fl_ver, bool) and fl_ver > 0:
+        fl_version = str(fl_ver)
+    else:
+        fl_version = "unknown"
+    out = {
+        "fl_version": fl_version,
+        "version": fl_version,
+        "api_version": api_ver,
+    }
+    if api_ver is not None:
+        out["version_int"] = api_ver
+    return out
 
 
 # ---- ui --------------------------------------------------------------------
@@ -2930,10 +3173,10 @@ def h_ui_focused(_):
     return {
         "focused_window": focused_name,
         "window_id": focused_id,
-        "focused_form_id": _safe(ui.getFocusedFormID),
+        "focused_form_id": _safe(ui.getFocusedFormID) if hasattr(ui, "getFocusedFormID") else None,
         "focused_form_caption": (_safe(ui.getFocusedFormCaption)
                                  if hasattr(ui, "getFocusedFormCaption") else None),
-        "in_popup_menu": bool(_safe(ui.isInPopupMenu) == 1),
+        "in_popup_menu": bool(_safe(ui.isInPopupMenu) == 1) if hasattr(ui, "isInPopupMenu") else False,
     }
 
 
@@ -3194,10 +3437,11 @@ def h_pianoroll_add_notes(p):
 
 def h_pianoroll_add_chord(p):
     _prepare_piano_roll(p["channel"], p.get("pattern"))
+    bpb = _beats_per_bar()
     _stage_piano_roll_request({
         "action": "add_chord",
-        "time": float(p.get("time_bars", 0.0)) * 4,
-        "duration": float(p.get("duration_bars", 1.0)) * 4,
+        "time": float(p.get("time_bars", 0.0)) * bpb,
+        "duration": float(p.get("duration_bars", 1.0)) * bpb,
         "notes": [{"midi": n, "velocity": float(p.get("velocity", 0.8))} for n in p["midi_notes"]],
     })
     return {"staged": True, "needs_keystroke": True, "request_file": str(PR_REQUEST)}
@@ -3219,14 +3463,15 @@ def h_pianoroll_add_arpeggio(p):
     dur_bars = float(p.get("note_duration_bars", 0.25))
     start_bars = float(p.get("time_bars", 0.0))
     repeats = int(p.get("repeats", 1))
+    bpb = _beats_per_bar()
 
     total_notes = len(notes_midi) * repeats
     out = []
     for i in range(total_notes):
         out.append({
             "midi": notes_midi[i % len(notes_midi)],
-            "time": (start_bars + i * step_bars) * 4,  # quarter-notes for pyscript
-            "duration": dur_bars * 4,
+            "time": (start_bars + i * step_bars) * bpb,  # quarter-notes for pyscript
+            "duration": dur_bars * bpb,
             "velocity": float(p.get("velocity", 0.8)),
         })
     _prepare_piano_roll(p["channel"], p.get("pattern"))
@@ -3236,8 +3481,9 @@ def h_pianoroll_add_arpeggio(p):
 
 def h_pianoroll_delete_notes(p):
     _prepare_piano_roll(p["channel"], p.get("pattern"))
+    bpb = _beats_per_bar()
     # pyscript expects time in quarter notes
-    norm = [{"midi": n["midi"], "time": float(n["time_bars"]) * 4} for n in p.get("notes", [])]
+    norm = [{"midi": n["midi"], "time": float(n["time_bars"]) * bpb} for n in p.get("notes", [])]
     _stage_piano_roll_request({"action": "delete_notes", "notes": norm})
     return {"staged": True, "needs_keystroke": True}
 
@@ -3261,7 +3507,7 @@ def h_pianoroll_quantize(p):
     _prepare_piano_roll(p["channel"], p.get("pattern"))
     _stage_piano_roll_request({
         "action": "quantize",
-        "grid": float(p.get("grid_bars", 0.25)) * 4,
+        "grid": float(p.get("grid_bars", 0.25)) * _beats_per_bar(),
         "strength": float(p.get("strength", 1.0)),
     })
     return {"staged": True, "needs_keystroke": True}
@@ -3277,7 +3523,7 @@ def h_pianoroll_humanize(p):
     _prepare_piano_roll(p["channel"], p.get("pattern"))
     _stage_piano_roll_request({
         "action": "humanize",
-        "timing_jitter": float(p.get("timing_jitter_bars", 0.02)) * 4,
+        "timing_jitter": float(p.get("timing_jitter_bars", 0.02)) * _beats_per_bar(),
         "velocity_jitter": float(p.get("velocity_jitter", 0.1)),
     })
     return {"staged": True, "needs_keystroke": True}
@@ -3285,11 +3531,12 @@ def h_pianoroll_humanize(p):
 
 def h_pianoroll_duplicate(p):
     _prepare_piano_roll(p["channel"], p.get("pattern"))
+    bpb = _beats_per_bar()
     _stage_piano_roll_request({
         "action": "duplicate",
-        "source_time": float(p["source_time_bars"]) * 4,
-        "length": float(p["length_bars"]) * 4,
-        "dest_time": float(p["dest_time_bars"]) * 4,
+        "source_time": float(p["source_time_bars"]) * bpb,
+        "length": float(p["length_bars"]) * bpb,
+        "dest_time": float(p["dest_time_bars"]) * bpb,
     })
     return {"staged": True, "needs_keystroke": True}
 
@@ -3488,10 +3735,15 @@ _HANDLERS = {
 
 def OnInit():
     global _started_at, _idle_calls, _midi_wakes, _last_id, _pending_response
+    global _auto_state, _auto_since, _last_heartbeat
     try:
         _started_at = time.monotonic()
         _idle_calls = _midi_wakes = 0
         _pending_response = None
+        del _auto_jobs[:]
+        _auto_state = None
+        _auto_since = 0.0
+        _last_heartbeat = float("-inf")
         # Suppress any command left by a previous controller session.
         old_id = _read_command().get("id")
         if type(old_id) is int:

@@ -928,6 +928,10 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             str,
             Field(description="Legacy compatibility mode string (defaults to 'replace'); retained for backwards compatibility."),
         ] = "replace",
+        select: Annotated[
+            bool,
+            Field(description="If True, also focus `track` in FL Studio's Mixer after linking (default False)."),
+        ] = False,
     ) -> dict[str, Any]:
         """Link a 0-based Channel Rack instrument to a target Mixer track from the Mixer side.
 
@@ -935,4 +939,10 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         channel routing, and `mixer_route` for Mixer-to-Mixer sends). Validates both
         `channel` and `track` bounds before applying and raises a tool error if out of range.
         """
-        return _pkg().get_client().call("mixer.linkChannelToTrack", channel=channel, track=track, mode=mode)
+        return _pkg().get_client().call(
+            "mixer.linkChannelToTrack",
+            channel=channel,
+            track=track,
+            mode=mode,
+            select=select,
+        )

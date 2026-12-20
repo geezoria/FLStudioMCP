@@ -5,7 +5,7 @@
   "display_name": "fLMCP — FL Studio",
   "version": "1.2.1",
   "description": "Control FL Studio 2024–2026: transport, mixer, piano roll, project memory, versioned FLP edits and preset grafting.",
-  "long_description": "fLMCP lets Claude drive a running FL Studio: set the tempo, program step sequences, write and edit chords and melodies in the piano roll, mix with checkpoints, diagnostics and rollback, remember each project's track roles and decisions (project memory), batch offline `.flp` edits as previewed, versioned transactions with diff and rollback, index your installed presets once and graft real synths and FX chains into new projects (Patch Mine), and follow the session in the interactive Session Console (15 compact router + discovery tools by default, covering 289 capabilities, or 289 flat typed tools via FLMCP_TOOLSETS=all).\n\n**One-time FL setup.** FL Studio talks to fLMCP through a small MIDI controller script. Close FL Studio, run `uvx flmcp-studio install --no-clients` (on Windows, add `--install-loopmidi` or install loopMIDI first so the installer can create the `fLMCP` port; on macOS, `install` auto-assigns `fLMCP Bridge` in `reg.xml`), start FL Studio again and check with `uvx flmcp-studio doctor`.\n\n**Scope of this bundle.** It runs the core `flmcp-studio` package from PyPI with uv. Loudness metering, audio analysis, stem separation, reference matching, EQ2 master fitting, one-shot synthesis, drum transcription and live capture need the optional `[audio]` extra, which this bundle does not install. For those, use a local install instead of the bundle: `pip install \"flmcp-studio[audio]\"`, then `flmcp install`, or configure Claude Desktop to run `uvx --from \"flmcp-studio[audio]\" flmcp`.",
+  "long_description": "fLMCP lets Claude drive a running FL Studio: set the tempo, program step sequences, write and edit chords and melodies in the piano roll, mix with checkpoints, diagnostics and rollback, remember each project's track roles and decisions (project memory), batch offline `.flp` edits as previewed, versioned transactions with diff and rollback, index your installed presets once and graft real synths and FX chains into new projects (Patch Mine), and follow the session in the interactive Session Console (15 compact router + discovery tools by default, covering 289 capabilities, or 289 flat typed tools via FLMCP_TOOLSETS=all).\n\n**One-time FL setup.** FL Studio talks to fLMCP through a small MIDI controller script. Close FL Studio, run `uvx flmcp-studio install --no-clients` (on Windows, add `--install-loopmidi` or install loopMIDI first so the installer can create the `fLMCP` port; on macOS, `install` auto-assigns `fLMCP Bridge` in `reg.xml`), start FL Studio again and check with `uvx flmcp-studio doctor`.\n\n**Scope of this bundle.** It runs the core `flmcp-studio` package from PyPI with uv. Loudness metering, audio analysis, stem separation, reference matching, EQ2 master fitting, one-shot synthesis, drum transcription and live capture need the optional `[audio]` extra, which this bundle does not install. For full audio out of the box in Claude Desktop, install the companion `flmcp-audio-<version>.mcpb` bundle from the GitHub release instead (install only one of the two bundles), or use a local install: `pip install \"flmcp-studio[audio]\"`, then `flmcp install`, or configure Claude Desktop to run `uvx --from \"flmcp-studio[audio]\" flmcp`.",
   "author": {
     "name": "geezoria",
     "url": "https://github.com/geezoria"
@@ -32,7 +32,9 @@
       "env": {
         "FLMCP_TOOLSETS": "${user_config.toolsets}",
         "FLMCP_TIMEOUT": "${user_config.timeout}",
-        "FLMCP_JOURNAL_PERSIST": "${user_config.journal_persist}"
+        "FLMCP_JOURNAL_PERSIST": "${user_config.journal_persist}",
+        "FLMCP_USER_DATA_DIR": "${user_config.user_data_dir}",
+        "FLMCP_ALLOWED_DIRS": "${user_config.allowed_dirs}"
       }
     }
   },
@@ -76,8 +78,22 @@
     "journal_persist": {
       "type": "boolean",
       "title": "Keep session history",
-      "description": "Keep the Action Journal (session history and rollback) on disk across restarts instead of in memory.",
-      "default": false,
+      "description": "Keep the Action Journal (session history and rollback) on disk across restarts under ~/.flmcp/state/action_journal.json (enabled by default; disable to keep in memory).",
+      "default": true,
+      "required": false
+    },
+    "user_data_dir": {
+      "type": "string",
+      "title": "FL Studio user data folder",
+      "description": "Optional override for FL Studio's user data folder (Image-Line) when relocated outside Documents or auto-detection fails (sets FLMCP_USER_DATA_DIR).",
+      "default": "",
+      "required": false
+    },
+    "allowed_dirs": {
+      "type": "string",
+      "title": "Allowed workspace directories",
+      "description": "Optional directory allowlist enforced by path_guard across file tools (semicolon-separated on Windows, colon-separated on macOS; sets FLMCP_ALLOWED_DIRS).",
+      "default": "",
       "required": false
     }
   }

@@ -34,6 +34,7 @@ import re
 import secrets
 import select
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -86,6 +87,145 @@ _JOURNALED_DIRECT_TOOLS: frozenset[str] = frozenset({
 })
 _LIVE_PROBE_LOCK = threading.Lock()
 _LIVE_PROBE_IN_FLIGHT = False
+
+_FLP_FP_CACHE_LOCK = threading.Lock()
+_FLP_FP_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_FLP_FP_CACHE_MAX = 64
+_FINGERPRINT_SPLIT = "\x1f"
+
+
+def _cached_file_fingerprint(flp_path: str | Path) -> dict[str, Any]:
+    """Return ``project_sync.file_fingerprint(flp_path)`` cached by ``(mtime_ns, size)``.
+
+    Avoids re-hashing multi-megabyte `.flp` files on repeated state reads while
+    immediately re-hashing whenever file size or modification timestamp changes.
+    """
+    from . import project_sync
+
+    path = project_sync._guard_project_path(flp_path)
+    key = _normalize_path_key(path)
+    try:
+        st = path.stat()
+        if not path.is_file():
+            with _FLP_FP_CACHE_LOCK:
+                _FLP_FP_CACHE.pop(key, None)
+            return {
+                "exists": False,
+                "path": str(path),
+                "sha256": None,
+                "size": None,
+                "mtime_ns": None,
+            }
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+    except OSError:
+        with _FLP_FP_CACHE_LOCK:
+            _FLP_FP_CACHE.pop(key, None)
+        return {
+            "exists": False,
+            "path": str(path),
+            "sha256": None,
+            "size": None,
+            "mtime_ns": None,
+        }
+
+    with _FLP_FP_CACHE_LOCK:
+        cached = _FLP_FP_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return dict(cached[2])
+
+    fp = project_sync.file_fingerprint(path)
+    if fp.get("exists"):
+        c_mtime = fp.get("mtime_ns")
+        c_size = fp.get("size")
+        if isinstance(c_mtime, int) and isinstance(c_size, int):
+            with _FLP_FP_CACHE_LOCK:
+                if len(_FLP_FP_CACHE) >= _FLP_FP_CACHE_MAX and key not in _FLP_FP_CACHE:
+                    _FLP_FP_CACHE.pop(next(iter(_FLP_FP_CACHE)), None)
+                _FLP_FP_CACHE[key] = (c_mtime, c_size, dict(fp))
+    else:
+        with _FLP_FP_CACHE_LOCK:
+            _FLP_FP_CACHE.pop(key, None)
+    return fp
+
+
+def _invalidate_flp_fingerprint_cache(flp_path: str | Path | None = None) -> None:
+    """Drop cached `.flp` SHA-256 fingerprint(s) after a mutating console action."""
+    with _FLP_FP_CACHE_LOCK:
+        if flp_path is None:
+            _FLP_FP_CACHE.clear()
+        else:
+            _FLP_FP_CACHE.pop(_normalize_path_key(flp_path), None)
+
+
+class _ReusableBridgeProber:
+    """Single reusable daemon thread for bounded-timeout live FL bridge metadata probes.
+
+    Eliminates 5-threads/sec spawning during 5 Hz playback monitoring.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._done = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._client: Any = None
+        self._result: dict[str, Any] | None = None
+        self._busy = False
+
+    def _ensure_worker_locked(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._worker_loop,
+            name="flmcp-console-bridge-probe",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _worker_loop(self) -> None:
+        global _LIVE_PROBE_IN_FLIGHT
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            with self._lock:
+                client = self._client
+            reply: dict[str, Any] | None = None
+            if client is not None:
+                try:
+                    raw = client.call("project.metadata")
+                    if isinstance(raw, dict):
+                        reply = raw
+                except Exception:  # noqa: BLE001
+                    log.debug("console state: bounded project.metadata failed", exc_info=True)
+            with self._lock:
+                self._result = reply
+                self._client = None
+                self._busy = False
+            with _LIVE_PROBE_LOCK:
+                _LIVE_PROBE_IN_FLIGHT = False
+            self._done.set()
+
+    def probe(self, client: Any, timeout: float) -> dict[str, Any] | None:
+        global _LIVE_PROBE_IN_FLIGHT
+        with self._lock:
+            if self._busy:
+                return None
+            self._busy = True
+            self._client = client
+            self._result = None
+            self._done.clear()
+            self._ensure_worker_locked()
+        with _LIVE_PROBE_LOCK:
+            _LIVE_PROBE_IN_FLIGHT = True
+        self._wake.set()
+        if not self._done.wait(max(0.05, float(timeout))):
+            return None
+        with self._lock:
+            return self._result
+
+
+_BRIDGE_PROBER = _ReusableBridgeProber()
 
 _TOKEN_LOG_RE = re.compile(r"(?i)token=[^&\s\"']+")
 _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -997,6 +1137,7 @@ def _read_console_sync_status(
         guarded_path,
         fl_running=fl_running,
         has_unsaved_edits=has_unsaved_edits,
+        _fingerprint=_cached_file_fingerprint(guarded_path),
     )
 
 
@@ -1057,7 +1198,6 @@ def _probe_live_bridge_metadata(
     timeout: float = _LIVE_BRIDGE_PROBE_TIMEOUT_SEC,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Non-blocking, bounded-timeout probe of live FL Studio bridge connectivity & metadata."""
-    global _LIVE_PROBE_IN_FLIGHT
     try:
         from . import bridge_client
 
@@ -1072,33 +1212,92 @@ def _probe_live_bridge_metadata(
             except Exception:  # noqa: BLE001
                 log.debug("console state: project.metadata failed", exc_info=True)
                 return True, None
-        with _LIVE_PROBE_LOCK:
-            if _LIVE_PROBE_IN_FLIGHT:
-                return True, None
-            _LIVE_PROBE_IN_FLIGHT = True
-        holder: dict[str, Any] = {"reply": None}
-        done = threading.Event()
-
-        def _run() -> None:
-            global _LIVE_PROBE_IN_FLIGHT
-            try:
-                reply = client.call("project.metadata")
-                if isinstance(reply, dict):
-                    holder["reply"] = reply
-            except Exception:  # noqa: BLE001
-                log.debug("console state: bounded project.metadata failed", exc_info=True)
-            finally:
-                with _LIVE_PROBE_LOCK:
-                    _LIVE_PROBE_IN_FLIGHT = False
-                done.set()
-
-        t = threading.Thread(target=_run, name="flmcp-console-bridge-probe", daemon=True)
-        t.start()
-        done.wait(max(0.05, float(timeout)))
-        return True, holder["reply"]
+        return True, _BRIDGE_PROBER.probe(client, timeout)
     except Exception:  # noqa: BLE001
         log.debug("console state: bridge client unavailable", exc_info=True)
         return False, None
+
+
+def _in_memory_telemetry_sig() -> str:
+    """Compute a zero-copy signature of in-memory console telemetry (never reads disk or copies base64 audio)."""
+    lock = getattr(session_console, "_TELEMETRY_LOCK", None)
+    tel = getattr(session_console, "_TELEMETRY", None)
+    ts_map = getattr(session_console, "_TELEMETRY_TS", None)
+    if lock is None or not isinstance(tel, dict) or not isinstance(ts_map, dict):
+        return ""
+    with lock:
+        items: list[str] = []
+        for k in sorted(tel.keys()):
+            v = tel.get(k)
+            ts = ts_map.get(k)
+            if v is None:
+                continue
+            if k == "ab_audio" and isinstance(v, dict):
+                b_uri = v.get("before_uri")
+                a_uri = v.get("after_uri")
+                items.append(
+                    f"ab:{ts}:{id(v)}:{v.get('label', '')}:"
+                    f"{len(b_uri) if isinstance(b_uri, str) else 0}:"
+                    f"{len(a_uri) if isinstance(a_uri, str) else 0}"
+                )
+            elif k == "meters" and isinstance(v, dict):
+                items.append(
+                    f"m:{ts}:{v.get('lufs_integrated')}:{v.get('true_peak_db')}:"
+                    f"{v.get('correlation')}:{v.get('peak_l')}:{v.get('peak_r')}"
+                )
+            elif k == "energy" and isinstance(v, dict):
+                items.append(
+                    f"e:{ts}:{id(v)}:{len(v.get('sections') or [])}:{len(v.get('current') or [])}"
+                )
+            elif k == "takes" and isinstance(v, list):
+                items.append(f"t:{ts}:{id(v)}:{len(v)}")
+            elif k == "sync" and isinstance(v, dict):
+                items.append(
+                    f"s:{ts}:{v.get('state')}:{v.get('disk_sha256')}:{v.get('fl_dirty')}:{v.get('disk_ahead')}"
+                )
+            else:
+                items.append(f"{k}:{ts}:{id(v)}")
+        return "|".join(items)
+
+
+def _build_live_meters_delta(
+    live_probe: tuple[bool, dict[str, Any] | None] | None,
+) -> dict[str, Any]:
+    """Build a lightweight (~150 B) delta payload carrying ONLY live transport + meter peaks."""
+    connected = bool(live_probe[0]) if live_probe is not None else False
+    live = live_probe[1] if (live_probe is not None and isinstance(live_probe[1], dict)) else {}
+    is_playing = bool(connected and live.get("is_playing", False))
+    is_recording = bool(connected and live.get("is_recording", False))
+    transport: dict[str, Any] = {
+        "playing": is_playing,
+        "recording": is_recording,
+    }
+    bpm = live.get("tempo") if live.get("tempo") is not None else live.get("bpm")
+    if bpm is not None:
+        transport["bpm"] = bpm
+    bar_val = live.get("bar")
+    if bar_val is None:
+        bar_val = live.get("song_pos_bars")
+    if bar_val is not None:
+        transport["bar"] = bar_val
+    if live.get("song_pos_bars") is not None:
+        transport["song_pos_bars"] = live["song_pos_bars"]
+    for k in ("song_pos", "position"):
+        if live.get(k) is not None:
+            transport[k] = live[k]
+    raw_time = live.get("time_str")
+    if isinstance(raw_time, str) and raw_time.strip():
+        transport["time_str"] = raw_time.strip()
+
+    live_pl = _linear_peak_to_dbfs(live.get("peak_l"), allow_silent_floor=is_playing) if connected else None
+    live_pr = _linear_peak_to_dbfs(live.get("peak_r"), allow_silent_floor=is_playing) if connected else None
+    return {
+        "transport": transport,
+        "meters": {
+            "peak_l": live_pl,
+            "peak_r": live_pr,
+        },
+    }
 
 
 def collect_console_state(
@@ -1338,6 +1537,16 @@ class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
         self.console_server = console_server
         super().__init__(server_address, handler_class)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
+            log.debug("console_http: benign client disconnect from %s: %s", client_address, exc)
+            return
+        if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
+            log.debug("console_http: benign socket close from %s: %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
 
 class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1390,6 +1599,16 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
         self.wfile.flush()
+        if close_after and status >= 400 and status != 413 and not getattr(self, "_body_consumed", False):
+            try:
+                raw_cl = self.headers.get("Content-Length") if self.headers else None
+                cl = int(raw_cl.strip()) if isinstance(raw_cl, str) and raw_cl.strip().isdigit() else 0
+                if 0 < cl <= 65536:
+                    self.connection.settimeout(0.05)
+                    self.rfile.read(cl)
+                    self._body_consumed = True
+            except OSError:
+                pass
 
     def _send_json(
         self,
@@ -1539,13 +1758,12 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
         if not ok:
             return
         cs = self.server.console_server
-        sub_queue = cs._subscribe_sse(proj_path)
+        sub_queue = cs._subscribe_sse(proj_path, conn=self.connection)
         if sub_queue is None:
             self._send_json(503, {"ok": False, "error": "too_many_subscribers"}, close_after=True)
             return
         try:
             initial_state = cs.get_state(proj_path)
-            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-store")
@@ -1555,6 +1773,10 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
+            # BaseHTTPRequestHandler.send_header("Connection", "keep-alive") clears
+            # self.close_connection; restore True after headers so ending the stream
+            # never loops back into handle_one_request() on a closed socket.
+            self.close_connection = True
 
             self.connection.settimeout(_HANDLER_TIMEOUT_SEC)
             self.wfile.write(self._encode_sse_frame("state", initial_state, retry_ms=1500))
@@ -1591,6 +1813,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             log.debug("console_sse: client disconnected", exc_info=True)
         finally:
+            self.close_connection = True
             cs._unsubscribe_sse(sub_queue)
 
     def _parse_project_query(self, query: str) -> tuple[bool, str | None]:
@@ -1761,6 +1984,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         body = self.rfile.read(content_length) if content_length else b""
+        self._body_consumed = True
         if len(body) > MAX_BODY_BYTES:
             self._send_json(413, {"ok": False, "error": "payload_too_large"}, close_after=True)
             return
@@ -1803,6 +2027,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         refresh_path = action_project_path or cs.project_path
+        _invalidate_flp_fingerprint_cache(refresh_path)
 
         try:
             refreshed_state = cs.get_state(refresh_path)
@@ -1886,8 +2111,11 @@ class ConsoleServer:
         self._mcp_app: Any = None
         self._sse_lock = threading.Lock()
         self._sse_subscribers: dict[queue.Queue[dict[str, Any] | None], str | None] = {}
+        self._sse_sockets: dict[queue.Queue[dict[str, Any] | None], socket.socket] = {}
         self._stop_event = threading.Event()
         self._last_fingerprint: str | None = None
+        self._last_state_fp: str | None = None
+        self._last_meters_fp: str | None = None
         self._watch_playing = False
         self._session_journal_ids: set[int] = set()
 
@@ -1920,35 +2148,74 @@ class ConsoleServer:
         with self._sse_lock:
             return len(self._sse_subscribers)
 
-    def _subscribe_sse(self, proj_path: str | None = None) -> queue.Queue[dict[str, Any] | None] | None:
+    @staticmethod
+    def _split_fingerprint(fp: str) -> tuple[str, str]:
+        if _FINGERPRINT_SPLIT in fp:
+            s_fp, m_fp = fp.split(_FINGERPRINT_SPLIT, 1)
+            return s_fp, m_fp
+        return fp, ""
+
+    def _sweep_dead_sse_subscribers_locked(self) -> int:
+        """Remove SSE subscribers whose underlying peer sockets have already closed.
+
+        Caller holds ``self._sse_lock``.
+        """
+        dead: list[queue.Queue[dict[str, Any] | None]] = []
+        for q in list(self._sse_subscribers.keys()):
+            sock = self._sse_sockets.get(q)
+            if sock is not None and _is_socket_closed(sock):
+                dead.append(q)
+        for q in dead:
+            self._sse_subscribers.pop(q, None)
+            self._sse_sockets.pop(q, None)
+            self._enqueue_subscriber(q, None)
+        return len(dead)
+
+    def _subscribe_sse(
+        self,
+        proj_path: str | None = None,
+        *,
+        conn: socket.socket | None = None,
+    ) -> queue.Queue[dict[str, Any] | None] | None:
         with self._sse_lock:
+            self._sweep_dead_sse_subscribers_locked()
             if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
                 return None
             need_fp = not self._sse_subscribers or self._last_fingerprint is None
         if need_fp:
             fp, live_probe = self._compute_state_fingerprint(probe_bridge=(self._state_provider is None))
+            s_fp, m_fp = self._split_fingerprint(fp)
             with self._sse_lock:
+                self._sweep_dead_sse_subscribers_locked()
                 if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
                     return None
                 if not self._sse_subscribers or self._last_fingerprint is None:
                     self._last_fingerprint = fp
+                    self._last_state_fp = s_fp
+                    self._last_meters_fp = m_fp
                 if live_probe is not None:
                     self._watch_playing = bool(
                         live_probe[0] and isinstance(live_probe[1], dict) and live_probe[1].get("is_playing")
                     )
                 q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=32)
                 self._sse_subscribers[q] = proj_path
+                if conn is not None:
+                    self._sse_sockets[q] = conn
                 return q
         with self._sse_lock:
+            self._sweep_dead_sse_subscribers_locked()
             if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
                 return None
             q = queue.Queue(maxsize=32)
             self._sse_subscribers[q] = proj_path
+            if conn is not None:
+                self._sse_sockets[q] = conn
             return q
 
     def _unsubscribe_sse(self, q: queue.Queue[dict[str, Any] | None]) -> None:
         with self._sse_lock:
             self._sse_subscribers.pop(q, None)
+            self._sse_sockets.pop(q, None)
 
     def _enqueue_subscriber(
         self,
@@ -2011,54 +2278,105 @@ class ConsoleServer:
             self._enqueue_subscriber(q, event_item)
         return len(subscribers)
 
+    def notify_meters_changed(
+        self,
+        live_probe: tuple[bool, dict[str, Any] | None] | None,
+    ) -> int:
+        """Push a lightweight ``event: meters`` delta frame (ONLY transport + peaks).
+
+        Performs zero `.flp` hashing, zero disk state file re-reads, and zero
+        base64 `ab_audio` re-transmission.
+        """
+        with self._sse_lock:
+            subscribers = list(self._sse_subscribers.keys())
+        if not subscribers:
+            return 0
+        delta = _build_live_meters_delta(live_probe)
+        event_item: dict[str, Any] = {
+            "event": "meters",
+            "reason": "meters",
+            "state": delta,
+        }
+        for q in subscribers:
+            self._enqueue_subscriber(q, event_item)
+        return len(subscribers)
+
     def _compute_state_fingerprint(
         self,
         *,
         probe_bridge: bool = False,
     ) -> tuple[str, tuple[bool, dict[str, Any] | None] | None]:
-        """Lightweight read-only fingerprint of telemetry, durable state files, and optional live FL bridge."""
-        parts: list[str] = []
-        try:
-            tel = session_console.latest_telemetry()
-            parts.append(json.dumps(tel, sort_keys=True, default=str, separators=(",", ":")))
-        except Exception:  # noqa: BLE001
-            parts.append("")
+        """Lightweight split ``state_fp \\x1f meters_fp`` fingerprint without disk reads or SHA-256."""
+        state_parts: list[str] = [_in_memory_telemetry_sig()]
         try:
             from . import state_store
 
             if state_store.env_requests_persistence():
                 sdir = state_store.state_dir().expanduser()
                 if sdir.is_dir():
-                    stats = []
-                    for entry in sorted(sdir.iterdir(), key=lambda p: p.name):
-                        if entry.is_file():
-                            st = entry.stat()
-                            stats.append(f"{entry.name}:{st.st_mtime_ns}:{st.st_size}")
-                    parts.append("|".join(stats))
+                    stats: list[str] = []
+                    with os.scandir(sdir) as it:
+                        for entry in it:
+                            if entry.is_file(follow_symlinks=False):
+                                st = entry.stat(follow_symlinks=False)
+                                stats.append(f"{entry.name}:{st.st_mtime_ns}:{st.st_size}")
+                    stats.sort()
+                    state_parts.append("|".join(stats))
         except Exception:  # noqa: BLE001
             pass
+
+        # Stat subscribed `.flp` files + version manifests (zero SHA-256 hashing).
+        with self._sse_lock:
+            proj_paths = {p for p in self._sse_subscribers.values() if isinstance(p, str) and p}
+        if self._project_path:
+            proj_paths.add(self._project_path)
+        if proj_paths:
+            proj_stats: list[str] = []
+            for pp in sorted(proj_paths):
+                try:
+                    st_p = os.stat(pp)
+                    proj_stats.append(f"p:{pp}:{st_p.st_mtime_ns}:{st_p.st_size}")
+                except OSError:
+                    proj_stats.append(f"p:{pp}:missing")
+                try:
+                    p_obj = Path(pp)
+                    manifest = p_obj.parent / ".flmcp" / "versions" / p_obj.stem / "manifest.json"
+                    st_m = os.stat(manifest)
+                    proj_stats.append(f"m:{st_m.st_mtime_ns}:{st_m.st_size}")
+                except OSError:
+                    pass
+            state_parts.append("|".join(proj_stats))
+
+        meters_fp = ""
         live_probe: tuple[bool, dict[str, Any] | None] | None = None
         if probe_bridge:
             connected, live = _probe_live_bridge_metadata(timeout=min(0.35, _LIVE_BRIDGE_PROBE_TIMEOUT_SEC))
             live_probe = (connected, live)
             if connected and isinstance(live, dict):
-                pl = _linear_peak_to_dbfs(live.get("peak_l"), allow_silent_floor=bool(live.get("is_playing")))
-                pr = _linear_peak_to_dbfs(live.get("peak_r"), allow_silent_floor=bool(live.get("is_playing")))
+                state_parts.append(
+                    f"b:1:{live.get('title') or ''}:{live.get('has_unsaved_changes')}"
+                )
+                is_playing = bool(live.get("is_playing", False))
+                pl = _linear_peak_to_dbfs(live.get("peak_l"), allow_silent_floor=is_playing)
+                pr = _linear_peak_to_dbfs(live.get("peak_r"), allow_silent_floor=is_playing)
                 bar_val = live.get("bar") if live.get("bar") is not None else live.get("song_pos_bars")
-                bridge_sig = {
-                    "c": True,
-                    "p": bool(live.get("is_playing", False)),
+                meters_sig = {
+                    "p": is_playing,
                     "r": bool(live.get("is_recording", False)),
                     "b": bar_val,
+                    "sb": live.get("song_pos_bars"),
+                    "sp": live.get("song_pos"),
+                    "pos": live.get("position"),
                     "t": live.get("time_str") or "",
-                    "bpm": live.get("tempo"),
+                    "bpm": live.get("tempo") if live.get("tempo") is not None else live.get("bpm"),
                     "pl": round(pl, 1) if pl is not None else None,
                     "pr": round(pr, 1) if pr is not None else None,
                 }
-                parts.append(json.dumps(bridge_sig, sort_keys=True, default=str, separators=(",", ":")))
+                meters_fp = json.dumps(meters_sig, sort_keys=True, default=str, separators=(",", ":"))
             else:
-                parts.append(f"c:{connected}")
-        return "#".join(parts), live_probe
+                state_parts.append(f"b:0:{connected}")
+        state_fp = "#".join(state_parts)
+        return f"{state_fp}{_FINGERPRINT_SPLIT}{meters_fp}", live_probe
 
     def _next_watch_interval(self, *, playing: bool, probe_bridge: bool) -> float:
         """Adaptive poll interval: ~200 ms while FL transport plays, 1000 ms while idle/disconnected."""
@@ -2088,6 +2406,7 @@ class ConsoleServer:
                 continue
             probe_bridge = self._state_provider is None
             fp, live_probe = self._compute_state_fingerprint(probe_bridge=probe_bridge)
+            s_fp, m_fp = self._split_fingerprint(fp)
             next_playing = bool(
                 probe_bridge
                 and live_probe is not None
@@ -2095,16 +2414,30 @@ class ConsoleServer:
                 and isinstance(live_probe[1], dict)
                 and live_probe[1].get("is_playing")
             )
-            changed = False
+            state_changed = False
+            meters_changed = False
             with self._sse_lock:
                 self._watch_playing = next_playing
                 if self._last_fingerprint is None:
                     self._last_fingerprint = fp
-                elif fp != self._last_fingerprint:
-                    self._last_fingerprint = fp
-                    changed = True
-            if changed:
+                    self._last_state_fp = s_fp
+                    self._last_meters_fp = m_fp
+                else:
+                    if self._last_state_fp is None:
+                        self._last_state_fp, self._last_meters_fp = self._split_fingerprint(self._last_fingerprint)
+                    if s_fp != self._last_state_fp:
+                        self._last_fingerprint = fp
+                        self._last_state_fp = s_fp
+                        self._last_meters_fp = m_fp
+                        state_changed = True
+                    elif m_fp != self._last_meters_fp:
+                        self._last_fingerprint = fp
+                        self._last_meters_fp = m_fp
+                        meters_changed = True
+            if state_changed:
                 self.notify_state_changed("state_changed", _live_probe=live_probe)
+            elif meters_changed:
+                self.notify_meters_changed(live_probe)
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -2112,8 +2445,11 @@ class ConsoleServer:
                 return
             self._stop_event.clear()
             initial_fp, _ = self._compute_state_fingerprint(probe_bridge=False)
+            s_fp, m_fp = self._split_fingerprint(initial_fp)
             with self._sse_lock:
                 self._last_fingerprint = initial_fp
+                self._last_state_fp = s_fp
+                self._last_meters_fp = m_fp
             httpd = _LoopbackHTTPServer((self._host, self._requested_port), _ConsoleRequestHandler, self)
             self._port = int(httpd.server_address[1])
             thread = threading.Thread(
@@ -2146,6 +2482,7 @@ class ConsoleServer:
         with self._sse_lock:
             for q in list(self._sse_subscribers.keys()):
                 self._enqueue_subscriber(q, None)
+            self._sse_sockets.clear()
         if watcher is not None and watcher.is_alive():
             watcher.join(timeout=1.0)
         if httpd is not None:

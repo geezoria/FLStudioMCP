@@ -30,7 +30,7 @@ was clicked by hand.</sub>
   media attachments, `ctx.report_progress`, `ctx.elicit`, non-blocking background jobs,
   and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 289 individual typed
   tools). Also ships **10 resources** (7 live `fl://*` views + `fl://profile` +
-  `fl://telemetry` + **Session Console 2.0** `ui://flmcp/session-console`) and **12 guided
+  `fl://telemetry` + **Session Console 3.0** `ui://flmcp/session-console`) and **12 guided
   prompts** with argument completions.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
@@ -140,22 +140,32 @@ uvx flmcp-studio doctor
 
 ### Claude Desktop: one-click bundle
 
-Each [release](https://github.com/geezoria/FLStudioMCP/releases) has a
-`flmcp-<version>.mcpb` file. Double-click it (or drag it onto *Settings →
-Extensions* in Claude Desktop) to add the server without editing any config.
-Claude Desktop runs it with uv and lets you pick the tool groups and the
-timeout in the extension's settings. You still need the FL side once: close
-FL Studio, run `uvx flmcp-studio install --no-clients`, and start FL again. To build
-the bundle yourself: `npx @anthropic-ai/mcpb pack mcpb`.
+Each [release](https://github.com/geezoria/FLStudioMCP/releases) ships two
+one-click bundles (install only one):
 
-The bundle ships the **core** package: transport, mixer, plugins, piano roll, generators,
-offline `.flp` tools, transactions, Patch Mine and project memory. Loudness metering, audio
-analysis, stem separation, reference matching, EQ2 master fitting, one-shot synthesis, drum
-transcription and live capture need the optional `[audio]` extra, which the bundle does not
-install. For those, use a local install instead of the bundle: `pip install
-"flmcp-studio[audio]"`, then `flmcp install` (it registers that Python, extras included),
-or point the client at `"command": "uvx", "args": ["--from", "flmcp-studio[audio]", "flmcp"]`.
-`flmcp doctor` reports which `[audio]` modules are missing.
+- **`flmcp-<version>.mcpb`** — **core** package: transport, mixer, plugins,
+  piano roll, generators, offline `.flp` tools, transactions, Patch Mine and
+  project memory (fast startup).
+- **`flmcp-audio-<version>.mcpb`** — **full audio** companion bundle: adds the
+  optional `[audio]` extra (loudness metering, live listening, reference
+  matching, EQ2 master fitting, stem separation, drum transcription and
+  one-shot synthesis; first launch downloads those packages).
+
+Double-click your chosen bundle (or drag it onto *Settings → Extensions* in
+Claude Desktop) to add the server without editing any config. Claude Desktop
+runs it with uv and lets you configure tool groups, timeout, session history
+persistence, FL Studio's user data folder (`FLMCP_USER_DATA_DIR`), and allowed
+workspace directories (`FLMCP_ALLOWED_DIRS`) in the extension's settings. You
+still need the FL side once: close FL Studio, run
+`uvx flmcp-studio install --no-clients`, and start FL again. To build the
+bundles yourself: `npx @anthropic-ai/mcpb pack mcpb` and
+`npx @anthropic-ai/mcpb pack mcpb-audio`.
+
+Prefer a local Python install instead of the bundle? Run `pip install
+"flmcp-studio[audio]"`, then `flmcp install` (it registers that Python, extras
+included), or point the client at `"command": "uvx", "args": ["--from",
+"flmcp-studio[audio]", "flmcp"]`. `flmcp doctor` reports which `[audio]`
+modules are missing.
 
 ### Other clients / manual config
 
@@ -209,7 +219,7 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 
 | Group | Tools | Highlights |
 | --- | :-: | --- |
-| `meta` | 21 | ping/health with live capability discovery, `fl_setup` (`check`/`fix`/`install_bridge`/`update_bridge`/`self_test` w/ active ASIO audio loopback), reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **zero-round-trip `fl_search_tools` with arg schemas**, **persistent session history & scoped rollback**, **background jobs & takes management**, **Session Console 2.0 w/ live Sync Banner**, **FLBench offline engine self-test & benchmark (100 tasks, 20 categories)** |
+| `meta` | 21 | ping/health with live capability discovery, `fl_setup` (`check`/`fix`/`install_bridge`/`update_bridge`/`self_test` w/ active ASIO audio loopback), reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **zero-round-trip `fl_search_tools` with arg schemas**, **persistent session history & scoped rollback**, **background jobs & takes management**, **Session Console 3.0 w/ live Sync Banner**, **FLBench offline engine self-test & benchmark (100 tasks, 20 categories)** |
 | `transport` | 17 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub, **Step Edit mode + MIDI note passthrough** |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
 | `channels` | 26 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
@@ -219,11 +229,11 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 | `playlist` | 11 | tracks, markers, editing tool selection |
 | `arrangement` | 5 | select playlist sections, jump to markers |
 | `automation` | 5 | record tempo, channel, mixer and plugin automation |
-| `project` | 34 | snapshot, save, undo / redo, **unsaved-changes & `OnProjectLoad` status**, CLI render, **instant headless `.flp` audio preview & sanity audit (`project_flp_preview`)**, offline `.flp` **inspection (incl. binary notes), asset audit, diff, arrangement patching, full `.flp` song/patch-graft compiler (`flp_build`), native `ev 234` Automation Clips**, **batched Git-for-Beats `.flp` transactions & version history/diff/rollback (`tx_*`, `versions`)**, **persistent per-project memory (`memory_get`/`update`) & Live/Disk sync** |
+| `project` | 35 | snapshot, save, undo / redo, **unsaved-changes & `OnProjectLoad` status**, CLI render, **instant headless `.flp` audio preview & sanity audit (`project_flp_preview`)**, offline `.flp` **inspection (incl. binary notes), asset audit, diff, arrangement patching, full `.flp` song/patch-graft compiler (`flp_build`), native `ev 234` Automation Clips**, **batched Git-for-Beats `.flp` transactions & version history/diff/rollback (`tx_*`, `versions`)**, **persistent per-project memory (`memory_get`/`update`) & Live/Disk sync** |
 | `ui` | 11 | show / hide / focus windows, plugin picker (FL 2026), **Browser navigate/preview/select**, **global snap mode**, hints |
 | `generators` | 16 | scales, chords, progressions, arpeggios, basslines, melodies, drum styles, **musical context analyzer (key/chords/gaps/groove)**, **project-aware companion co-composer (kick-locked 808 w/ slides, countermelody, voice-led pads, drum fills)**, **micro-timing groove transfer** |
 | `voice` | 6 | record + transcribe humming (mono or polyphonic), GUI |
-| `audio` | 23 | **live loopback audio capture** (**Windows FL-only WASAPI process loopback** / endpoint loopback / **macOS 14.2+ zero-driver CoreAudio Process Tap** / input device), **4-stem separation (BS-Roformer / Demucs MPS/CUDA/CPU + built-in DSP) & multi-stem `audio_remix_to_flp`**, **offline one-shot synthesizer (`synthesize_oneshot`)**, **drum, bass/808 slide, chord/melody transcription & groove extraction (`transcribe_drums`, `transcribe_bass`, `transcribe_chords`, `extract_groove`)**, **Crate Digger 2.0 40-D acoustic & optional CLAP sample search**, analyse tempo / key / onsets / melody, slice, DnB flip, loudness and reference comparison |
+| `audio` | 24 | **live loopback audio capture** (**Windows FL-only WASAPI process loopback** / endpoint loopback / **macOS 14.2+ zero-driver CoreAudio Process Tap** / input device), **4-stem separation (BS-Roformer / Demucs MPS/CUDA/CPU + built-in DSP) & multi-stem `audio_remix_to_flp`**, **offline one-shot synthesizer (`synthesize_oneshot`)**, **drum, bass/808 slide, chord/melody transcription & groove extraction (`transcribe_drums`, `transcribe_bass`, `transcribe_chords`, `extract_groove`)**, **Crate Digger 2.0 40-D acoustic & optional CLAP sample search**, analyse tempo / key / onsets / melody, slice, DnB flip, loudness and reference comparison |
 
 Full reference: [`docs/TOOLS.md`](docs/TOOLS.md).
 
@@ -247,7 +257,7 @@ within tool/context limits. Choose flat groups or presets at startup with enviro
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools or routers. |
 | `FLMCP_ALLOWED_DIRS` | `D:\Projects;D:\Samples` | Optional filesystem workspace allowlist enforced by `path_guard` across file tools (`FLMCP_ALLOW_SETUP_WRITE=0` blocks setup disk/registry writes). |
 | `FLMCP_STATE_DIR` | `~/.flmcp/state` | Durable state directory for pending transactions, takes, job history and action journal (`FLMCP_PERSIST_STATE=0` disables disk persistence). |
-| `FLMCP_JOURNAL_PERSIST` | `1` | Persist the action rollback journal atomically across server restarts (`FLMCP_JOURNAL_PATH` sets a custom file). |
+| `FLMCP_JOURNAL_PERSIST` | `1` / `0` | Persisted by default under `~/.flmcp/state/action_journal.json`; set to `0` to keep the action rollback journal in memory (`FLMCP_JOURNAL_PATH` sets a custom file). |
 | `FLMCP_PATCH_MINE_DB` | `D:\fLMCP\patch_mine.sqlite3` | Where the Patch Mine preset index lives (default: `patch_mine.sqlite3` in the bridge folder). |
 | `FLMCP_USER_DATA_DIR` | `D:\Image-Line` | FL's user data folder, when it isn't found automatically (registry, OneDrive Documents). |
 | `FLMCP_BRIDGE_DIR` | | The bridge folder, when it isn't under the user data folder. |

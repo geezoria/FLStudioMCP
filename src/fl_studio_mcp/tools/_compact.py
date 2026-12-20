@@ -22,13 +22,59 @@ from anyio import to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools.base import Tool
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, ValidationError
 from pydantic.fields import FieldInfo
 
-from .. import bridge_client, mcp_ux
+from .. import bridge_client, mcp_ux, project_memory
 from ..action_journal import ActionJournal
 from ._meta import ToolSpec
+
+_UNEXPECTED_TOP_LEVEL_KEYS = "__flmcp_unexpected_top_level_keys__"
+_VALID_MEMORY_ROLES_ENUM = ", ".join(repr(r) for r in project_memory.ROLES)
+
+
+class _RouterFuncMetadata(FuncMetadata):
+    """Router metadata that catches top-level extra keys passed outside `args={...}`."""
+
+    router_name: str
+    extra_keys_handler: Any = None
+
+    def validate_arguments(self, arguments_to_validate: dict[str, Any]) -> dict[str, Any]:
+        extra_keys = (
+            sorted(k for k in arguments_to_validate if k not in ("action", "args"))
+            if isinstance(arguments_to_validate, dict)
+            else []
+        )
+        validated = super().validate_arguments(arguments_to_validate)
+        if extra_keys:
+            validated[_UNEXPECTED_TOP_LEVEL_KEYS] = (
+                extra_keys,
+                {k: arguments_to_validate[k] for k in extra_keys},
+            )
+        return validated
+
+    async def call_fn(
+        self,
+        fn: Callable[..., Any],
+        fn_is_async: bool,
+        arguments: dict[str, Any],
+        arguments_to_pass_directly: dict[str, Any] | None = None,
+    ) -> Any:
+        extra_info = arguments.pop(_UNEXPECTED_TOP_LEVEL_KEYS, None)
+        if extra_info is not None:
+            extra_keys, extra_map = extra_info
+            action_val = str(arguments.get("action") or "")
+            if callable(self.extra_keys_handler):
+                msg = self.extra_keys_handler(action_val, extra_keys, extra_map)
+            else:
+                msg = (
+                    f"Parameters for {self.router_name}(action={action_val!r}) must be nested "
+                    f"inside args={{...}}; you passed top-level: {', '.join(extra_keys)}."
+                )
+            raise ToolError(msg)
+        return await super().call_fn(fn, fn_is_async, arguments, arguments_to_pass_directly)
 
 log = logging.getLogger(__name__)
 
@@ -455,6 +501,11 @@ def extract_param_descriptions(spec: ToolSpec) -> dict[str, str]:
                 if isinstance(item, FieldInfo) and isinstance(item.description, str) and item.description.strip():
                     out[pname] = item.description.strip()
                     break
+    if spec.name == "project_memory_update":
+        for role_param in ("channel_roles", "mixer_roles"):
+            desc = out.get(role_param)
+            if desc and "Valid roles:" not in desc:
+                out[role_param] = f"{desc} Valid roles: {_VALID_MEMORY_ROLES_ENUM}."
     return out
 
 
@@ -830,6 +881,27 @@ def _is_int_string(value: str) -> bool:
     return value.isdigit()
 
 
+def _is_non_negative_slot(value: Any) -> bool:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value >= 0
+    if isinstance(value, str) and _is_int_string(value.strip()):
+        return int(value.strip()) >= 0
+    return False
+
+
+def _param_default_int(spec: ToolSpec, param_name: str) -> int | None:
+    try:
+        param = inspect.signature(spec.fn).parameters.get(param_name)
+    except (TypeError, ValueError):
+        return None
+    if param is None:
+        return None
+    default = param.default
+    if isinstance(default, int) and not isinstance(default, bool):
+        return default
+    return None
+
+
 def _resolve_live_name_index(kind: str, needle: str) -> int | None:
     """Resolve an exact case-insensitive mixer track or channel name via live FL bridge if connected."""
     try:
@@ -875,14 +947,7 @@ def _resolve_friendly_names(
     is_plugin_tool = tool_low.startswith("plugin_")
     plugin_loc = str(call_args.get("location") or "").strip().casefold() if is_plugin_tool else ""
     plugin_slot = call_args.get("slot") if is_plugin_tool else None
-    has_mixer_slot = (
-        (isinstance(plugin_slot, int) and not isinstance(plugin_slot, bool) and plugin_slot >= 0)
-        or (
-            isinstance(plugin_slot, str)
-            and _is_int_string(plugin_slot.strip())
-            and int(plugin_slot.strip()) >= 0
-        )
-    )
+    has_mixer_slot = _is_non_negative_slot(plugin_slot) if is_plugin_tool else False
     if valid_params is None:
         try:
             eff_valid_params: set[str] = set(inspect.signature(spec.fn).parameters)
@@ -890,7 +955,12 @@ def _resolve_friendly_names(
             eff_valid_params = set()
     else:
         eff_valid_params = valid_params
-    can_auto_set_mixer_loc = is_plugin_tool and not plugin_loc and "location" in eff_valid_params
+    can_auto_set_mixer_loc = (
+        is_plugin_tool
+        and not plugin_loc
+        and "location" in eff_valid_params
+        and call_args.get("channel") is None
+    )
     out = dict(call_args)
     auto_set_mixer_loc = False
     for pname, raw_val in list(out.items()):
@@ -941,11 +1011,20 @@ def _resolve_friendly_names(
             f"{pname} {raw_val!r} must be an integer channel index (0-based); "
             "call fl_channels(action='all') or fl_project(action='snapshot') to see channel indices."
         )
-    if (
-        can_auto_set_mixer_loc
-        and (auto_set_mixer_loc or (has_mixer_slot and "index" in out and out["index"] is not None))
+    default_plugin_idx = _param_default_int(spec, "index") if can_auto_set_mixer_loc else None
+    if can_auto_set_mixer_loc and (
+        auto_set_mixer_loc
+        or (
+            has_mixer_slot
+            and (
+                ("index" in out and out["index"] is not None)
+                or ("index" not in out and default_plugin_idx is not None)
+            )
+        )
     ):
         out["location"] = "mixer"
+        if "index" not in out and default_plugin_idx is not None:
+            out["index"] = default_plugin_idx
     return out
 
 
@@ -1302,15 +1381,17 @@ def _make_router(
             raise ToolError(err_msg)
         int_params = int_params_cache[spec.name]
         needs_friendly_names = bool(int_params) and any(isinstance(call_args.get(p), str) for p in int_params)
+        default_plugin_idx = _param_default_int(spec, "index") if spec.name.casefold().startswith("plugin_") else None
         needs_plugin_mixer_loc = (
             spec.name.casefold().startswith("plugin_")
-            and "index" in call_args
-            and call_args.get("index") is not None
             and "location" in valid_params
             and not str(call_args.get("location") or "").strip()
-            and isinstance(call_args.get("slot"), int)
-            and not isinstance(call_args.get("slot"), bool)
-            and call_args["slot"] >= 0
+            and call_args.get("channel") is None
+            and _is_non_negative_slot(call_args.get("slot"))
+            and (
+                ("index" in call_args and call_args.get("index") is not None)
+                or ("index" not in call_args and default_plugin_idx is not None)
+            )
         )
         if needs_friendly_names:
             try:
@@ -1325,6 +1406,8 @@ def _make_router(
                 raise ToolError(err_msg) from exc
         elif needs_plugin_mixer_loc:
             call_args = {**call_args, "location": "mixer"}
+            if "index" not in call_args and default_plugin_idx is not None:
+                call_args["index"] = default_plugin_idx
         is_async = (
             tool_obj.is_async
             or inspect.iscoroutinefunction(spec.wrapped)
@@ -1396,6 +1479,34 @@ def _make_router(
             return result
         return {"result": result}
 
+    def _handle_extra_top_level_keys(
+        raw_action: str,
+        extra_keys: list[str],
+        extra_map: dict[str, Any],
+    ) -> str:
+        act = raw_action.strip()
+        target_spec = alias_map.get(act) or alias_map.get(act.lower())
+        if target_spec is None and passthrough_map and (passthrough_enabled is None or passthrough_enabled()):
+            target_spec = passthrough_map.get(act) or passthrough_map.get(act.lower())
+        resolved_act = (
+            display_alias.get(target_spec.name)
+            or passthrough_display.get(target_spec.name)
+            or act
+        ) if target_spec is not None else act
+        keys_text = ", ".join(extra_keys)
+        example_args = ", ".join(f"{k!r}: ..." for k in extra_keys[:4])
+        msg = (
+            f"Parameters for {rdef.name}(action={resolved_act!r}) must be nested inside args={{...}}; "
+            f"you passed top-level: {keys_text}. "
+            f"Retry as: {rdef.name}(action={resolved_act!r}, args={{{example_args}}})."
+        )
+        if target_spec is not None:
+            msg = f"{msg}\n{format_expected_args(rdef.name, resolved_act, target_spec)}"
+            if journal is not None:
+                journal.record(target_spec.name, extra_map, ok=False, error=msg)
+        return msg
+
+    router._flmcp_extra_keys_handler = _handle_extra_top_level_keys  # type: ignore[attr-defined]
     router.__name__ = rdef.name
     router.__doc__ = description
     router.__annotations__ = {
@@ -1537,5 +1648,17 @@ def register_compact_routers(
             fn, name=rdef.name, title=rdef.title, description=description,
             annotations=annotations,
         )
+        tm = getattr(mcp, "_tool_manager", None)
+        reg_tool = tm.get_tool(rdef.name) if tm is not None and hasattr(tm, "get_tool") else None
+        if reg_tool is not None and isinstance(reg_tool.fn_metadata, FuncMetadata):
+            orig_meta = reg_tool.fn_metadata
+            reg_tool.fn_metadata = _RouterFuncMetadata(
+                arg_model=orig_meta.arg_model,
+                output_schema=orig_meta.output_schema,
+                output_model=orig_meta.output_model,
+                wrap_output=orig_meta.wrap_output,
+                router_name=rdef.name,
+                extra_keys_handler=getattr(fn, "_flmcp_extra_keys_handler", None),
+            )
         enabled_routers.append(rdef.name)
     return enabled_routers

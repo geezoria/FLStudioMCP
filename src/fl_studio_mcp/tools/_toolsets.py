@@ -198,6 +198,11 @@ _CANONICAL_STEMS: dict[str, str] = {
     "detecting": "detect", "detected": "detect",
     "analyzing": "analyze", "analysing": "analyze", "analyse": "analyze", "analyzed": "analyze",
     "triplets": "triplet", "reverbs": "reverb", "delays": "delay",
+    "chopping": "chop", "chopped": "chop", "chops": "chop",
+    "slicing": "slice", "sliced": "slice", "slices": "slice",
+    "panning": "pan", "panned": "pan",
+    "breakbeats": "breakbeat", "stealing": "steal", "stolen": "steal",
+    "harvesting": "harvest", "harvested": "harvest",
 }
 
 _PROTECTED_TOKENS = frozenset({
@@ -336,10 +341,51 @@ _PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
     "shaper": ("stereo", "separation", "shape", "sound"),
     "choke": ("cut", "kit", "hihat", "drum", "channel"),
     "cut group": ("choke", "kit", "hihat", "drum", "channel"),
+    "chop": ("slice", "transient", "audio", "sample"),
+    "breakbeat": ("drum", "transcribe", "midi", "groove", "dnb"),
+    "steal": ("patch", "mine", "graft", "preset", "flp"),
+    "harvest": ("patch", "mine", "index", "search", "flp"),
+    "pan": ("pan", "mixer", "stereo", "left", "right"),
+}
+
+# Exact query alias boosts (router-action / shorthand aliases -> canonical tool name).
+_EXACT_QUERY_ALIASES: dict[str, dict[str, float]] = {
+    "flp_versions": {"project_versions": 160.0},
+    "version_list": {"project_versions": 160.0},
+    "versions_list": {"project_versions": 160.0},
+    "list_versions": {"project_versions": 160.0},
+    "acid_303": {"plugin_design_to_target": 120.0, "plugin_shape_sound": 95.0},
 }
 
 # Extra flagship literal slugs indexed directly into key tools' searchable corpus.
 _EXTRA_LITERAL_TOKENS: dict[str, tuple[str, ...]] = {
+    "plugin_design_to_target": (
+        "acid_303",
+        "reese_bass",
+        "reese_mid",
+        "sub_pure",
+        "neuro_growl",
+        "wobble_sub",
+        "sub_drop",
+        "chord_stab",
+        "supersaw",
+        "warm_pad",
+        "plucky_lead",
+        "bright_lead",
+        "dark_pad",
+        "punchy_bass",
+    ),
+    "plugin_shape_sound": (
+        "acid_303",
+        "reese_mid",
+        "sub_pure",
+        "neuro_growl",
+        "wobble_sub",
+        "sub_drop",
+        "chord_stab",
+        "supersaw",
+        "fm_pluck",
+    ),
     "fl_script_generate": (
         "pr_buildup_snare_roll",
         "vfx_sidechain_lfo",
@@ -579,13 +625,21 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
         },
     ),
     (
-        ("compare", "version", "diff"),
+        ("compare", "diff"),
         {
             "project_version_diff": 13.5,
             "project_diff_flp": 13.0,
-            "project_versions": 11.5,
+            "project_versions": 10.0,
             "audio_compare_reference": 11.5,
             "mix_checkpoint_diff": 9.5,
+        },
+    ),
+    (
+        ("version",),
+        {
+            "project_versions": 15.0,
+            "project_version_diff": 11.0,
+            "project_version_rollback": 9.0,
         },
     ),
     (
@@ -615,7 +669,8 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
         ("hum", "mic", "microphone", "sing", "voice", "whistle"),
         {
             "voice_record_and_transcribe": 16.0,
-            "voice_to_piano_roll": 14.0,
+            "voice_to_piano_roll": 14.5,
+            "voice_transcribe_file": 13.0,
             "audio_melody_to_piano_roll": 11.5,
         },
     ),
@@ -737,10 +792,18 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
         ("choke", "cut group", "cut self", "cut_self"),
         {
             "audio_build_kit": 28.0,
-            "channel_cut_group": 28.0,
+            "project_flp_build": 20.0,
             "gen_emit_drum_pattern_notes": 12.0,
             "project_flp_sketch_beat": 9.0,
         },
+    ),
+    (
+        ("chop", "slice"),
+        {"audio_slice": 22.0},
+    ),
+    (
+        ("pan",),
+        {"mixer_set_pan": 22.0, "channel_set_pan": 18.0},
     ),
 )
 
@@ -1190,6 +1253,50 @@ class _SearchIndex:
                 for tname, weight in boosts.items():
                     intent_boosts[tname] = intent_boosts.get(tname, 0.0) + weight
 
+        # Contextual Round-5 / Search 3.5 intent boosts (fast-model & audio-first precision)
+        exact_alias_hits = _EXACT_QUERY_ALIASES.get(q_norm)
+        if exact_alias_hits:
+            for tname, weight in exact_alias_hits.items():
+                intent_boosts[tname] = intent_boosts.get(tname, 0.0) + weight
+
+        if "version" in q_match_set and not (q_match_set & {"compare", "diff", "rollback", "revert"}):
+            intent_boosts["project_versions"] = intent_boosts.get("project_versions", 0.0) + 22.0
+            if q_match_set & {"list", "saved", "history", "all", "show"}:
+                intent_boosts["project_versions"] = intent_boosts.get("project_versions", 0.0) + 10.0
+
+        if ("acid" in q_match_set or "303" in q_match_set) and "bassline" not in q_match_set:
+            intent_boosts["plugin_design_to_target"] = intent_boosts.get("plugin_design_to_target", 0.0) + 34.0
+            intent_boosts["plugin_shape_sound"] = intent_boosts.get("plugin_shape_sound", 0.0) + 26.0
+        elif "plan" in q_match_set and (q_match_set & {"sound", "synth", "design", "target"}):
+            intent_boosts["plugin_design_to_target"] = intent_boosts.get("plugin_design_to_target", 0.0) + 26.0
+            intent_boosts["plugin_shape_sound"] = intent_boosts.get("plugin_shape_sound", 0.0) + 18.0
+
+        if (
+            (q_match_set & {"drum", "breakbeat", "break"})
+            and (q_match_set & {"midi", "transcribe", "extract"})
+            and "groove" not in q_match_set
+        ):
+            intent_boosts["audio_transcribe_drums"] = intent_boosts.get("audio_transcribe_drums", 0.0) + 36.0
+
+        if (q_match_set & {"patch", "preset", "steal", "harvest"}) and (
+            q_match_set & {"flp", "another", "steal", "harvest", "mine", "project"}
+        ):
+            intent_boosts["plugin_patch_mine_search"] = intent_boosts.get("plugin_patch_mine_search", 0.0) + 34.0
+            intent_boosts["plugin_patch_mine_index"] = intent_boosts.get("plugin_patch_mine_index", 0.0) + 24.0
+
+        if (q_match_set & {"hum", "sing", "voice", "whistle"}) and (
+            q_match_set & {"midi", "transcribe", "file"}
+        ):
+            intent_boosts["voice_transcribe_file"] = intent_boosts.get("voice_transcribe_file", 0.0) + 20.0
+            intent_boosts["voice_to_piano_roll"] = intent_boosts.get("voice_to_piano_roll", 0.0) + 16.0
+
+        if (
+            "midi" in q_match_set
+            and (q_match_set & {"flp", "project"})
+            and (q_match_set & {"import", "convert"} or "into" in effective_raw or "to" in effective_raw)
+        ):
+            intent_boosts["project_midi_to_flp"] = intent_boosts.get("project_midi_to_flp", 0.0) + 34.0
+
         # Contextual Round-3 intent boosts (disambiguation & co-occurrence precision)
         if "running" in q_match_set and (q_match_set & {"fl", "studio", "bridge"}) and "job" not in q_match_set:
             intent_boosts["fl_ping"] = intent_boosts.get("fl_ping", 0.0) + 26.0
@@ -1416,7 +1523,26 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             enabled_set.add(name)
         return enabled
 
-    def on_spec(spec: ToolSpec, _enabled: bool) -> None:
+    def _enrich_flat_tool_schema(name: str) -> None:
+        if name != "project_memory_update":
+            return
+        tm = getattr(mcp, "_tool_manager", None)
+        reg_tool = tm.get_tool(name) if tm is not None and hasattr(tm, "get_tool") else None
+        if reg_tool is None or not isinstance(reg_tool.parameters, dict):
+            return
+        props = reg_tool.parameters.get("properties")
+        if not isinstance(props, dict):
+            return
+        from .. import project_memory
+
+        roles_enum = ", ".join(repr(r) for r in project_memory.ROLES)
+        for role_param in ("channel_roles", "mixer_roles"):
+            prop = props.get(role_param)
+            if isinstance(prop, dict) and isinstance(prop.get("description"), str):
+                if "Valid roles:" not in prop["description"]:
+                    prop["description"] = f"{prop['description']} Valid roles: {roles_enum}."
+
+    def on_spec(spec: ToolSpec, enabled: bool) -> None:
         catalog[spec.name] = spec
         if journal is not None and spec.annotations.read_only_hint:
             journal.mark_read_only(spec.name)
@@ -1493,17 +1619,24 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         total = len(scored)
         matches: list[dict[str, Any]] = []
         for _score, spec in scored[:limit]:
+            r_name: str | None = None
+            r_action: str | None = None
+            if spec.name in router_map:
+                r_name, r_action = router_map[spec.name]
+            flat_enabled = spec.name in enabled_set
+            callable_via_router = bool(r_name and r_action)
             row: dict[str, Any] = {
                 "name": spec.name,
                 "group": spec.group,
                 "title": spec.title,
-                "enabled": spec.name in enabled_set,
+                "enabled": flat_enabled,
+                "flat_enabled": flat_enabled,
+                "callable_via_router": callable_via_router,
                 "read_only": bool(spec.annotations.read_only_hint),
                 "destructive": bool(spec.annotations.destructive_hint),
                 "summary": spec.summary,
             }
-            if spec.name in router_map:
-                r_name, r_action = router_map[spec.name]
+            if r_name and r_action:
                 row["router"] = r_name
                 row["router_action"] = r_action
             if spec.name in disabled:
@@ -1594,6 +1727,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     annotations=spec.annotations,
                     meta=spec.meta,
                 )
+                _enrich_flat_tool_schema(name)
                 enabled_set.add(name)
                 groups[spec.group]["enabled_tools"].append(name)
                 added.append(name)
@@ -1677,6 +1811,9 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             module.register(tools, journal=journal)
         else:
             module.register(tools)
+
+    for name in enabled_set:
+        _enrich_flat_tool_schema(name)
 
     if "compact" in requested:
         compact_routers.extend(

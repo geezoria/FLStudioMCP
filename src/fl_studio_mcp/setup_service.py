@@ -31,7 +31,7 @@ FL_SECURITY_NOTICE = ("Image-Line fixed a security issue in FL Studio 2026.2 (an
                       "Update FL Studio to 2026.2 or later.")
 POLYPHONIC_EXTRA_MODULES = ("onnxruntime", "librosa", "soundfile", "numpy", "scipy", "sklearn",
                             "pretty_midi", "mir_eval", "mido", "basic_pitch")
-POLYPHONIC_EXTRA_HINT = 'pip install "flmcp-studio[polyphonic]" && pip install basic-pitch --no-deps'
+POLYPHONIC_EXTRA_HINT = 'pip install "flmcp-studio[polyphonic]"; pip install basic-pitch --no-deps'
 FL_RUNNING_HINT = ("FL Studio rewrites its MIDI settings when it exits, so a controller "
                    "assignment written while it runs is lost. Save and close FL, then run this again.")
 
@@ -319,7 +319,7 @@ def capability_report(*, bridge_info: dict[str, Any] | None = None) -> dict[str,
     if report["bridge_version_mismatch"]:
         report["bridge_hint"] = (
             "Run fl_project(action='setup', args={'action': 'update_bridge'}) "
-            "(flat: fl_setup(action='update_bridge') / setup_update_bridge), then restart "
+            "(flat: fl_setup(action='update_bridge')), then restart "
             "FL Studio (or reload the MIDI script) so FL runs the matching bridge."
         )
 
@@ -518,7 +518,7 @@ def _next_steps(issues: list[dict[str, Any]], instances: int) -> list[str]:
     if any(i["fixable"] for i in issues):
         steps.append(
             "Run fl_project(action='setup', args={'action': 'fix'}) "
-            "(flat: fl_setup / setup_fix) to repair: "
+            "(flat: fl_setup(action='fix')) to repair: "
             + ", ".join(i["id"] for i in issues if i["fixable"]) + "."
         )
     for i in issues:

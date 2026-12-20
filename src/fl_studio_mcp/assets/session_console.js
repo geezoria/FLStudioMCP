@@ -19,6 +19,7 @@
   var SYNC_STATES = {
     in_sync: { label: "IN SYNC", pill: "ok" },
     disk_ahead: { label: "DISK AHEAD", pill: "busy" },
+    diverged: { label: "DIVERGED", pill: "bad" },
     fl_dirty: { label: "FL DIRTY", pill: "bad" },
     fl_closed: { label: "FL CLOSED", pill: "" },
     different_project: { label: "OTHER PROJECT", pill: "" },
@@ -56,6 +57,15 @@
   var sseErrorCount = 0;
   var sseAuthRejected = false;
   var ssePendingReconnect = false;
+  var resizeObserver = null;
+  var sectionSigs = {
+    versions: null,
+    diff: null,
+    jobs: null,
+    takes: null,
+    journal: null,
+    energy: null
+  };
   var MAX_WAV_DECODE_BYTES = 4 * 1024 * 1024;
   var MAX_FALLBACK_SEED_CHARS = 1024;
   // Take previews survive re-renders (moving a playing <audio> keeps it playing).
@@ -67,6 +77,9 @@
 
   function $(id) { return document.getElementById(id); }
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  function safeSig(v) {
+    try { return JSON.stringify(v); } catch (e) { return null; }
+  }
   function audioUri(v) {
     return typeof v === "string" && (DATA_AUDIO_URI_RE.test(v) || BLOB_URI_RE.test(v)) ? v : null;
   }
@@ -132,6 +145,31 @@
       post({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
     });
   }
+  function teardownConsole() {
+    if (resizeObserver && typeof resizeObserver.disconnect === "function") {
+      try { resizeObserver.disconnect(); } catch (e) { /* ignore */ }
+    }
+    resizeObserver = null;
+    disarm();
+    clearTimeout(toast.timer);
+    toast.timer = null;
+    pending.forEach(function (entry) {
+      if (entry && entry.timer != null) clearTimeout(entry.timer);
+    });
+    pending.clear();
+    closeSse();
+    stopStandalonePolling();
+    ["a", "b"].forEach(function (side) {
+      unloadAudio(abEl(side));
+      abSrc[side] = null;
+    });
+    abLast = null;
+    takeAudio.forEach(function (v) {
+      unloadAudio(v && v.el);
+    });
+    takeAudio.clear();
+  }
+
   window.addEventListener("message", function (event) {
     if (event.source !== window.parent) return;
     var msg = event.data;
@@ -147,15 +185,51 @@
     }
     if (msg.method === "ui/notifications/tool-result") {
       applyToolResult(msg.params);
-    } else if (msg.method === "ui/resource-teardown" && msg.id != null) {
-      post({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "ui/resource-teardown") {
+      teardownConsole();
+      if (msg.id != null) post({ jsonrpc: "2.0", id: msg.id, result: {} });
     } else if (msg.method === "ping" && msg.id != null) {
       post({ jsonrpc: "2.0", id: msg.id, result: {} });
     }
   });
 
+  function syncStateKey(v) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return "";
+    var raw = typeof v.status === "string" && v.status.trim()
+      ? v.status.trim().toLowerCase()
+      : (typeof v.state === "string" && v.state.trim() ? v.state.trim().toLowerCase() : "");
+    if (v.disk_ahead === true && v.fl_dirty === true) return "diverged";
+    return raw;
+  }
+
   function isSyncPayload(v) {
-    return !!(v && typeof v === "object" && !Array.isArray(v) && typeof v.state === "string" && v.state.trim());
+    return !!syncStateKey(v);
+  }
+
+  function applyMetersDelta(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    var updated = false;
+    if (data.transport && typeof data.transport === "object" && !Array.isArray(data.transport)) {
+      state.transport = Object.assign(
+        {},
+        state.transport && typeof state.transport === "object" ? state.transport : {},
+        data.transport
+      );
+      updated = true;
+    }
+    if (data.meters && typeof data.meters === "object" && !Array.isArray(data.meters)) {
+      state.meters = Object.assign(
+        {},
+        state.meters && typeof state.meters === "object" ? state.meters : {},
+        data.meters
+      );
+      updated = true;
+    }
+    if (updated) {
+      renderLiveMeterStrip();
+      renderMeters();
+    }
+    return updated;
   }
 
   function applyConsoleState(data, fullReplace) {
@@ -308,13 +382,13 @@
         applyConsoleState(data, isConsole);
       }
       if (!result.isError && isSyncPayload(data.sync)) {
-        var syncKey = data.sync.state.trim().toLowerCase();
+        var syncKey = syncStateKey(data.sync);
         if (kind || isConsole || Object.prototype.hasOwnProperty.call(SYNC_STATES, syncKey)) {
           state.sync = data.sync;
         }
       } else if (!result.isError && isSyncPayload(data) && (
         kind === "sync_reload" || kind === "sync_mark_reloaded" || kind === "sync_save" ||
-        (Object.prototype.hasOwnProperty.call(SYNC_STATES, data.state.trim().toLowerCase()) &&
+        (Object.prototype.hasOwnProperty.call(SYNC_STATES, syncStateKey(data)) &&
          ("needs_reload" in data || "safe_to_edit_offline" in data))
       )) {
         state.sync = data;
@@ -714,7 +788,7 @@
       }
       return;
     }
-    var key = String(s.state).trim().toLowerCase();
+    var key = syncStateKey(s);
     var cfg = Object.prototype.hasOwnProperty.call(SYNC_STATES, key)
       ? SYNC_STATES[key]
       : { label: key.toUpperCase().replace(/_/g, " "), pill: "" };
@@ -741,11 +815,15 @@
     if (s.commit_summary) metaParts.push(String(s.commit_summary));
     text($("sync-meta"), metaParts.join(" · "));
 
-    var hintText = s.hint || (s.reload_guidance && typeof s.reload_guidance === "object" ? s.reload_guidance.guidance : "") || "";
+    var isDiverged = key === "diverged";
+    var isAhead = key === "disk_ahead" || isDiverged;
+    var isDirty = key === "fl_dirty" || isDiverged;
+    var hintText = s.hint || (s.reload_guidance && typeof s.reload_guidance === "object" ? s.reload_guidance.guidance : "") ||
+      (isDiverged
+        ? "Conflict: disk has a newer revision AND FL Studio has unsaved edits. Save As in FL first to preserve live edits, or reopen from disk to keep the offline revision."
+        : "");
     text($("sync-hint"), hintText);
 
-    var isAhead = key === "disk_ahead";
-    var isDirty = key === "fl_dirty";
     if (!isAhead) syncSteps = null;
     if (stepsEl) {
       stepsEl.replaceChildren();
@@ -755,6 +833,12 @@
           shownSteps = syncSteps;
         } else if (Array.isArray(s.steps) && s.steps.length) {
           shownSteps = s.steps.filter(function (st) { return st != null && String(st).trim() !== ""; }).map(String);
+        } else if (isDiverged) {
+          shownSteps = [
+            "Warning: Saving in FL Studio now will overwrite the newer disk revision.",
+            "Warning: Reloading from disk will discard your unsaved in-memory FL Studio edits.",
+            "To keep both, use File -> Save As in FL Studio to back up live edits, then reopen from disk and click Mark Reloaded."
+          ];
         } else if (s.reload_guidance && typeof s.reload_guidance === "object" &&
                    s.reload_guidance.requires_manual_recent_files === true && s.reload_guidance.guidance) {
           shownSteps = [String(s.reload_guidance.guidance)];
@@ -774,9 +858,17 @@
     if (btnSave) {
       btnSave.hidden = !isDirty;
       btnSave.disabled = busy || !isDirty || offline;
-      text(btnSave, "Save in FL Now");
-      btnSave.setAttribute("aria-label", "Save " + (projName || "project") + " in FL Studio now");
-      btnSave.title = offline ? "FL Studio bridge offline" : "Save the project in FL Studio now";
+      var saveLabel = isDiverged ? "Save in FL (Overwrites Disk)" : "Save in FL Now";
+      text(btnSave, saveLabel);
+      btnSave.setAttribute(
+        "aria-label",
+        isDiverged
+          ? ("Warning: Save " + (projName || "project") + " in FL Studio and overwrite newer disk revision")
+          : ("Save " + (projName || "project") + " in FL Studio now")
+      );
+      btnSave.title = offline
+        ? "FL Studio bridge offline"
+        : (isDiverged ? "Warning: overwrites the newer disk revision with your unsaved FL edits" : "Save the project in FL Studio now");
     }
     btnReload.hidden = !isAhead;
     btnAck.hidden = !isAhead;
@@ -791,9 +883,16 @@
 
   function renderVersions() {
     var list = $("versions");
+    var versions = Array.isArray(state.versions) ? state.versions : [];
+    var sig = safeSig({
+      v: versions,
+      b: !!busy,
+      a: armedKey && armedKey.indexOf("rollback:") === 0 ? armedKey : null
+    });
+    if (sig !== null && sig === sectionSigs.versions) return;
+    sectionSigs.versions = sig;
     var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.rollbackKey;
     list.replaceChildren();
-    var versions = Array.isArray(state.versions) ? state.versions : [];
     if (!versions.length) { list.appendChild(make("li", "empty", "No snapshots in .flmcp/versions yet.")); return; }
     versions.forEach(function (v) {
       if (!v || typeof v !== "object") return;
@@ -878,9 +977,12 @@
   // Read-only summary of the last Diff reply, built from text nodes only.
   function renderDiff() {
     var root = $("diff-view");
+    var d = diffState && typeof diffState === "object" ? diffState : null;
+    var sig = safeSig(d);
+    if (sig !== null && sig === sectionSigs.diff) return;
+    sectionSigs.diff = sig;
     root.replaceChildren();
-    var d = diffState;
-    if (!d || typeof d !== "object") { root.hidden = true; return; }
+    if (!d) { root.hidden = true; return; }
     root.hidden = false;
     var head = make("div", "dhead");
     head.appendChild(make("span", "dhead-title", shown(d.version_a) + " → " + shown(d.version_b)));
@@ -1162,8 +1264,11 @@
 
   function renderEnergy() {
     var root = $("energy");
-    root.replaceChildren();
     var e = state.energy || {};
+    var sig = safeSig(e);
+    if (sig !== null && sig === sectionSigs.energy) return;
+    sectionSigs.energy = sig;
+    root.replaceChildren();
     var cur = (Array.isArray(e.current) ? e.current : []).filter(function (p) { return p && num(p.bar) != null && num(p.lufs) != null; });
     var ref = (Array.isArray(e.reference) ? e.reference : []).filter(function (p) { return p && num(p.bar) != null && num(p.lufs) != null; });
     var sections = Array.isArray(e.sections) ? e.sections : [];
@@ -1237,8 +1342,11 @@
 
   function renderJournal() {
     var list = $("journal");
-    list.replaceChildren();
     var items = Array.isArray(state.journal) ? state.journal.slice(0, 50) : [];
+    var sig = safeSig(items);
+    if (sig !== null && sig === sectionSigs.journal) return;
+    sectionSigs.journal = sig;
+    list.replaceChildren();
     if (!items.length) { list.appendChild(make("li", "empty", "No actions recorded.")); return; }
     items.forEach(function (j) {
       if (!j || typeof j !== "object") return;
@@ -1708,11 +1816,18 @@
   }
   function renderTakes() {
     var list = $("takes");
-    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.takeKey;
-    list.replaceChildren();
     var takes = (Array.isArray(state.takes) ? state.takes : []).filter(function (t) {
       return t && typeof t === "object" && t.take_id != null && t.take_id !== "";
     });
+    var sig = safeSig({
+      t: takes.slice(0, 48),
+      b: !!busy,
+      a: armedKey && armedKey.indexOf("discard:") === 0 ? armedKey : null
+    });
+    if (sig !== null && sig === sectionSigs.takes) return;
+    sectionSigs.takes = sig;
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.takeKey;
+    list.replaceChildren();
     $("takes-panel").hidden = !takes.length;
     var live = {};
     takes.slice(0, 48).forEach(function (t) {
@@ -1786,10 +1901,13 @@
   }
   function renderJobs() {
     var list = $("jobs");
-    list.replaceChildren();
     var jobs = (Array.isArray(state.jobs) ? state.jobs : []).filter(function (j) {
       return j && typeof j === "object" && j.job_id != null && j.job_id !== "";
     });
+    var sig = safeSig({ j: jobs.slice(0, 12), b: !!busy });
+    if (sig !== null && sig === sectionSigs.jobs) return;
+    sectionSigs.jobs = sig;
+    list.replaceChildren();
     $("jobs-panel").hidden = !jobs.length;
     jobs.slice(0, 12).forEach(function (j) {
       var id = String(j.job_id);
@@ -1903,7 +2021,7 @@
     if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === " " || event.code === "Space")) {
       var spTarget = event.target;
       var spTag = spTarget && typeof spTarget.tagName === "string" ? spTarget.tagName.toUpperCase() : "";
-      if (isTypingTarget(spTarget) || spTag === "BUTTON" || spTag === "A") return;
+      if (isTypingTarget(spTarget) || spTag === "BUTTON" || spTag === "A" || spTag === "AUDIO" || spTag === "VIDEO") return;
       if (busy || isBridgeOffline()) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
       callTool("transport_play", {}, "Play");
@@ -1945,7 +2063,33 @@
     ["pause", "ended"].forEach(function (ev) { el.addEventListener(ev, renderAB); });
   });
   var waveCanvas = $("ab-waveform");
+  if (waveCanvas) {
+    waveCanvas.tabIndex = 0;
+    if (typeof waveCanvas.setAttribute === "function") {
+      waveCanvas.setAttribute("tabindex", "0");
+    }
+  }
   if (waveCanvas && typeof waveCanvas.addEventListener === "function") {
+    waveCanvas.addEventListener("keydown", function (event) {
+      if (!event || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+      var side = isPlaying(abEl("a")) ? "a" : isPlaying(abEl("b")) ? "b" : (abLast || (abUri("a") ? "a" : abUri("b") ? "b" : null));
+      if (!side) return;
+      var targetEl = abEl(side);
+      var ab = abState();
+      var dur = num(targetEl && targetEl.duration);
+      if (dur == null || dur <= 0) {
+        dur = side === "a" ? num(ab.before_seconds) : num(ab.after_seconds);
+      }
+      if (dur == null || dur <= 0) return;
+      var cur = num(targetEl && targetEl.currentTime);
+      if (cur == null) cur = 0;
+      var delta = event.key === "ArrowRight" ? 2 : -2;
+      var nextPos = Math.max(0, Math.min(dur, cur + delta));
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      abLast = side;
+      seek(targetEl, nextPos);
+      renderABWaveform();
+    });
     waveCanvas.addEventListener("click", function (event) {
       var side = isPlaying(abEl("a")) ? "a" : isPlaying(abEl("b")) ? "b" : (abLast || (abUri("a") ? "a" : abUri("b") ? "b" : null));
       if (!side) return;
@@ -2075,8 +2219,7 @@
     if (typeof window.addEventListener === "function") {
       window.addEventListener("beforeunload", function () {
         closed = true;
-        closeSse();
-        stopStandalonePolling();
+        teardownConsole();
       });
     }
     var ES = typeof window.EventSource === "function"
@@ -2174,6 +2317,16 @@
           markSseHealthy();
         }
       };
+      var onMeters = function (ev) {
+        if (closed || sseAuthRejected || sseSource !== es) return;
+        var raw = ev && ev.data;
+        if (typeof raw !== "string" || !raw) return;
+        var parsed = null;
+        try { parsed = JSON.parse(raw); } catch (e) { return; }
+        if (applyMetersDelta(parsed)) {
+          markSseHealthy();
+        }
+      };
       var onError = function (ev) {
         if (closed || sseSource !== es) return;
         clearTimeout(sseStableTimer);
@@ -2203,6 +2356,7 @@
       if (typeof es.addEventListener === "function") {
         es.addEventListener("open", onOpen);
         es.addEventListener("state", onState);
+        es.addEventListener("meters", onMeters);
         es.addEventListener("message", onState);
         es.addEventListener("error", onError);
       } else {
@@ -2220,9 +2374,10 @@
     startStandaloneRealtime(standaloneApi);
   } else {
     if (typeof ResizeObserver === "function") {
-      new ResizeObserver(function () {
+      resizeObserver = new ResizeObserver(function () {
         notify("ui/notifications/size-changed", { height: Math.ceil(document.documentElement.scrollHeight) });
-      }).observe(document.body);
+      });
+      resizeObserver.observe(document.body);
     }
     request("ui/initialize", {
       protocolVersion: PROTOCOL,

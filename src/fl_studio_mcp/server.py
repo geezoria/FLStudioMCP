@@ -63,6 +63,7 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "audio_extract_groove",
     "audio_extract_structure",
     "audio_musical_critique",
+    "voice_transcribe_file",
     # Local Patch Mine SQLite / preset disk indexing & search
     "plugin_patch_mine_index",
     "plugin_patch_mine_search",

@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -83,7 +84,7 @@ def _fl_registry_roots() -> list[str]:
         return []
     import winreg
 
-    roots = []
+    names: list[str] = []
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Image-Line") as key:
             i = 0
@@ -93,12 +94,12 @@ def _fl_registry_roots() -> list[str]:
                 except OSError:
                     break
                 i += 1
-                m = re.fullmatch(r"FL Studio (\d+)", name)
-                if m:
-                    roots.append((int(m.group(1)), "Software\\Image-Line\\" + name))
+                if re.fullmatch(r"FL Studio \d+", name):
+                    names.append(name)
     except OSError:
         return []
-    return [r for _, r in sorted(roots, reverse=True)]
+    names.sort(key=paths.fl_version_sort_key, reverse=True)
+    return ["Software\\Image-Line\\" + name for name in names]
 
 
 def fl_midi_inputs() -> list[dict[str, Any]]:
@@ -463,7 +464,7 @@ def write_client_config(client: Client, command: str, args: list[str]) -> str:
         return update(client.path, command, args)
     data: dict[str, Any] = {}
     if client.path.exists():
-        raw = client.path.read_text("utf-8").strip()
+        raw = client.path.read_text("utf-8-sig").strip()
         if raw:
             try:
                 parsed = json.loads(raw)
@@ -493,7 +494,7 @@ def remove_client_config(client: Client) -> str | None:
         from .codex_config import update
         return update(client.path, None, [])
     try:
-        data = json.loads(client.path.read_text("utf-8"))
+        data = json.loads(client.path.read_text("utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
@@ -521,10 +522,57 @@ def register_claude_code(command: str, args: list[str]) -> str:
     return f"Claude Code: failed ({(res.stderr or res.stdout).strip()[:200]})"
 
 
+_WIN_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./\\:+-]+$")
+
+
+def _ensure_safe_console_streams() -> None:
+    """Configure stdout/stderr error handling so cp1252 consoles never raise UnicodeEncodeError."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="backslashreplace")
+            except (ValueError, OSError, AttributeError):
+                log.debug("Could not reconfigure %s encoding error handler", stream_name, exc_info=True)
+
+
+def _quote_shell_arg(arg: str, *, platform: str | None = None) -> str:
+    """Shell-quote one argument for copy-paste in `flmcp config` snippets."""
+    plat = sys.platform if platform is None else platform
+    if plat == "win32":
+        if arg and _WIN_SAFE_ARG_RE.fullmatch(arg):
+            return arg
+        out: list[str] = ['"']
+        bs_count = 0
+        for ch in arg:
+            if ch == "\\":
+                bs_count += 1
+            elif ch == '"':
+                out.append("\\" * (bs_count * 2 + 1))
+                out.append('"')
+                bs_count = 0
+            else:
+                if bs_count:
+                    out.append("\\" * bs_count)
+                    bs_count = 0
+                out.append(ch)
+        if bs_count:
+            out.append("\\" * (bs_count * 2))
+        out.append('"')
+        return "".join(out)
+    return shlex.quote(arg)
+
+
 def config_snippets(command: str, args: list[str]) -> str:
-    generic = json.dumps({"mcpServers": {SERVER_NAME: {"command": command, "args": args}}}, indent=2)
-    codex = f'[mcp_servers.{SERVER_NAME}]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}'
-    claude = " ".join(["claude mcp add --scope user", SERVER_NAME, "--", command, *args])
+    generic = json.dumps({"mcpServers": {SERVER_NAME: {"command": command, "args": args}}},
+                         indent=2, ensure_ascii=False)
+    codex = (
+        f"[mcp_servers.{SERVER_NAME}]\n"
+        f"command = {json.dumps(command, ensure_ascii=False)}\n"
+        f"args = {json.dumps(args, ensure_ascii=False)}"
+    )
+    quoted_parts = [_quote_shell_arg(part) for part in (command, *args)]
+    claude = " ".join(["claude mcp add --scope user", SERVER_NAME, "--", *quoted_parts])
     return (f"# Claude Desktop / Cursor / Windsurf / most clients\n{generic}\n\n"
             f"# Claude Code\n{claude}\n\n# Codex (~/.codex/config.toml)\n{codex}\n")
 
@@ -559,6 +607,7 @@ def install_fl_files() -> list[str]:
 
 
 def cmd_install(a: argparse.Namespace) -> int:
+    _ensure_safe_console_streams()
     print(f"fLMCP {__version__} - installing\n")
     settings = paths.settings_dir()
     if not os.environ.get("FLMCP_BRIDGE_DIR") and not settings.is_dir():
@@ -635,14 +684,17 @@ def cmd_install(a: argparse.Namespace) -> int:
             _warn(f"factory Patch Mine bootstrap failed: {err}")
 
     print("\nNext steps")
+    display_port = mac_target_port if sys.platform == "darwin" else a.port
     print("  1. Start (or restart) FL Studio. If `flmcp doctor` says the bridge is offline, close FL")
     print("     and re-run this install, or set it by hand: Options > MIDI Settings > Input: select")
-    print(f"     '{a.port}' (or any MIDI input), Controller type = 'fLMCP Bridge', Enable.")
-    mac_port = mac_target_port if sys.platform == "darwin" else DEFAULT_MIDI_PORT
-    print(f"  2. On macOS start your AI app/server and enable the '{mac_port}' MIDI input in FL.")
-    print("     For a persistent MIDI port, you can optionally use an IAC bus.")
-    print("     Run Tools > Scripts > ComposeWithLLM once in the piano roll for Cmd+Opt+Y.")
-    print("  3. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
+    print(f"     '{display_port}' (or any MIDI input), Controller type = 'fLMCP Bridge', Enable.")
+    if sys.platform == "darwin":
+        print(f"  2. Start your AI app/server and enable the '{mac_target_port}' MIDI input in FL.")
+        print("     For a persistent MIDI port, you can optionally use an IAC Driver bus.")
+        print("     Run Tools > Scripts > ComposeWithLLM once in the piano roll for Cmd+Opt+Y.")
+        print("  3. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
+    else:
+        print("  2. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
     return 0
 
 
@@ -721,14 +773,20 @@ def patch_mine_status() -> dict[str, Any]:
 
 
 def journal_status() -> dict[str, Any]:
-    """Whether the server will persist its Action Journal, mirroring `server._make_journal`."""
+    """Whether `flmcp` (`server.main`) will persist its Action Journal.
+
+    `server.main()` enables durable state (`FLMCP_PERSIST_STATE=1`) by default when
+    unset, so the Action Journal persists under `state_dir()/action_journal.json`
+    unless `FLMCP_PERSIST_STATE` or `FLMCP_JOURNAL_PERSIST` is explicitly disabled
+    (`0`/`false`/`no`/`off`).
+    """
     from . import action_journal, state_store
 
     raw_persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower()
     explicit = (os.environ.get("FLMCP_JOURNAL_PATH") or "").strip()
     jp_disabled = raw_persist in _FALSY
     jp_enabled = raw_persist in _TRUTHY
-    state_persist = state_store.env_requests_persistence()
+    state_persist = state_store.is_persistence_enabled()
 
     if jp_disabled and not explicit:
         return {"persistent": False, "path": None}
@@ -802,8 +860,8 @@ def installed_fl_version() -> tuple[int, int, int] | None:
 
 
 def _doctor_v1_features() -> None:
-    """Informational v1.0 feature checks. Read-only; never counted as problems."""
-    print("\nv1.0 features")
+    """Informational feature and optional-extra checks. Read-only; never counted as problems."""
+    print("\nFeatures & optional extras")
     version = installed_fl_version()
     if version and version > (0, 0, 0):
         detected = ".".join(map(str, version))
@@ -857,8 +915,9 @@ def _doctor_v1_features() -> None:
         if js["persistent"]:
             _ok(f"Action Journal persists across restarts: {js['path']}")
         else:
-            _info("Action Journal is in memory (default). Set FLMCP_JOURNAL_PERSIST=1 or "
-                  "FLMCP_JOURNAL_PATH to keep rollback history across server restarts")
+            _info("Action Journal is in memory (persistence disabled via FLMCP_PERSIST_STATE / "
+                  "FLMCP_JOURNAL_PERSIST). Unset them or set FLMCP_JOURNAL_PATH to keep rollback "
+                  "history across server restarts")
 
 
 _SELF_TEST_TAGS = {
@@ -897,13 +956,7 @@ def _run_doctor_self_test(*, test_audio_loopback: bool = False) -> int:
 
 
 def cmd_doctor(a: argparse.Namespace) -> int:
-    # A redirected stdout may be cp1252: never let a Unicode path raise UnicodeEncodeError.
-    stdout = getattr(sys, "stdout", None)
-    if hasattr(stdout, "reconfigure"):
-        try:
-            stdout.reconfigure(errors="backslashreplace")
-        except (ValueError, OSError):
-            log.debug("Could not reconfigure stdout encoding error handler", exc_info=True)
+    _ensure_safe_console_streams()
     problems = 0
     virtual_source = False
     running = None
@@ -1136,12 +1189,14 @@ def _read_heartbeat(path: Path) -> dict[str, Any]:
 
 
 def cmd_config(a: argparse.Namespace) -> int:
+    _ensure_safe_console_streams()
     command, args = server_command(a.command)
     print(config_snippets(command, args))
     return 0
 
 
 def cmd_uninstall(a: argparse.Namespace) -> int:
+    _ensure_safe_console_streams()
     for p in (paths.bridge_dir() / BRIDGE_SCRIPT, paths.piano_roll_dir() / PIANO_ROLL_SCRIPT):
         if p.exists():
             p.unlink()
@@ -1314,6 +1369,7 @@ def _add_serve_flags(target: argparse.ArgumentParser, *, suppress_defaults: bool
 
 
 def main(argv: list[str] | None = None) -> int | None:
+    _ensure_safe_console_streams()
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         from .server import main as serve

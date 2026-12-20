@@ -542,7 +542,7 @@ def register(tools: ToolRegistrar) -> None:
         ],
         notes: Annotated[
             list[dict[str, Any]],
-            Field(description="Notes: {midi 0..127, position via position_ticks | time_bars/start_bar (0-based bars) | time (quarter notes), length via length_ticks | duration_bars/length_bars | duration (quarter notes, default 1), optional velocity 0..1, pan -1..1, color 0..15}."),
+            Field(description="Notes: {midi 0..127, position via position_ticks | time_bars/start_bar (0-based bars) | time (quarter notes) | start_sec (seconds via `bpm`), length via length_ticks | duration_bars/length_bars | duration (quarter notes, default 1) | duration_sec (seconds via `bpm`), optional velocity 0..1, pan -1..1, color 0..15}."),
         ],
         ppq: Annotated[
             int,
@@ -556,6 +556,10 @@ def register(tools: ToolRegistrar) -> None:
             int,
             Field(description="Default 0-based channel number stored in each note record when a note has no `channel` key (default 0)."),
         ] = 0,
+        bpm: Annotated[
+            float,
+            Field(description="Tempo in BPM used when notes specify `start_sec`/`duration_sec` instead of ticks/bars/quarter notes (default 120.0)."),
+        ] = 120.0,
         overwrite: Annotated[
             bool,
             Field(description="If True (default), replace an existing `.fsc` at `output_path`."),
@@ -571,7 +575,7 @@ def register(tools: ToolRegistrar) -> None:
 
         path_guard.guard_path(output_path, mode="write", purpose="FL score export", allow_missing=True)
         return fsc_scores.write_fsc(
-            output_path, notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel, overwrite=overwrite,
+            output_path, notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel, bpm=bpm, overwrite=overwrite,
         )
 
     @tools.read("Read FL Score (.fsc)")
@@ -612,7 +616,8 @@ def register(tools: ToolRegistrar) -> None:
         Returns template IDs, categories, descriptions, parameter schemas (defaults, min/max,
         choices), and entrypoints (`createDialog`, `apply`, `onTriggerVoice`, `onTick`) so you
         can generate and simulate scripts with `fl_script_generate` and safely install validated
-        `.pyscript` files with `fl_script_install`. Runs completely offline without FL Studio.
+        binary .fst presets (VFX) or .pyscript files (Piano Roll) with `fl_script_install`. Runs
+        completely offline without FL Studio.
         """
         from .. import fl_script_studio
 

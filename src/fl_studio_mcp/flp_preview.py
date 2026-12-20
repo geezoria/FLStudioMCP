@@ -40,8 +40,10 @@ import math
 import operator
 import os
 import re
+import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -83,6 +85,10 @@ _MIN_TEMPO_BPM = 10.0
 _MAX_TEMPO_BPM = 999.0
 _DEFAULT_TEMPO_BPM = 130.0
 _AUTO_BLOCK_SIZE = 128
+_STREAM_CHUNK_SECONDS = 16.0
+_LIMITER_HALO_SAMPLES = 128
+_TEMPO_PARAM_ID = (0x4000 << 16) | 0x0005
+_WAVPACK_TIMEOUT_SEC = 5.0
 _SILENCE_DBFS = -120.0
 _SILENCE_RMS_THRESH_DBFS = -85.0
 _SOFT_CLIP_CEILING_DBFS = -1.0
@@ -1269,7 +1275,14 @@ def inspect_flp_render_graph(
     beats_per_bar = float(time_sig["numerator"]) * 4.0 / float(time_sig["denominator"])
     if not math.isfinite(beats_per_bar) or beats_per_bar <= 0:
         beats_per_bar = 4.0
-    ticks_per_bar = float(ppq) * beats_per_bar
+    # FL Studio binary clock law: when header time-sig mode is active (ev 35 == 1) and
+    # denominator (ev 18) != 4, 1 quarter note = ppq * (ev_18 / 4) ticks. When header ev 18 == 4
+    # (even with bar-0 time-sig markers) or legacy ev 35 != 1, 1 quarter note = ppq ticks.
+    if ts_mode == 1 and ts_den is not None and ts_den > 0 and ts_den != 4:
+        ticks_per_quarter = float(ppq) * (float(ts_den) / 4.0)
+    else:
+        ticks_per_quarter = float(ppq)
+    ticks_per_bar = ticks_per_quarter * beats_per_bar
 
     # Finalize channels (kinds, roles, decoded automation envelopes).
     channels_by_index: dict[int, dict[str, Any]] = {}
@@ -1447,20 +1460,32 @@ def inspect_flp_render_graph(
             enriched["channel_name"] = None
         automation_links.append(enriched)
 
-    # Compute total song length in ticks & seconds from placements.
+    # Compute total song length in ticks & seconds from placements (honoring clock scaling + ev 227 tempo map).
     max_tick = max(
         (int(c["position_ticks"]) + int(c["length_ticks"]) for c in placements),
         default=0,
     )
-    sec_per_tick = 60.0 / (tempo * float(ppq))
-    song_duration_sec = max_tick * sec_per_tick
+    tempo_map = _build_tempo_map(
+        base_tempo=float(tempo),
+        ticks_per_quarter=float(ticks_per_quarter),
+        ticks_per_bar=float(ticks_per_bar),
+        channels=channels_list,
+        placements=placements,
+        automation_links=automation_links,
+        max_tick=int(max_tick),
+    )
+    song_duration_sec = tempo_map.tick_to_sec(max_tick)
 
     return {
         "ok": True,
         "flp_path": str(guarded),
         "fl_version": version_str,
         "ppq": int(ppq),
+        "ticks_per_quarter": float(ticks_per_quarter),
+        "header_ts_mode": ts_mode,
+        "header_ts_den": ts_den,
         "tempo": float(tempo),
+        "has_tempo_automation": bool(tempo_map.is_dynamic),
         "time_signature": time_sig,
         "beats_per_bar": beats_per_bar,
         "title": title,
@@ -1500,6 +1525,142 @@ def _flush_subnormals(arr: Any) -> Any:
 
     arr[np.abs(arr) < 1e-30] = 0.0
     return arr
+
+
+class _WavPackUnavailableError(ValueError):
+    """Raised when a ``.wv`` (WavPack) sample cannot be decoded by soundfile, ffmpeg, or wvunpack."""
+
+
+def _read_wav_pcm_capped(path: Path, max_sample_sec: float) -> tuple[Any, int]:
+    """Read a standard RIFF WAV file via soundfile or stdlib wave with explicit frame cap."""
+    import numpy as np
+
+    try:
+        import soundfile as sf
+
+        with sf.SoundFile(str(path), "r") as fh:
+            orig_sr = _validate_source_sample_rate(int(fh.samplerate))
+            if fh.channels < 1 or fh.channels > _MAX_SAMPLE_CHANNELS:
+                raise ValueError(f"Unsupported audio channel count: {fh.channels}")
+            max_frames = max(1, int(orig_sr * max_sample_sec))
+            total_frames = int(fh.frames)
+            frames_to_read = min(total_frames, max_frames) if total_frames > 0 else max_frames
+            return fh.read(frames=frames_to_read, dtype="float32", always_2d=True), orig_sr
+    except Exception:
+        pass
+
+    with wave.open(str(path), "rb") as wf:
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        orig_sr = _validate_source_sample_rate(int(wf.getframerate()))
+        if ch < 1 or ch > _MAX_SAMPLE_CHANNELS:
+            raise ValueError(f"Unsupported WAV channel count: {ch}")
+        total_frames = int(wf.getnframes())
+        max_frames = max(1, int(orig_sr * max_sample_sec))
+        frames_to_read = min(total_frames, max_frames) if total_frames >= 0 else max_frames
+        raw = wf.readframes(frames_to_read)
+    if sw == 2:
+        pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sw == 1:
+        pcm = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sw == 4:
+        pcm = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    elif sw == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        vals = (b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16))
+        vals = np.where(vals & 0x800000, vals - 0x1000000, vals)
+        pcm = vals.astype(np.float32) / 8388608.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sw}")
+    return pcm.reshape(-1, ch), orig_sr
+
+
+def _decode_wavpack_fallback(path: Path, eff_max_sec: float) -> tuple[Any, int]:
+    """Decode a ``.wv`` (WavPack) file via ``ffmpeg`` or ``wvunpack`` on PATH (safe static argv)."""
+    guarded = path_guard.guard_path(path, mode="read", purpose="WavPack sample audio", allow_missing=False)
+    if guarded.suffix.lower() != ".wv" or not guarded.is_file():
+        raise ValueError(f"Expected an existing .wv file: {guarded}")
+    if guarded.stat().st_size > MAX_SAMPLE_FILE_BYTES:
+        raise ValueError(f"WavPack file exceeds {MAX_SAMPLE_FILE_BYTES // (1024 * 1024)} MiB limit: {guarded.name}")
+
+    resolved_in = str(guarded.resolve())
+    ffmpeg_exe = shutil.which("ffmpeg")
+    wvunpack_exe = shutil.which("wvunpack")
+    if not ffmpeg_exe and not wvunpack_exe:
+        raise _WavPackUnavailableError(
+            "WavPack (.wv) decoding failed: soundfile cannot decode .wv and neither "
+            "'ffmpeg' nor 'wvunpack' was found on PATH. Install ffmpeg or wvunpack to preview .wv samples."
+        )
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    errors: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="flmcp_wv_") as tmp_dir:
+        tmp_wav = Path(tmp_dir) / "decoded.wav"
+        attempts: list[tuple[str, list[str]]] = []
+        if ffmpeg_exe:
+            attempts.append((
+                "ffmpeg",
+                [
+                    ffmpeg_exe,
+                    "-nostdin",
+                    "-v", "error",
+                    "-y",
+                    "-i", resolved_in,
+                    "-t", f"{eff_max_sec:.3f}",
+                    "-f", "wav",
+                    "-acodec", "pcm_s16le",
+                    str(tmp_wav),
+                ],
+            ))
+        if wvunpack_exe:
+            attempts.append((
+                "wvunpack",
+                [
+                    wvunpack_exe,
+                    "-q",
+                    "-y",
+                    resolved_in,
+                    "-o", str(tmp_wav),
+                ],
+            ))
+
+        for tool_name, cmd in attempts:
+            if tmp_wav.exists():
+                try:
+                    tmp_wav.unlink()
+                except OSError:
+                    pass
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=_WAVPACK_TIMEOUT_SEC,
+                    creationflags=creationflags,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{tool_name}: {exc}")
+                continue
+            if proc.returncode != 0 or not tmp_wav.is_file() or tmp_wav.stat().st_size == 0:
+                stderr_snip = (proc.stderr or b"").decode("utf-8", "replace").strip()[:160]
+                errors.append(f"{tool_name} rc={proc.returncode}" + (f" ({stderr_snip})" if stderr_snip else ""))
+                continue
+            if tmp_wav.stat().st_size > MAX_SAMPLE_FILE_BYTES * 4:
+                errors.append(f"{tool_name}: decoded WAV exceeds safety size cap")
+                continue
+            try:
+                return _read_wav_pcm_capped(tmp_wav, eff_max_sec)
+            except Exception as exc:
+                errors.append(f"{tool_name} read: {exc}")
+
+    detail = "; ".join(errors) if errors else "no decoder succeeded"
+    raise _WavPackUnavailableError(
+        f"WavPack (.wv) decoding failed for '{guarded.name}' ({detail}). "
+        "Ensure ffmpeg or wvunpack can decode this .wv file."
+    )
 
 
 def _load_stereo_sample(
@@ -1586,6 +1747,10 @@ def _load_stereo_sample(
             raise ValueError(f"Unsupported WAV sample width: {sw}")
         arr = pcm.reshape(-1, ch)
 
+    # 4. WavPack (.wv) fallback via ffmpeg or wvunpack when soundfile lacks WavPack support.
+    if arr is None and path.suffix.lower() == ".wv":
+        arr, orig_sr = _decode_wavpack_fallback(path, eff_max_sec)
+
     if arr is None or arr.size == 0:
         raise ValueError(f"Unable to decode audio sample: {path}")
 
@@ -1636,7 +1801,14 @@ def _resample_stereo(arr: Any, src_sr: int, dst_sr: int) -> Any:
     return out_lin
 
 
-def _apply_lowpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size: int) -> Any:
+def _apply_lowpass_sweep(
+    stereo: Any,
+    cutoff_blocks_hz: Any,
+    sr: int,
+    block_size: int,
+    *,
+    state: dict[str, Any] | None = None,
+) -> Any:
     """Apply a click-free 2-pole (12 dB/oct) lowpass filter with per-block cutoff frequency."""
     import numpy as np
 
@@ -1653,18 +1825,22 @@ def _apply_lowpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size
     n_stages = 2
     if signal is not None:
         # Track previous stage outputs directly; SciPy DF2T lfilter([1-a], [1, -a]) expects zi = a * y_prev.
-        y_prev = [np.zeros((1, 2), dtype=np.float64) for _ in range(n_stages)]
-        x64 = stereo.astype(np.float64, copy=False)
+        if state is not None and "y_prev" in state:
+            y_prev = state["y_prev"]
+        else:
+            y_prev = [np.zeros((1, 2), dtype=np.float64) for _ in range(n_stages)]
+            if state is not None:
+                state["y_prev"] = y_prev
         for bi, start in enumerate(range(0, n, block_size)):
             end = min(n, start + block_size)
             fc = float(cutoff_blocks_hz[min(bi, len(cutoff_blocks_hz) - 1)])
             fc = max(30.0, min(nyq_cap, fc))
-            seg = x64[start:end]
+            seg = stereo[start:end].astype(np.float64)
             if fc >= nyq_cap * 0.96:
                 for st in range(n_stages):
                     y_prev[st][:] = seg[-1:]
                     _flush_subnormals(y_prev[st])
-                out[start:end] = seg.astype(np.float32)
+                out[start:end] = stereo[start:end]
                 continue
             a = math.exp(-2.0 * math.pi * fc / sr)
             b = [1.0 - a]
@@ -1679,8 +1855,13 @@ def _apply_lowpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size
         _flush_subnormals(out)
         return out
 
-    # Pure-numpy 4-pole fallback if scipy is absent.
-    y_prev_np = [np.zeros(2, dtype=np.float64) for _ in range(n_stages)]
+    # Pure-numpy 2-pole fallback if scipy is absent.
+    if state is not None and "y_prev_np" in state:
+        y_prev_np = state["y_prev_np"]
+    else:
+        y_prev_np = [np.zeros(2, dtype=np.float64) for _ in range(n_stages)]
+        if state is not None:
+            state["y_prev_np"] = y_prev_np
     for bi, start in enumerate(range(0, n, block_size)):
         end = min(n, start + block_size)
         fc = max(30.0, min(nyq_cap, float(cutoff_blocks_hz[min(bi, len(cutoff_blocks_hz) - 1)])))
@@ -1705,7 +1886,14 @@ def _apply_lowpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size
     return out
 
 
-def _apply_highpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size: int) -> Any:
+def _apply_highpass_sweep(
+    stereo: Any,
+    cutoff_blocks_hz: Any,
+    sr: int,
+    block_size: int,
+    *,
+    state: dict[str, Any] | None = None,
+) -> Any:
     """Apply a click-free 4-pole (24 dB/oct) highpass filter with per-block cutoff frequency."""
     import numpy as np
 
@@ -1722,21 +1910,27 @@ def _apply_highpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_siz
     # 4 cascaded 1-pole highpass stages: y[n] = ((1+a)/2)*(x[n] - x[n-1]) + a*y[n-1].
     n_stages = 4
     if signal is not None:
-        x_prev = [np.zeros((1, 2), dtype=np.float64) for _ in range(n_stages)]
-        y_prev = [np.zeros((1, 2), dtype=np.float64) for _ in range(n_stages)]
-        x64 = stereo.astype(np.float64, copy=False)
+        if state is not None and "x_prev" in state and "y_prev" in state:
+            x_prev = state["x_prev"]
+            y_prev = state["y_prev"]
+        else:
+            x_prev = [np.zeros((1, 2), dtype=np.float64) for _ in range(n_stages)]
+            y_prev = [np.zeros((1, 2), dtype=np.float64) for _ in range(n_stages)]
+            if state is not None:
+                state["x_prev"] = x_prev
+                state["y_prev"] = y_prev
         for bi, start in enumerate(range(0, n, block_size)):
             end = min(n, start + block_size)
             fc = float(cutoff_blocks_hz[min(bi, len(cutoff_blocks_hz) - 1)])
             fc = max(10.0, min(nyq_cap, fc))
-            seg = x64[start:end]
+            seg = stereo[start:end].astype(np.float64)
             if fc <= 22.0:
                 for st in range(n_stages):
                     x_prev[st][:] = seg[-1:]
                     y_prev[st][:] = seg[-1:]
                     _flush_subnormals(x_prev[st])
                     _flush_subnormals(y_prev[st])
-                out[start:end] = seg.astype(np.float32)
+                out[start:end] = stereo[start:end]
                 continue
             a = math.exp(-2.0 * math.pi * fc / sr)
             b0 = 0.5 * (1.0 + a)
@@ -1755,8 +1949,15 @@ def _apply_highpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_siz
         return out
 
     # Pure-numpy 4-pole fallback when scipy is absent.
-    x_prev_np = [np.zeros(2, dtype=np.float64) for _ in range(n_stages)]
-    y_prev_np = [np.zeros(2, dtype=np.float64) for _ in range(n_stages)]
+    if state is not None and "x_prev_np" in state and "y_prev_np" in state:
+        x_prev_np = state["x_prev_np"]
+        y_prev_np = state["y_prev_np"]
+    else:
+        x_prev_np = [np.zeros(2, dtype=np.float64) for _ in range(n_stages)]
+        y_prev_np = [np.zeros(2, dtype=np.float64) for _ in range(n_stages)]
+        if state is not None:
+            state["x_prev_np"] = x_prev_np
+            state["y_prev_np"] = y_prev_np
     for bi, start in enumerate(range(0, n, block_size)):
         end = min(n, start + block_size)
         fc = max(10.0, min(nyq_cap, float(cutoff_blocks_hz[min(bi, len(cutoff_blocks_hz) - 1)])))
@@ -2307,12 +2508,259 @@ def _render_sampler_voice(
 
 
 # ---------------------------------------------------------------------------
+# Piecewise Tempo Map (non-/4 binary clock scaling + ev 227 tempo automation)
+# ---------------------------------------------------------------------------
+
+class _TempoMap:
+    """Piecewise-linear invertible tick <-> seconds map honoring FL clock law & ev 227 tempo automation."""
+
+    __slots__ = (
+        "base_tempo",
+        "ticks_per_quarter",
+        "ticks_per_bar",
+        "is_dynamic",
+        "_knot_ticks",
+        "_knot_secs",
+        "_seg_spt",
+        "_tail_spt",
+        "_tail_bpm",
+    )
+
+    def __init__(
+        self,
+        *,
+        base_tempo: float,
+        ticks_per_quarter: float,
+        ticks_per_bar: float,
+        knot_ticks: list[float] | None = None,
+        knot_secs: list[float] | None = None,
+        seg_spt: list[float] | None = None,
+        tail_bpm: float | None = None,
+    ) -> None:
+        self.base_tempo = max(_MIN_TEMPO_BPM, min(_MAX_TEMPO_BPM, float(base_tempo)))
+        self.ticks_per_quarter = max(1e-6, float(ticks_per_quarter))
+        self.ticks_per_bar = max(1e-6, float(ticks_per_bar))
+        eff_tail_bpm = self.base_tempo if tail_bpm is None else max(_MIN_TEMPO_BPM, min(_MAX_TEMPO_BPM, float(tail_bpm)))
+        self._tail_bpm = eff_tail_bpm
+        self._tail_spt = 60.0 / (eff_tail_bpm * self.ticks_per_quarter)
+        if knot_ticks and knot_secs and seg_spt and len(knot_ticks) >= 2:
+            self.is_dynamic = True
+            self._knot_ticks = knot_ticks
+            self._knot_secs = knot_secs
+            self._seg_spt = seg_spt
+        else:
+            self.is_dynamic = False
+            self._knot_ticks = [0.0]
+            self._knot_secs = [0.0]
+            self._seg_spt = []
+
+    @property
+    def base_sec_per_tick(self) -> float:
+        return 60.0 / (self.base_tempo * self.ticks_per_quarter)
+
+    def tick_to_sec(self, tick: float) -> float:
+        t = float(tick)
+        if not self.is_dynamic:
+            return t * self.base_sec_per_tick
+        if t <= 0.0:
+            return t * self.base_sec_per_tick
+        last_t = self._knot_ticks[-1]
+        if t >= last_t:
+            return self._knot_secs[-1] + (t - last_t) * self._tail_spt
+        idx = bisect.bisect_right(self._knot_ticks, t) - 1
+        idx = max(0, min(idx, len(self._seg_spt) - 1))
+        return self._knot_secs[idx] + (t - self._knot_ticks[idx]) * self._seg_spt[idx]
+
+    def sec_to_tick(self, sec: float) -> float:
+        s = float(sec)
+        if not self.is_dynamic:
+            return s / self.base_sec_per_tick
+        if s <= 0.0:
+            return s / self.base_sec_per_tick
+        last_s = self._knot_secs[-1]
+        if s >= last_s:
+            return self._knot_ticks[-1] + (s - last_s) / self._tail_spt
+        idx = bisect.bisect_right(self._knot_secs, s) - 1
+        idx = max(0, min(idx, len(self._seg_spt) - 1))
+        return self._knot_ticks[idx] + (s - self._knot_secs[idx]) / self._seg_spt[idx]
+
+    def bar_to_sec(self, bar_1based: float) -> float:
+        return self.tick_to_sec((float(bar_1based) - 1.0) * self.ticks_per_bar)
+
+    def tempo_at_tick(self, tick: float) -> float:
+        if not self.is_dynamic:
+            return self.base_tempo
+        t = float(tick)
+        if t < 0.0:
+            return self.base_tempo
+        if t >= self._knot_ticks[-1]:
+            return self._tail_bpm
+        idx = bisect.bisect_right(self._knot_ticks, t) - 1
+        idx = max(0, min(idx, len(self._seg_spt) - 1))
+        return 60.0 / (self._seg_spt[idx] * self.ticks_per_quarter)
+
+
+def _tempo_from_auto_value(val: float) -> float:
+    """FL Studio exact tempo automation law (ev 227 item=0x4000, offset=0x0005): bpm = 10 + 512 * v."""
+    v = max(0.0, min(1.0, float(val)))
+    bpm = 10.0 + 512.0 * v
+    return max(_MIN_TEMPO_BPM, min(_MAX_TEMPO_BPM, bpm))
+
+
+def _build_tempo_map(
+    *,
+    base_tempo: float,
+    ticks_per_quarter: float,
+    ticks_per_bar: float,
+    channels: list[dict[str, Any]],
+    placements: list[dict[str, Any]],
+    automation_links: list[dict[str, Any]],
+    max_tick: int,
+) -> _TempoMap:
+    """Compile linked ``ev 227`` tempo automation clips into a piecewise ``_TempoMap``."""
+    channels_by_idx = {int(ch["index"]): ch for ch in channels}
+    clips_by_ch: dict[int, list[dict[str, Any]]] = {}
+    for clip in placements:
+        if clip.get("muted") or clip.get("track_muted"):
+            continue
+        if clip.get("clip_type") == "automation_clip" and "channel" in clip:
+            clips_by_ch.setdefault(int(clip["channel"]), []).append(clip)
+
+    tempo_segs: list[dict[str, Any]] = []
+    for lk in automation_links:
+        if lk.get("source_kind") != "automation_clip":
+            continue
+        is_tempo = lk.get("kind") == "tempo" or int(lk.get("param_id") or 0) == _TEMPO_PARAM_ID
+        if not is_tempo:
+            continue
+        ch_idx = lk.get("channel_index")
+        if ch_idx is None or int(ch_idx) not in channels_by_idx:
+            continue
+        env = channels_by_idx[int(ch_idx)].get("envelope")
+        if not env or not env.get("points"):
+            continue
+        placed = clips_by_ch.get(int(ch_idx)) or []
+        if not placed:
+            continue
+        formula_fn = _compile_fl_formula(lk.get("formula"))
+        for c in placed:
+            st_tick = int(c["position_ticks"])
+            ln_tick = int(c["length_ticks"])
+            if ln_tick <= 0:
+                continue
+            tempo_segs.append({
+                "start_tick": float(st_tick),
+                "end_tick": float(st_tick + ln_tick),
+                "start_offset_beats": float(c.get("start_offset_beats", 0.0)),
+                "points": env["points"],
+                "formula_fn": formula_fn,
+            })
+
+    if not tempo_segs:
+        return _TempoMap(
+            base_tempo=base_tempo,
+            ticks_per_quarter=ticks_per_quarter,
+            ticks_per_bar=ticks_per_bar,
+        )
+
+    tempo_segs.sort(key=lambda s: s["start_tick"])
+
+    def _eval_bpm_at_tick(tk: float) -> float:
+        active_seg: dict[str, Any] | None = None
+        last_ended: dict[str, Any] | None = None
+        for seg in tempo_segs:
+            if seg["start_tick"] > tk:
+                break
+            if tk < seg["end_tick"]:
+                active_seg = seg
+            else:
+                if last_ended is None or seg["end_tick"] >= last_ended["end_tick"]:
+                    last_ended = seg
+        if active_seg is not None:
+            local_beat = (tk - active_seg["start_tick"]) / ticks_per_quarter + active_seg["start_offset_beats"]
+            v = _eval_envelope_at_beat(active_seg["points"], local_beat)
+            if active_seg["formula_fn"] is not None:
+                v = active_seg["formula_fn"](v)
+            return _tempo_from_auto_value(v)
+        if last_ended is not None:
+            end_beat = (last_ended["end_tick"] - last_ended["start_tick"]) / ticks_per_quarter + last_ended["start_offset_beats"]
+            v = _eval_envelope_at_beat(last_ended["points"], end_beat)
+            if last_ended["formula_fn"] is not None:
+                v = last_ended["formula_fn"](v)
+            return _tempo_from_auto_value(v)
+        return base_tempo
+
+    end_horizon = max(float(max_tick), max(s["end_tick"] for s in tempo_segs))
+    raw_knots: set[float] = {0.0, end_horizon}
+    has_osc_curve = False
+    for seg in tempo_segs:
+        raw_knots.add(seg["start_tick"])
+        raw_knots.add(seg["end_tick"])
+        for pt in seg["points"]:
+            if int(pt.get("mode_code", 0)) in (3, 4, 5, 6):
+                has_osc_curve = True
+            pt_tick = seg["start_tick"] + (float(pt["position_beats"]) - seg["start_offset_beats"]) * ticks_per_quarter
+            if seg["start_tick"] < pt_tick < seg["end_tick"]:
+                raw_knots.add(pt_tick)
+
+    base_knots = sorted(k for k in raw_knots if k >= 0.0)
+    knot_ticks: list[float] = [0.0]
+    knot_secs: list[float] = [0.0]
+    seg_spt: list[float] = []
+    cur_sec = 0.0
+
+    for k0, k1 in zip(base_knots, base_knots[1:]):
+        span = k1 - k0
+        if span <= 1e-9:
+            continue
+        eps = min(1e-5, span * 1e-4)
+        b_lo = _eval_bpm_at_tick(k0 + eps)
+        b_mid = _eval_bpm_at_tick(0.5 * (k0 + k1))
+        b_hi = _eval_bpm_at_tick(k1 - eps)
+        if (
+            not has_osc_curve
+            and abs(b_lo - b_hi) < 1e-6
+            and abs(b_lo - b_mid) < 1e-6
+        ):
+            spt = 60.0 / (b_mid * ticks_per_quarter)
+            cur_sec += span * spt
+            knot_ticks.append(k1)
+            knot_secs.append(cur_sec)
+            seg_spt.append(spt)
+        else:
+            n_sub = max(8, min(64, int(math.ceil(span / max(1.0, ticks_per_quarter / 16.0)))))
+            sub_span = span / float(n_sub)
+            for si in range(n_sub):
+                u0 = k0 + si * sub_span
+                u1 = k1 if si == n_sub - 1 else (k0 + (si + 1) * sub_span)
+                b_s = _eval_bpm_at_tick(0.5 * (u0 + u1))
+                spt = 60.0 / (b_s * ticks_per_quarter)
+                cur_sec += (u1 - u0) * spt
+                knot_ticks.append(u1)
+                knot_secs.append(cur_sec)
+                seg_spt.append(spt)
+
+    tail_bpm = _eval_bpm_at_tick(end_horizon + 1e-4)
+    return _TempoMap(
+        base_tempo=base_tempo,
+        ticks_per_quarter=ticks_per_quarter,
+        ticks_per_bar=ticks_per_bar,
+        knot_ticks=knot_ticks,
+        knot_secs=knot_secs,
+        seg_spt=seg_spt,
+        tail_bpm=tail_bpm,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Automation lane compilation & evaluation
 # ---------------------------------------------------------------------------
 
 def _build_automation_lanes(
     graph: dict[str, Any],
     sec_per_tick: float,
+    *,
+    tempo_map: _TempoMap | None = None,
 ) -> dict[tuple[Any, ...], list[dict[str, Any]]]:
     """Group placed automation clips by target key ``(kind, track, channel, slot, dst, param)``."""
     channels_by_idx = {ch["index"]: ch for ch in graph["channels"]}
@@ -2348,11 +2796,19 @@ def _build_automation_lanes(
         formula_fn = _compile_fl_formula(lk.get("formula"))
         ch_name = str(channels_by_idx[ch_idx].get("name") or "")
         for c in placed:
-            start_sec = float(c["position_ticks"]) * sec_per_tick
-            dur_sec = max(1e-6, float(c["length_ticks"]) * sec_per_tick)
+            pos_t = int(c["position_ticks"])
+            len_t = int(c["length_ticks"])
+            if tempo_map is not None:
+                start_sec = tempo_map.tick_to_sec(pos_t)
+                end_sec = max(start_sec + 1e-6, tempo_map.tick_to_sec(pos_t + len_t))
+            else:
+                start_sec = float(pos_t) * sec_per_tick
+                end_sec = start_sec + max(1e-6, float(len_t) * sec_per_tick)
             lanes.setdefault(key, []).append({
                 "start_sec": start_sec,
-                "end_sec": start_sec + dur_sec,
+                "end_sec": end_sec,
+                "start_tick": float(pos_t),
+                "end_tick": float(pos_t + len_t),
                 "start_offset_beats": float(c.get("start_offset_beats", 0.0)),
                 "points": env["points"],
                 "formula_fn": formula_fn,
@@ -2369,8 +2825,11 @@ def _eval_lane_at_time(
     default_val: float,
     t: float,
     tempo: float,
+    *,
+    tempo_map: _TempoMap | None = None,
 ) -> float:
     """Evaluate an automation target lane at a single absolute song timestamp ``t`` (seconds)."""
+    use_tmap = tempo_map is not None and tempo_map.is_dynamic
     bps = tempo / 60.0
     active_seg: dict[str, Any] | None = None
     last_ended: dict[str, Any] | None = None
@@ -2382,11 +2841,25 @@ def _eval_lane_at_time(
         else:
             last_ended = seg
     if active_seg is not None:
-        local_beat = (t - active_seg["start_sec"]) * bps + active_seg["start_offset_beats"]
+        if use_tmap and "start_tick" in active_seg:
+            assert tempo_map is not None
+            local_beat = (
+                (tempo_map.sec_to_tick(t) - active_seg["start_tick"]) / tempo_map.ticks_per_quarter
+                + active_seg["start_offset_beats"]
+            )
+        else:
+            local_beat = (t - active_seg["start_sec"]) * bps + active_seg["start_offset_beats"]
         v = _eval_envelope_at_beat(active_seg["points"], local_beat)
         return active_seg["formula_fn"](v) if active_seg["formula_fn"] is not None else v
     if last_ended is not None:
-        end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps + last_ended["start_offset_beats"]
+        if use_tmap and "start_tick" in last_ended:
+            assert tempo_map is not None
+            end_beat = (
+                (last_ended["end_tick"] - last_ended["start_tick"]) / tempo_map.ticks_per_quarter
+                + last_ended["start_offset_beats"]
+            )
+        else:
+            end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps + last_ended["start_offset_beats"]
         v = _eval_envelope_at_beat(last_ended["points"], end_beat)
         return last_ended["formula_fn"](v) if last_ended["formula_fn"] is not None else v
     return float(default_val)
@@ -2400,6 +2873,8 @@ def _eval_lane_blocks(
     sr: int,
     tempo: float,
     block_size: int = _AUTO_BLOCK_SIZE,
+    *,
+    tempo_map: _TempoMap | None = None,
 ) -> Any:
     """Evaluate an automation target lane at block boundaries (returning ``n_blocks + 1`` values)."""
     import numpy as np
@@ -2409,6 +2884,7 @@ def _eval_lane_blocks(
     vals = np.full(n_blocks + 1, float(default_val), dtype=np.float64)
     if not segments:
         return vals
+    use_tmap = tempo_map is not None and tempo_map.is_dynamic
     bps = tempo / 60.0
     n_seg = len(segments)
     cursor = 0
@@ -2430,13 +2906,27 @@ def _eval_lane_blocks(
             active = still_active
         if active:
             chosen = active[-1]  # later-starting clip wins on overlap (matching FL Studio)
-            local_beat = (t - chosen["start_sec"]) * bps + chosen["start_offset_beats"]
+            if use_tmap and "start_tick" in chosen:
+                assert tempo_map is not None
+                local_beat = (
+                    (tempo_map.sec_to_tick(float(t)) - chosen["start_tick"]) / tempo_map.ticks_per_quarter
+                    + chosen["start_offset_beats"]
+                )
+            else:
+                local_beat = (t - chosen["start_sec"]) * bps + chosen["start_offset_beats"]
             v = _eval_envelope_at_beat(chosen["points"], local_beat)
             if chosen["formula_fn"] is not None:
                 v = chosen["formula_fn"](v)
             vals[bi] = v
         elif last_ended is not None:
-            end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps + last_ended["start_offset_beats"]
+            if use_tmap and "start_tick" in last_ended:
+                assert tempo_map is not None
+                end_beat = (
+                    (last_ended["end_tick"] - last_ended["start_tick"]) / tempo_map.ticks_per_quarter
+                    + last_ended["start_offset_beats"]
+                )
+            else:
+                end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps + last_ended["start_offset_beats"]
             v = _eval_envelope_at_beat(last_ended["points"], end_beat)
             if last_ended["formula_fn"] is not None:
                 v = last_ended["formula_fn"](v)
@@ -2475,7 +2965,7 @@ def _topological_mixer_order(
     edges: dict[int, list[tuple[int, float | None, bool]]],
     warnings_out: list[str],
 ) -> list[int]:
-    """Order mixer tracks so every upstream bus processes before its destination (Master 0 last)."""
+    """Order mixer tracks leaf-to-bus (minimizing peak live bus buffers; Master 0 last)."""
     nodes = set(active_tracks) | {0}
     in_deg: dict[int, int] = {t: 0 for t in nodes}
     adj: dict[int, list[int]] = {t: [] for t in nodes}
@@ -2488,15 +2978,30 @@ def _topological_mixer_order(
             adj[src].append(dst)
             in_deg[dst] += 1
 
-    queue = deque(sorted(t for t in nodes if in_deg[t] == 0 and t != 0))
+    # Prefer ready tracks whose parent bus already has incoming audio or fewest remaining inputs,
+    # so sub-bus subtrees finish & free their buffers before opening another sub-bus.
+    ready: set[int] = {t for t in nodes if in_deg[t] == 0 and t != 0}
+    opened_buses: set[int] = {0}
     order: list[int] = []
-    while queue:
-        u = queue.popleft()
+    while ready:
+        # Score ready tracks: prioritize tracks feeding only Master (0) or already-opened buses
+        # with fewest remaining dependencies so buses retire as quickly as possible.
+        def _priority(t: int) -> tuple[int, int, int]:
+            non_master_dsts = [d for d in adj[t] if d != 0]
+            if not non_master_dsts:
+                return (0, 0, t)
+            already_open = all(d in opened_buses for d in non_master_dsts)
+            min_rem = min(in_deg[d] for d in non_master_dsts)
+            return (0 if already_open else 1, min_rem, t)
+
+        u = min(ready, key=_priority)
+        ready.remove(u)
         order.append(u)
         for v in sorted(adj[u]):
+            opened_buses.add(v)
             in_deg[v] -= 1
             if in_deg[v] == 0 and v != 0:
-                queue.append(v)
+                ready.add(v)
 
     remaining = sorted(t for t in nodes if t != 0 and t not in order)
     if remaining:
@@ -2706,15 +3211,54 @@ def _soft_clip_master(
     return np.clip(out, -target_tp, target_tp).astype(np.float32)
 
 
-def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int, *, overwrite: bool = True) -> None:
-    """Write ``(N, 2)`` float array as 16-bit stereo PCM WAV atomically."""
+def _chunked_sum_sq(stereo: Any, *, step: int = 65536) -> float:
+    """Compute exact float64 sum of squared samples without allocating a full-length float64 copy."""
     import numpy as np
 
+    n = int(stereo.shape[0])
+    total = 0.0
+    for pos in range(0, n, step):
+        seg = stereo[pos : pos + step].astype(np.float64)
+        total += float(np.sum(seg * seg))
+    return total
+
+
+def _chunked_stereo_corr_accum(stereo: Any, *, step: int = 65536) -> tuple[float, float, float]:
+    """Accumulate ``(dot(L, L), dot(R, R), dot(L, R))`` in float64 using bounded scratch memory."""
+    import numpy as np
+
+    n = int(stereo.shape[0])
+    ll = 0.0
+    rr = 0.0
+    lr = 0.0
+    for pos in range(0, n, step):
+        seg = np.nan_to_num(stereo[pos : pos + step].astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        _flush_subnormals(seg)
+        left = seg[:, 0]
+        right = seg[:, 1]
+        ll += float(np.dot(left, left))
+        rr += float(np.dot(right, right))
+        lr += float(np.dot(left, right))
+    return ll, rr, lr
+
+
+def _write_stereo_wav_frames(wf: wave.Wave_write, stereo: Any, *, step: int = 65536) -> None:
+    """Write ``(N, 2)`` float stereo frames as 16-bit PCM into an open ``wave.Wave_write`` in bounded blocks."""
+    import numpy as np
+
+    n = int(stereo.shape[0])
+    for pos in range(0, n, step):
+        seg = stereo[pos : pos + step]
+        clipped = np.clip(np.nan_to_num(seg, nan=0.0, posinf=0.0, neginf=0.0), -1.0, 1.0)
+        interleaved = np.round(clipped * 32767.0).astype("<i2")
+        wf.writeframes(interleaved.tobytes())
+
+
+def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int, *, overwrite: bool = True) -> None:
+    """Write ``(N, 2)`` float array as 16-bit stereo PCM WAV atomically."""
     if not overwrite and path.exists():
         raise FileExistsError(f"output_path already exists: {path}; pass overwrite=True to replace it")
     path.parent.mkdir(parents=True, exist_ok=True)
-    clipped = np.clip(np.nan_to_num(stereo, nan=0.0, posinf=0.0, neginf=0.0), -1.0, 1.0)
-    interleaved = np.round(clipped * 32767.0).astype("<i2")
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.stem}.", suffix=".tmp.wav")
     tmp_path = Path(tmp_name)
     try:
@@ -2723,7 +3267,7 @@ def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int, *, overwrite: boo
             wf.setnchannels(2)
             wf.setsampwidth(2)
             wf.setframerate(int(sr))
-            wf.writeframes(interleaved.tobytes())
+            _write_stereo_wav_frames(wf, stereo)
         if not overwrite and path.exists():
             raise FileExistsError(f"output_path already exists: {path}; pass overwrite=True to replace it")
         os.replace(tmp_path, path)
@@ -2764,22 +3308,17 @@ def _resolve_output_path(
 # Tier 2 optional pedalboard VST3/AU hosting
 # ---------------------------------------------------------------------------
 
-def _apply_optional_pedalboard(
-    stereo: Any,
-    sr: int,
+def _prepare_optional_pedalboard(
     *,
     use_pedalboard: bool,
     vst_plugins: list[str] | None,
     warnings_out: list[str],
-) -> tuple[Any, str]:
-    """Apply Tier 2 ``pedalboard`` VST3/AU chain when requested and available."""
-    import numpy as np
-
+) -> tuple[Any | None, str]:
+    """Build a reusable Tier 2 ``pedalboard.Pedalboard`` instance once per render."""
     want_pb = bool(use_pedalboard) or bool(vst_plugins)
     if not want_pb:
-        return stereo, "dsp"
+        return None, "dsp"
 
-    # Guard every explicit VST path even before checking pedalboard availability.
     guarded_plugins: list[Path] = []
     for raw_plug in vst_plugins or ():
         gp = path_guard.guard_path(raw_plug, mode="read", purpose="VST plugin", allow_missing=False)
@@ -2790,13 +3329,13 @@ def _apply_optional_pedalboard(
             "pedalboard is not installed; falling back to built-in Tier 1 DSP engine. "
             "Install optional VST3/AU hosting with: pip install pedalboard"
         )
-        return stereo, "dsp"
+        return None, "dsp"
 
     try:
         import pedalboard
     except Exception as exc:
         warnings_out.append(f"pedalboard import failed ({exc}); falling back to built-in Tier 1 DSP engine.")
-        return stereo, "dsp"
+        return None, "dsp"
 
     chain: list[Any] = []
     for gp in guarded_plugins:
@@ -2807,23 +3346,63 @@ def _apply_optional_pedalboard(
 
     if not chain:
         if guarded_plugins:
-            return stereo, "dsp"
-        # Transparent mastering safety limiter when use_pedalboard=True without explicit VST paths.
+            return None, "dsp"
         limiter_cls = getattr(pedalboard, "Limiter", None)
         if limiter_cls is not None:
             chain.append(limiter_cls(threshold_db=_SOFT_CLIP_CEILING_DBFS))
 
     if not chain:
-        return stereo, "dsp"
+        return None, "dsp"
 
     try:
-        board = pedalboard.Pedalboard(chain)
-        buf_2n = np.ascontiguousarray(stereo.T, dtype=np.float32)
+        return pedalboard.Pedalboard(chain), "pedalboard"
+    except Exception as exc:
+        warnings_out.append(f"pedalboard initialization failed ({exc}); falling back to Tier 1 DSP output.")
+        return None, "dsp"
+
+
+def _run_pedalboard_chunk(
+    board: Any,
+    stereo: Any,
+    sr: int,
+    *,
+    streaming: bool = False,
+) -> Any:
+    """Process one ``(N, 2)`` float32 stereo chunk through a prepared ``pedalboard.Pedalboard``."""
+    import numpy as np
+
+    buf_2n = np.ascontiguousarray(stereo.T, dtype=np.float32)
+    if streaming:
+        try:
+            processed = board(buf_2n, float(sr), reset=False)
+        except TypeError:
+            processed = board(buf_2n, float(sr))
+    else:
         processed = board(buf_2n, float(sr))
-        out = np.ascontiguousarray(processed.T, dtype=np.float32)
-        if out.shape != stereo.shape:
-            out = out[: stereo.shape[0], :2]
-        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0), "pedalboard"
+    out = np.ascontiguousarray(processed.T, dtype=np.float32)
+    if out.shape != stereo.shape:
+        out = out[: stereo.shape[0], :2]
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _apply_optional_pedalboard(
+    stereo: Any,
+    sr: int,
+    *,
+    use_pedalboard: bool,
+    vst_plugins: list[str] | None,
+    warnings_out: list[str],
+) -> tuple[Any, str]:
+    """Apply Tier 2 ``pedalboard`` VST3/AU chain when requested and available."""
+    board, engine = _prepare_optional_pedalboard(
+        use_pedalboard=use_pedalboard,
+        vst_plugins=vst_plugins,
+        warnings_out=warnings_out,
+    )
+    if board is None:
+        return stereo, "dsp"
+    try:
+        return _run_pedalboard_chunk(board, stereo, sr, streaming=False), engine
     except Exception as exc:
         warnings_out.append(f"pedalboard processing failed ({exc}); falling back to Tier 1 DSP output.")
         return stereo, "dsp"
@@ -2866,12 +3445,14 @@ def _measure_loudness_safe(wav_path: Path) -> dict[str, Any] | None:
 # Main Public Render Entrypoint
 # ---------------------------------------------------------------------------
 
-def _compute_sidechain_envelope_blocks(
+def _compute_sidechain_envelope_blocks_stateful(
     stereo: Any,
     sr: int,
     block_size: int = _AUTO_BLOCK_SIZE,
-) -> Any:
-    """Extract a smoothed block-rate amplitude envelope for lightweight sidechain ducking."""
+    *,
+    init_cur: float = 0.0,
+) -> tuple[Any, float]:
+    """Extract a smoothed block-rate amplitude envelope carrying 1-pole state across chunks."""
     import numpy as np
 
     n = stereo.shape[0]
@@ -2885,13 +3466,23 @@ def _compute_sidechain_envelope_blocks(
     atk_a = math.exp(-blk_dt / 0.003)
     rel_a = math.exp(-blk_dt / 0.060)
     env = np.empty(n_blocks + 1, dtype=np.float64)
-    cur = 0.0
+    cur = float(init_cur)
     for i in range(n_blocks):
         x = float(blk_peak[i])
         coeff = atk_a if x > cur else rel_a
         cur = (1.0 - coeff) * x + coeff * cur
         env[i] = cur
     env[n_blocks] = cur
+    return env, cur
+
+
+def _compute_sidechain_envelope_blocks(
+    stereo: Any,
+    sr: int,
+    block_size: int = _AUTO_BLOCK_SIZE,
+) -> Any:
+    """Extract a smoothed block-rate amplitude envelope for lightweight sidechain ducking."""
+    env, _cur = _compute_sidechain_envelope_blocks_stateful(stereo, sr, block_size=block_size, init_cur=0.0)
     return env
 
 
@@ -2967,12 +3558,22 @@ def render_flp_preview(
     ppq = int(graph["ppq"])
     tempo = float(graph["tempo"])
     beats_per_bar = float(graph["beats_per_bar"])
-    sec_per_tick = 60.0 / (tempo * float(ppq))
-    sec_per_bar = beats_per_bar * 60.0 / tempo
+    ticks_per_quarter = float(graph.get("ticks_per_quarter") or ppq)
+    ticks_per_bar = ticks_per_quarter * beats_per_bar
+    tempo_map = _build_tempo_map(
+        base_tempo=tempo,
+        ticks_per_quarter=ticks_per_quarter,
+        ticks_per_bar=ticks_per_bar,
+        channels=graph["channels"],
+        placements=graph["placements"],
+        automation_links=graph.get("automation_links") or [],
+        max_tick=int(graph.get("song_length_ticks") or 0),
+    )
+    sec_per_tick = tempo_map.base_sec_per_tick
 
-    win_start_sec = (float(start_bar) - 1.0) * sec_per_bar if start_bar is not None else 0.0
+    win_start_sec = tempo_map.bar_to_sec(float(start_bar)) if start_bar is not None else 0.0
     if end_bar is not None:
-        requested_end_sec = (float(end_bar) - 1.0) * sec_per_bar
+        requested_end_sec = tempo_map.bar_to_sec(float(end_bar))
         win_end_sec = min(win_start_sec + max_sec, requested_end_sec)
     elif graph["song_duration_sec"] > 0.0:
         # Include short release tail beyond final clip end, capped by max_seconds.
@@ -2985,10 +3586,14 @@ def render_flp_preview(
     n_samples = max(64, int(round(dur_sec * sample_rate)))
     max_voice_samples = n_samples + sample_rate
 
-    buf_bytes_per_track = n_samples * 2 * 4
-    if buf_bytes_per_track > _MAX_MIXER_BUFFER_BYTES:
+    default_chunk_n = min(
+        n_samples,
+        max(_AUTO_BLOCK_SIZE, (int(round(_STREAM_CHUNK_SECONDS * sample_rate)) // _AUTO_BLOCK_SIZE) * _AUTO_BLOCK_SIZE),
+    )
+    buf_bytes_per_chunk = default_chunk_n * 2 * 4
+    if buf_bytes_per_chunk > _MAX_MIXER_BUFFER_BYTES:
         raise ValueError(
-            f"Requested render buffer ({buf_bytes_per_track // (1024 * 1024)} MiB per track) "
+            f"Requested render buffer ({buf_bytes_per_chunk // (1024 * 1024)} MiB per track) "
             f"exceeds mixer buffer memory limit ({_MAX_MIXER_BUFFER_BYTES // (1024 * 1024)} MiB). "
             "Lower sample_rate or max_seconds."
         )
@@ -2997,7 +3602,7 @@ def render_flp_preview(
     project_dir = guarded_flp.parent
 
     # Compile automation lanes from ev 234 + ev 227/230 + playlist placements.
-    auto_lanes = _build_automation_lanes(graph, sec_per_tick)
+    auto_lanes = _build_automation_lanes(graph, sec_per_tick, tempo_map=tempo_map)
     automation_lanes_active = len(auto_lanes)
 
     # Expand pattern clips into per-channel note events (with attached FL slide notes).
@@ -3024,8 +3629,8 @@ def render_flp_preview(
             if total_expanded_notes >= _MAX_EXPANDED_NOTES:
                 notes_capped = True
                 continue
-            clip_start_s = c_pos * sec_per_tick
-            clip_end_s = c_end * sec_per_tick
+            clip_start_s = tempo_map.tick_to_sec(c_pos)
+            clip_end_s = tempo_map.tick_to_sec(c_end)
             # Skip pattern clips wholly outside the render window BEFORE scanning pattern notes.
             if clip_start_s >= win_end_sec or clip_end_s < (win_start_sec - 1.0):
                 continue
@@ -3046,8 +3651,10 @@ def render_flp_preview(
                 abs_tick = c_pos + rel_pos
                 raw_len = int(note["length_ticks"])
                 eff_len = raw_len if raw_len == 0 else min(raw_len, c_end - abs_tick)
-                start_s = abs_tick * sec_per_tick
-                dur_s = (max(1, ppq // 4) if eff_len == 0 else eff_len) * sec_per_tick
+                tick_len = max(1, ppq // 4) if eff_len == 0 else eff_len
+                start_s = tempo_map.tick_to_sec(abs_tick)
+                end_s = tempo_map.tick_to_sec(abs_tick + tick_len)
+                dur_s = max(1e-4, end_s - start_s)
                 if start_s >= win_end_sec or (start_s + dur_s + 0.5) < win_start_sec:
                     continue
                 ch_i = int(note["channel"])
@@ -3097,8 +3704,9 @@ def render_flp_preview(
 
         elif ctype == "audio_clip":
             ch_i = int(clip["channel"])
-            start_s = c_pos * sec_per_tick
-            dur_s = c_len * sec_per_tick
+            start_s = tempo_map.tick_to_sec(c_pos)
+            end_s = tempo_map.tick_to_sec(c_end)
+            dur_s = max(0.0, end_s - start_s)
             if start_s >= win_end_sec or (start_s + dur_s) <= win_start_sec:
                 continue
             if total_expanded_audio_clips >= _MAX_EXPANDED_AUDIO_CLIPS:
@@ -3127,6 +3735,7 @@ def render_flp_preview(
     sample_cache: dict[Path, Any] = {}
     sample_cache_bytes = 0
     sample_cache_warned = False
+    wavpack_hint_warned = False
     max_sample_sec = max_sec + 5.0
     channel_samples: dict[int, Any] = {}
     missing_samples: list[str] = []
@@ -3168,6 +3777,13 @@ def render_flp_preview(
                 stereo_samp, _orig_sr = _load_stereo_sample(
                     resolved_sp, sample_rate, max_sample_sec=max_sample_sec
                 )
+            except _WavPackUnavailableError as exc:
+                missing_samples.append(raw_sp)
+                missing_sample_channels.add(ch["index"])
+                if not wavpack_hint_warned:
+                    warnings.append(str(exc))
+                    wavpack_hint_warned = True
+                continue
             except Exception as exc:
                 missing_samples.append(raw_sp)
                 missing_sample_channels.add(ch["index"])
@@ -3188,33 +3804,6 @@ def render_flp_preview(
             sample_cache_bytes += samp_bytes
         channel_samples[ch["index"]] = sample_cache[resolved_sp]
 
-    # Render each active channel and accumulate into assigned mixer tracks.
-    mixer_info_by_idx = {int(mt["index"]): mt for mt in graph["mixer_tracks"]}
-    mixer_buffers: dict[int, Any] = {0: np.zeros((n_samples, 2), dtype=np.float32)}
-    mixer_buffer_bytes = buf_bytes_per_track
-    mixer_cap_warned = False
-    silent_channels: list[str] = []
-    notes_rendered = 0
-    audio_clips_rendered = 0
-
-    def _get_mixer_buf(track_idx: int) -> Any | None:
-        nonlocal mixer_buffer_bytes, mixer_cap_warned
-        buf = mixer_buffers.get(track_idx)
-        if buf is not None:
-            return buf
-        if mixer_buffer_bytes + buf_bytes_per_track > _MAX_MIXER_BUFFER_BYTES:
-            if not mixer_cap_warned:
-                warnings.append(
-                    f"Mixer buffer memory limit ({_MAX_MIXER_BUFFER_BYTES // (1024 * 1024)} MiB) reached; "
-                    "folding overflow mixer tracks into Master."
-                )
-                mixer_cap_warned = True
-            return None
-        buf = np.zeros((n_samples, 2), dtype=np.float32)
-        mixer_buffers[track_idx] = buf
-        mixer_buffer_bytes += buf_bytes_per_track
-        return buf
-
     # Build Cut/Cut-By choke trigger timelines across active channels (FL ev 132).
     cut_triggers_by_group: dict[int, list[float]] = {}
     for ch in graph["channels"]:
@@ -3228,6 +3817,13 @@ def render_flp_preview(
     for triggers in cut_triggers_by_group.values():
         triggers.sort()
 
+    # Classify active channels by assigned mixer track BEFORE allocating any audio buffers.
+    mixer_info_by_idx = {int(mt["index"]): mt for mt in graph["mixer_tracks"]}
+    silent_channels: list[str] = []
+    channels_by_track: dict[int, list[dict[str, Any]]] = {}
+    active_ch_meta: dict[int, dict[str, Any]] = {}
+    audio_tracks: set[int] = {0}
+
     for ch in graph["channels"]:
         ch_idx = int(ch["index"])
         ch_kind = ch["kind"]
@@ -3239,182 +3835,48 @@ def render_flp_preview(
             if ch_idx in missing_sample_channels:
                 silent_channels.append(ch["name"])
             continue
-
         if not ch.get("enabled", True):
             silent_channels.append(ch["name"])
             continue
 
-        ch_buf = np.zeros((n_samples, 2), dtype=np.float32)
+        notes_sorted = sorted(notes_for_ch, key=lambda e: (e["start_sec"], e["midi"]))
         samp_audio = channel_samples.get(ch_idx)
-
-        # Render Audio Clips for this channel.
-        for ac in aclips_for_ch:
-            if samp_audio is None:
-                continue
-            off_s = float(ac["start_offset_sec"])
-            dur_ac = float(ac["duration_sec"])
-            if not math.isfinite(off_s) or off_s < 0.0 or not math.isfinite(dur_ac) or dur_ac <= 0.0:
-                continue
+        prepared_aclips: list[dict[str, Any]] = []
+        if samp_audio is not None and aclips_for_ch:
             max_samp_dur = samp_audio.shape[0] / float(sample_rate)
-            if off_s >= max_samp_dur:
-                continue
-            offset_samp = max(0, int(round(off_s * sample_rate)))
-            if offset_samp >= samp_audio.shape[0]:
-                continue
-            clip_len_samp = max(1, int(round(min(dur_ac, max_samp_dur) * sample_rate)))
-            avail = min(clip_len_samp, samp_audio.shape[0] - offset_samp)
-            seg = samp_audio[offset_samp : offset_samp + avail].copy()
-            # 4 ms anti-click edge fades on trimmed audio clips.
-            fade_n = min(avail // 4, max(1, int(round(0.004 * sample_rate))))
-            if fade_n > 1:
-                seg[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, None]
+            for ac in aclips_for_ch:
+                off_s = float(ac["start_offset_sec"])
+                dur_ac = float(ac["duration_sec"])
+                if not math.isfinite(off_s) or off_s < 0.0 or not math.isfinite(dur_ac) or dur_ac <= 0.0:
+                    continue
+                if off_s >= max_samp_dur:
+                    continue
+                offset_samp = max(0, int(round(off_s * sample_rate)))
+                if offset_samp >= samp_audio.shape[0]:
+                    continue
+                clip_len_samp = max(1, int(round(min(dur_ac, max_samp_dur) * sample_rate)))
+                avail = min(clip_len_samp, samp_audio.shape[0] - offset_samp)
+                fade_n = min(avail // 4, max(1, int(round(0.004 * sample_rate))))
+                dst_start = int(round((ac["start_sec"] - win_start_sec) * sample_rate))
+                if dst_start < n_samples and (dst_start + avail) > 0:
+                    prepared_aclips.append({
+                        "dst_start": dst_start,
+                        "offset_samp": offset_samp,
+                        "avail": avail,
+                        "fade_n": fade_n,
+                        "counted": False,
+                    })
 
-            dst_start = int(round((ac["start_sec"] - win_start_sec) * sample_rate))
-            src_start = 0
-            if dst_start < 0:
-                src_start = -dst_start
-                dst_start = 0
-            copy_n = min(avail - src_start, n_samples - dst_start)
-            if copy_n > 0:
-                ch_buf[dst_start : dst_start + copy_n] += seg[src_start : src_start + copy_n]
-                audio_clips_rendered += 1
-
-        # Render MIDI Notes (Sampler vs Generator, with Cut/Cut-By choking & sketched-channel fallback).
-        if notes_for_ch:
-            has_sample_path = bool(ch.get("sample_path"))
-            use_sampler = (ch_kind == "sampler" or has_sample_path)
-            if use_sampler and samp_audio is None and has_sample_path:
-                # Sample file is genuinely missing or blocked; leave channel silent and report in audit.
-                pass
-            else:
-                if use_sampler and samp_audio is None and not has_sample_path:
-                    # Sketched Sampler channel with notes and no sample assigned yet: synthesize placeholder audio.
-                    role = _infer_synth_role(ch["name"], ch["plugin"], "generator")
-                    warnings.append(
-                        f"Channel '{ch['name']}' is a sketched Sampler with no sample_path; "
-                        f"synthesized placeholder '{role}' audio for preview."
-                    )
-                else:
-                    role = ch["role"]
-                ch_pitch_lane = auto_lanes.get(("channel_pitch", None, ch_idx, None, None, None))
-                ch_cut_by = int(ch.get("cut_by") or 0)
-                choke_triggers = cut_triggers_by_group.get(ch_cut_by) if ch_cut_by > 0 else None
-                ch_root_note = int(ch.get("root_note", 60))
-                choke_fade_n = max(2, int(round(0.004 * sample_rate)))
-
-                for nv_idx, ev in enumerate(notes_for_ch):
-                    eff_midi = _clamp_midi(ev["midi"])
-                    if ch_pitch_lane:
-                        pv = _eval_lane_at_time(ch_pitch_lane, 0.5, ev["start_sec"], tempo)
-                        eff_midi = _clamp_midi(eff_midi + (pv - 0.5) * 4.0)
-                    eff_dur = max(
-                        0.02,
-                        min(
-                            float(ev["duration_sec"]),
-                            max_sec + 1.0,
-                            max(0.02, win_end_sec - max(win_start_sec, float(ev["start_sec"]))) + 0.5,
-                        ),
-                    )
-                    if use_sampler and samp_audio is not None:
-                        voice = _render_sampler_voice(
-                            samp_audio,
-                            midi=eff_midi,
-                            duration_sec=eff_dur,
-                            length_ticks=ev["length_ticks"],
-                            velocity=ev["velocity"],
-                            release_byte=ev["release"],
-                            sr=sample_rate,
-                            note_start_sec=ev["start_sec"],
-                            slides=ev["slides"],
-                            root_note=ch_root_note,
-                            channel_name=ch["name"],
-                            max_voice_samples=max_voice_samples,
-                        )
-                    else:
-                        voice = _synth_generator_voice(
-                            role=role,
-                            midi=eff_midi,
-                            duration_sec=eff_dur,
-                            velocity=ev["velocity"],
-                            mod_x=ev["mod_x"],
-                            release_byte=ev["release"],
-                            sr=sample_rate,
-                            note_start_sec=ev["start_sec"],
-                            slides=ev["slides"],
-                            voice_seed=(ch_idx + 1) * 100003 + nv_idx,
-                            channel_name=ch["name"],
-                            max_voice_samples=max_voice_samples,
-                        )
-                    if voice.shape[0] == 0:
-                        continue
-
-                    # Apply FL Cut/Cut-By choking with a clean 4 ms fade-out before the next trigger in cut_by group.
-                    if choke_triggers:
-                        next_pos = bisect.bisect_right(choke_triggers, float(ev["start_sec"]) + 1e-6)
-                        if next_pos < len(choke_triggers):
-                            t_choke = choke_triggers[next_pos]
-                            choke_n = max(1, int(round((t_choke - float(ev["start_sec"])) * sample_rate)))
-                            if choke_n < voice.shape[0]:
-                                voice = voice[:choke_n].copy()
-                                fn = min(choke_n, choke_fade_n)
-                                if fn > 1:
-                                    voice[-fn:] *= np.linspace(1.0, 0.0, fn, dtype=np.float32)[:, None]
-
-                    g_l, g_r = _pan_gains(ev["pan"])
-                    if abs(g_l - 1.0) > 1e-4 or abs(g_r - 1.0) > 1e-4:
-                        voice[:, 0] *= np.float32(g_l)
-                        voice[:, 1] *= np.float32(g_r)
-
-                    dst_start = int(round((ev["start_sec"] - win_start_sec) * sample_rate))
-                    src_start = 0
-                    if dst_start < 0:
-                        src_start = -dst_start
-                        dst_start = 0
-                    copy_n = min(voice.shape[0] - src_start, n_samples - dst_start)
-                    if copy_n > 0:
-                        ch_buf[dst_start : dst_start + copy_n] += voice[src_start : src_start + copy_n]
-                        notes_rendered += 1
-
-        # Apply channel-level static + automated volume, pan, and lowpass cutoff sweeps.
-        ch_vol_lane = (
-            auto_lanes.get(("channel_volume", None, ch_idx, None, None, None))
-            or auto_lanes.get(("channel_ofs_vol", None, ch_idx, None, None, None))
-        )
-        if ch_vol_lane:
-            blk = _eval_lane_blocks(
-                ch_vol_lane,
-                default_val=min(1.0, float(ch["volume"]) * _FADER_UNITY),
-                win_start_sec=win_start_sec,
-                n_samples=n_samples,
-                sr=sample_rate,
-                tempo=tempo,
+        has_sample_path = bool(ch.get("sample_path"))
+        use_sampler = (ch_kind == "sampler" or has_sample_path)
+        role = ch["role"]
+        if notes_sorted and use_sampler and samp_audio is None and not has_sample_path:
+            role = _infer_synth_role(ch["name"], ch["plugin"], "generator")
+            warnings.append(
+                f"Channel '{ch['name']}' is a sketched Sampler with no sample_path; "
+                f"synthesized placeholder '{role}' audio for preview."
             )
-            gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
-            ch_buf *= _expand_blocks_to_samples(gains, n_samples)[:, None]
-        elif abs(float(ch["volume"]) - 1.0) > 1e-4:
-            ch_buf *= np.float32(ch["volume"])
 
-        ch_pan_lane = (
-            auto_lanes.get(("channel_pan", None, ch_idx, None, None, None))
-            or auto_lanes.get(("channel_ofs_pan", None, ch_idx, None, None, None))
-        )
-        if ch_pan_lane:
-            blk = _eval_lane_blocks(
-                ch_pan_lane,
-                default_val=0.5 + 0.5 * float(ch["pan"]),
-                win_start_sec=win_start_sec,
-                n_samples=n_samples,
-                sr=sample_rate,
-                tempo=tempo,
-            )
-            pan_curve = (_expand_blocks_to_samples(blk, n_samples) - np.float32(0.5)) * np.float32(2.0)
-            _apply_pan_automation(ch_buf, pan_curve)
-        elif abs(float(ch["pan"])) > 1e-4:
-            g_l, g_r = _pan_gains(float(ch["pan"]))
-            ch_buf[:, 0] *= np.float32(g_l)
-            ch_buf[:, 1] *= np.float32(g_r)
-
-        # Channel filter automation: highpass sweep (channel_hpf / filter_hpf / HPF-hinted) & lowpass sweep.
         ch_hpf_direct = (
             auto_lanes.get(("channel_hpf", None, ch_idx, None, None, None))
             or auto_lanes.get(("filter_hpf", None, ch_idx, None, None, None))
@@ -3426,24 +3888,12 @@ def render_flp_preview(
                     if any(_HPF_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
                         ch_hpf_lane = segs
                         break
-        if ch_hpf_lane:
-            if ch_hpf_direct is not None:
-                warnings.append(
-                    f"HPF preview note (channel '{ch['name']}'): emulated channel_hpf (0x0013 = REC_Chan_OfsFCut) "
-                    "as a high-pass sweep; in live FL Studio 2026, 0x0013 modulates Channel Filter Cutoff Offset "
-                    "(LPF unless the channel filter mode is switched to HPF)."
-                )
-            blk = _eval_lane_blocks(
-                ch_hpf_lane,
-                default_val=0.0,
-                win_start_sec=win_start_sec,
-                n_samples=n_samples,
-                sr=sample_rate,
-                tempo=tempo,
+        if ch_hpf_lane and ch_hpf_direct is not None:
+            warnings.append(
+                f"HPF preview note (channel '{ch['name']}'): emulated channel_hpf (0x0013 = REC_Chan_OfsFCut) "
+                "as a high-pass sweep; in live FL Studio 2026, 0x0013 modulates Channel Filter Cutoff Offset "
+                "(LPF unless the channel filter mode is switched to HPF)."
             )
-            hpf_top = min(7500.0, 0.42 * sample_rate)
-            fc_blocks = 20.0 * ((hpf_top / 20.0) ** np.clip(blk[:-1], 0.0, 1.0))
-            ch_buf = _apply_highpass_sweep(ch_buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE)
 
         ch_cut_lane = auto_lanes.get(("channel_cutoff", None, ch_idx, None, None, None))
         if ch_cut_lane is not None and ch_cut_lane is ch_hpf_lane:
@@ -3454,39 +3904,41 @@ def render_flp_preview(
                     if any(_FILTER_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
                         ch_cut_lane = segs
                         break
-        if ch_cut_lane:
-            blk = _eval_lane_blocks(
-                ch_cut_lane,
-                default_val=1.0,
-                win_start_sec=win_start_sec,
-                n_samples=n_samples,
-                sr=sample_rate,
-                tempo=tempo,
-            )
-            nyq_top = 0.45 * sample_rate
-            fc_blocks = 115.0 * ((nyq_top / 115.0) ** np.clip(blk[:-1], 0.0, 1.0))
-            ch_buf = _apply_lowpass_sweep(ch_buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE)
-
-        ch_rms = math.sqrt(float(np.mean(ch_buf.astype(np.float64) ** 2)))
-        if _linear_to_dbfs(ch_rms) < _SILENCE_RMS_THRESH_DBFS and ch["name"] not in silent_channels:
-            silent_channels.append(ch["name"])
 
         mt_idx = max(0, int(ch.get("mixer_track") or 0))
-        target_buf = _get_mixer_buf(mt_idx)
-        if target_buf is not None:
-            target_buf[:] += ch_buf
-        else:
-            mt_meta = mixer_info_by_idx.get(mt_idx)
-            mt_flags = mt_meta.get("flags") if mt_meta else None
-            mt_is_muted = bool(mt_meta.get("muted")) if mt_meta else False
-            if not mt_is_muted and not (mt_flags is not None and (int(mt_flags) & 0x04) == 0):
-                mixer_buffers[0][:] += ch_buf
+        channels_by_track.setdefault(mt_idx, []).append(ch)
+        audio_tracks.add(mt_idx)
+        active_ch_meta[ch_idx] = {
+            "ch": ch,
+            "notes": notes_sorted,
+            "note_cursor": 0,
+            "carry_voices": [],
+            "aclips": prepared_aclips,
+            "samp_audio": samp_audio,
+            "has_sample_path": has_sample_path,
+            "use_sampler": use_sampler,
+            "role": role,
+            "pitch_lane": auto_lanes.get(("channel_pitch", None, ch_idx, None, None, None)),
+            "vol_lane": (
+                auto_lanes.get(("channel_volume", None, ch_idx, None, None, None))
+                or auto_lanes.get(("channel_ofs_vol", None, ch_idx, None, None, None))
+            ),
+            "pan_lane": (
+                auto_lanes.get(("channel_pan", None, ch_idx, None, None, None))
+                or auto_lanes.get(("channel_ofs_pan", None, ch_idx, None, None, None))
+            ),
+            "hpf_lane": ch_hpf_lane,
+            "cut_lane": ch_cut_lane,
+            "hpf_state": {},
+            "lpf_state": {},
+            "choke_triggers": cut_triggers_by_group.get(int(ch.get("cut_by") or 0)) if int(ch.get("cut_by") or 0) > 0 else None,
+            "root_note": int(ch.get("root_note", 60)),
+            "sum_sq": 0.0,
+        }
 
-    # Build mixer bus routing table from decoded ev 235 + ev 225.
+    # Build mixer bus routing table from decoded ev 235 + ev 225 BEFORE rendering.
     routing = graph["mixer_routing"]
     by_track_routes: dict[int, list[dict[str, Any]]] = routing.get("by_track") or {}
-
-    # Only treat routing as explicit when ev 235 payloads actually exist (never from ev 236 alone).
     tracks_with_ev235: set[int] = {
         int(mt["index"]) for mt in graph["mixer_tracks"] if mt.get("has_ev235")
     }
@@ -3494,9 +3946,8 @@ def render_flp_preview(
     edges: dict[int, list[tuple[int, float | None, bool]]] = {}
     sidechain_sources_by_dst: dict[int, list[int]] = {}
     sidechain_srcs_needed: set[int] = set()
-    active_tracks: set[int] = set(mixer_buffers.keys()) | {0}
+    active_tracks: set[int] = set(audio_tracks)
 
-    # Expand transitive destinations reachable from audio-bearing tracks.
     frontier = deque(t for t in list(active_tracks) if t != 0)
     visited: set[int] = set()
     while frontier:
@@ -3511,7 +3962,6 @@ def render_flp_preview(
                 dst = int(r["dst"])
                 lvl = r.get("level")
                 is_sc = bool(r.get("sidechain")) or (lvl is not None and float(lvl) <= 0.0)
-                # Keep send if automated even when static level is 0.
                 send_auto = auto_lanes.get(("mixer_send", src, None, None, dst, None))
                 if is_sc and not send_auto:
                     if emulate_sidechain and dst != src and dst != 0:
@@ -3524,13 +3974,10 @@ def render_flp_preview(
                     frontier.append(dst)
             edges[src] = out_list
         elif not has_explicit_routing:
-            # FLP has no ev 235 routing arrays: default route insert -> Master (0).
             edges[src] = [(0, None, False)]
         elif src in tracks_with_ev235:
-            # Track had an explicit ev 235 routing array (e.g. b"\x00") with zero active routes.
             edges[src] = []
         elif src not in by_track_routes:
-            # Track index past mixer track table: default route -> Master (0).
             edges[src] = [(0, None, False)]
         else:
             edges[src] = []
@@ -3544,22 +3991,35 @@ def render_flp_preview(
                 if src in active_tracks:
                     topo_edges.setdefault(src, []).append((dst, 0.0, False))
     topo_order = _topological_mixer_order(active_tracks, topo_edges, warnings)
-    sidechain_envelopes: dict[int, Any] = {}
 
-    # Process mixer tracks in topological order (Master 0 last).
-    track_rms_dbfs: dict[str, float] = {}
-    stems_result: dict[str, dict[str, Any]] = {}
-    stems_dir: Path | None = None
-    if include_track_stems:
-        stems_dir = out_wav.parent / f"{out_wav.stem}_stems"
+    # Compute exact peak simultaneous mixer buffers in topological leaf-to-bus order and adapt chunk size if needed.
+    live_sim: set[int] = {0}
+    peak_live_tracks = 1
+    for t_sim in topo_order:
+        live_sim.add(t_sim)
+        if t_sim != 0:
+            for dst, _lvl, is_sc in edges.get(t_sim, ()):
+                if not is_sc:
+                    live_sim.add(dst)
+        peak_live_tracks = max(peak_live_tracks, len(live_sim))
+        if t_sim != 0:
+            live_sim.discard(t_sim)
 
+    working_slots = max(3, peak_live_tracks + 1)
+    chunk_n = default_chunk_n
+    if working_slots * buf_bytes_per_chunk > _MAX_MIXER_BUFFER_BYTES:
+        max_chunk_bytes = _MAX_MIXER_BUFFER_BYTES // working_slots
+        sub_chunk_n = (max_chunk_bytes // 8) // _AUTO_BLOCK_SIZE * _AUTO_BLOCK_SIZE
+        if sub_chunk_n >= _AUTO_BLOCK_SIZE:
+            chunk_n = min(n_samples, sub_chunk_n)
+        warnings.append(
+            f"Mixer buffer memory limit ({_MAX_MIXER_BUFFER_BYTES // 1024} KiB) reached for full window; "
+            f"streaming in {chunk_n}-sample chunks with 0 tracks folded."
+        )
+
+    # Pre-resolve mixer track metadata, automation lanes, and persistent cross-chunk filter/sidechain state.
+    track_meta_cache: dict[int, dict[str, Any]] = {}
     for t_idx in topo_order:
-        buf = mixer_buffers.get(t_idx)
-        if buf is None:
-            buf = _get_mixer_buf(t_idx)
-            if buf is None:
-                track_rms_dbfs[str(t_idx)] = _SILENCE_DBFS
-                continue
         mt_info = mixer_info_by_idx.get(
             t_idx,
             {
@@ -3575,142 +4035,80 @@ def render_flp_preview(
         mt_flags = mt_info.get("flags")
         mt_muted = bool(mt_info.get("muted")) or (mt_flags is not None and (int(mt_flags) & 0x04) == 0)
 
-        if mt_muted:
-            buf.fill(0.0)
-        else:
-            # 1a. Mixer track highpass sweep (mixer_hpf / mixer_eq_low_freq / filter_hpf / HPF-hinted plugin_param).
-            mx_hpf_direct = (
-                auto_lanes.get(("mixer_hpf", t_idx, None, None, None, None))
-                or auto_lanes.get(("mixer_eq_low_freq", t_idx, None, None, None, None))
-                or auto_lanes.get(("filter_hpf", t_idx, None, None, None, None))
-            )
-            mx_hpf_lane = mx_hpf_direct
-            if mx_hpf_lane is None:
-                for lk_key, segs in auto_lanes.items():
-                    if lk_key[0] == "plugin_param" and lk_key[1] == t_idx:
-                        if any(_HPF_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
-                            mx_hpf_lane = segs
-                            break
-            if mx_hpf_lane:
-                if mx_hpf_direct is not None:
-                    warnings.append(
-                        f"HPF preview note (mixer track {t_idx}): emulated mixer_hpf (0x1FD8 = REC_Mixer_EQ_Freq Band 0) "
-                        "as a high-pass sweep; in live FL Studio 2026, 0x1FD8 modulates Track EQ Band 0 Freq "
-                        "(requires Band 0 gain cut or a dedicated HPF insert like Fruity Love Philter / PEQ2)."
-                    )
-                blk = _eval_lane_blocks(
-                    mx_hpf_lane,
-                    default_val=0.0,
-                    win_start_sec=win_start_sec,
-                    n_samples=n_samples,
-                    sr=sample_rate,
-                    tempo=tempo,
-                )
-                hpf_top = min(7500.0, 0.42 * sample_rate)
-                fc_blocks = 20.0 * ((hpf_top / 20.0) ** np.clip(blk[:-1], 0.0, 1.0))
-                buf = _apply_highpass_sweep(buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE)
-                mixer_buffers[t_idx] = buf
-
-            # 1b. Mixer track lowpass filter cutoff sweep (if any mixer FX slot param link hints filter/cutoff).
+        mx_hpf_direct = (
+            auto_lanes.get(("mixer_hpf", t_idx, None, None, None, None))
+            or auto_lanes.get(("mixer_eq_low_freq", t_idx, None, None, None, None))
+            or auto_lanes.get(("filter_hpf", t_idx, None, None, None, None))
+        )
+        mx_hpf_lane = mx_hpf_direct
+        if mx_hpf_lane is None:
             for lk_key, segs in auto_lanes.items():
-                if lk_key[0] == "plugin_param" and lk_key[1] == t_idx and segs is not mx_hpf_lane:
-                    if any(_FILTER_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
-                        blk = _eval_lane_blocks(
-                            segs,
-                            default_val=1.0,
-                            win_start_sec=win_start_sec,
-                            n_samples=n_samples,
-                            sr=sample_rate,
-                            tempo=tempo,
-                        )
-                        nyq_top = 0.45 * sample_rate
-                        fc_blocks = 115.0 * ((nyq_top / 115.0) ** np.clip(blk[:-1], 0.0, 1.0))
-                        buf = _apply_lowpass_sweep(buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE)
-                        mixer_buffers[t_idx] = buf
+                if lk_key[0] == "plugin_param" and lk_key[1] == t_idx:
+                    if any(_HPF_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
+                        mx_hpf_lane = segs
                         break
+        if not mt_muted and mx_hpf_lane and mx_hpf_direct is not None:
+            warnings.append(
+                f"HPF preview note (mixer track {t_idx}): emulated mixer_hpf (0x1FD8 = REC_Mixer_EQ_Freq Band 0) "
+                "as a high-pass sweep; in live FL Studio 2026, 0x1FD8 modulates Track EQ Band 0 Freq "
+                "(requires Band 0 gain cut or a dedicated HPF insert like Fruity Love Philter / PEQ2)."
+            )
 
-            # 1c. Lightweight sidechain ducking driven by 0.0 sidechain send routes.
-            if emulate_sidechain and t_idx in sidechain_sources_by_dst:
-                sc_envs = [sidechain_envelopes[s] for s in sidechain_sources_by_dst[t_idx] if s in sidechain_envelopes]
-                if sc_envs:
-                    trig_env = sc_envs[0] if len(sc_envs) == 1 else np.maximum.reduce(sc_envs)
-                    if float(np.max(trig_env)) > 0.08:
-                        duck_blocks = np.clip(
-                            1.0 / (1.0 + 4.5 * np.maximum(0.0, trig_env - 0.08) / 0.22),
-                            0.25,
-                            1.0,
-                        )
-                        buf *= _expand_blocks_to_samples(duck_blocks, n_samples)[:, None]
+        mx_lpf_lane = None
+        for lk_key, segs in auto_lanes.items():
+            if lk_key[0] == "plugin_param" and lk_key[1] == t_idx and segs is not mx_hpf_lane:
+                if any(_FILTER_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
+                    mx_lpf_lane = segs
+                    break
 
-            # 2. Track stereo separation (ev 225 + mixer_stereo_sep automation).
-            sep_lane = auto_lanes.get(("mixer_stereo_sep", t_idx, None, None, None, None))
-            if sep_lane:
-                blk = _eval_lane_blocks(
-                    sep_lane,
-                    default_val=0.5 + 0.5 * float(mt_info.get("stereo_sep", 0.0)),
-                    win_start_sec=win_start_sec,
-                    n_samples=n_samples,
-                    sr=sample_rate,
-                    tempo=tempo,
-                )
-                sep_s = (_expand_blocks_to_samples(blk, n_samples) - np.float32(0.5)) * np.float32(2.0)
-                mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
-                side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_s)
-                buf[:, 0] = mid + side
-                buf[:, 1] = mid - side
-            elif abs(float(mt_info.get("stereo_sep", 0.0))) > 1e-4:
-                sep_v = np.float32(mt_info["stereo_sep"])
-                mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
-                side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_v)
-                buf[:, 0] = mid + side
-                buf[:, 1] = mid - side
+        vol_lane = auto_lanes.get(("mixer_volume", t_idx, None, None, None, None))
+        if t_idx == 0 and vol_lane is None:
+            vol_lane = auto_lanes.get(("master_volume", None, None, None, None, None))
 
-            # 3. Track pan (ev 225 + mixer_pan automation).
-            pan_lane = auto_lanes.get(("mixer_pan", t_idx, None, None, None, None))
-            if pan_lane:
-                blk = _eval_lane_blocks(
-                    pan_lane,
-                    default_val=0.5 + 0.5 * float(mt_info.get("pan", 0.0)),
-                    win_start_sec=win_start_sec,
-                    n_samples=n_samples,
-                    sr=sample_rate,
-                    tempo=tempo,
-                )
-                pan_curve = (_expand_blocks_to_samples(blk, n_samples) - np.float32(0.5)) * np.float32(2.0)
-                _apply_pan_automation(buf, pan_curve)
-            elif abs(float(mt_info.get("pan", 0.0))) > 1e-4:
-                g_l, g_r = _pan_gains(float(mt_info["pan"]))
-                buf[:, 0] *= np.float32(g_l)
-                buf[:, 1] *= np.float32(g_r)
+        track_meta_cache[t_idx] = {
+            "info": mt_info,
+            "muted": mt_muted,
+            "hpf_lane": mx_hpf_lane,
+            "lpf_lane": mx_lpf_lane,
+            "sep_lane": auto_lanes.get(("mixer_stereo_sep", t_idx, None, None, None, None)),
+            "pan_lane": auto_lanes.get(("mixer_pan", t_idx, None, None, None, None)),
+            "vol_lane": vol_lane,
+            "hpf_state": {},
+            "lpf_state": {},
+            "sum_sq": 0.0,
+            "peak": 0.0,
+        }
 
-            # 4. Track volume (ev 225 + mixer_volume / master_volume automation).
-            vol_lane = auto_lanes.get(("mixer_volume", t_idx, None, None, None, None))
-            if t_idx == 0 and vol_lane is None:
-                vol_lane = auto_lanes.get(("master_volume", None, None, None, None, None))
-            base_vol_pos = float(mt_info.get("volume", _FADER_UNITY))
-            if vol_lane:
-                blk = _eval_lane_blocks(
-                    vol_lane,
-                    default_val=base_vol_pos,
-                    win_start_sec=win_start_sec,
-                    n_samples=n_samples,
-                    sr=sample_rate,
-                    tempo=tempo,
-                )
-                gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
-                buf *= _expand_blocks_to_samples(gains, n_samples)[:, None]
-            else:
-                gain = _fl_fader_gain(base_vol_pos)
-                if abs(gain - 1.0) > 1e-4:
-                    buf *= np.float32(gain)
+    # Prepare optional Tier 2 pedalboard once before streaming chunks.
+    pb_board, engine = _prepare_optional_pedalboard(
+        use_pedalboard=use_pedalboard,
+        vst_plugins=guarded_vst_plugins,
+        warnings_out=warnings,
+    )
+    pb_failed = False
 
-        # Measure per-track post-fader RMS.
-        t_rms = math.sqrt(float(np.mean(buf.astype(np.float64) ** 2)))
-        t_rms_db = round(_linear_to_dbfs(t_rms), 2)
-        track_rms_dbfs[str(t_idx)] = t_rms_db
+    # Prepare streaming atomic master WAV file and optional streaming stem WAV files.
+    eff_overwrite = overwrite or (output_path is None)
+    if not eff_overwrite and out_wav.exists():
+        raise FileExistsError(f"output_path already exists: {out_wav}; pass overwrite=True to replace it")
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    fd_master, tmp_master_name = tempfile.mkstemp(
+        dir=str(out_wav.parent), prefix=f".{out_wav.stem}.", suffix=".tmp.wav"
+    )
+    tmp_master_path = Path(tmp_master_name)
+    os.close(fd_master)
 
-        # Optional per-track stem WAV export.
-        if include_track_stems and stems_dir is not None and t_idx != 0 and t_rms_db > _SILENCE_RMS_THRESH_DBFS:
+    stems_result: dict[str, dict[str, Any]] = {}
+    stems_dir: Path | None = (out_wav.parent / f"{out_wav.stem}_stems") if include_track_stems else None
+    stem_handles: dict[int, dict[str, Any]] = {}
+
+    def _write_stem_chunk(t_idx: int, mt_info: dict[str, Any], chunk_buf: Any, chunk_start: int) -> None:
+        if stems_dir is None or t_idx == 0:
+            return
+        handle = stem_handles.get(t_idx)
+        if handle is None:
+            if float(np.max(np.abs(chunk_buf))) < 1e-6:
+                return
             raw_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(mt_info["name"])).strip("_") or f"track_{t_idx}"
             slug = raw_slug[:64].strip("_.") or f"track_{t_idx}"
             stem_path = path_guard.guard_path(
@@ -3719,76 +4117,570 @@ def render_flp_preview(
                 purpose="track stem WAV output",
                 allow_missing=True,
             )
-            t_peak = float(np.max(np.abs(buf)))
-            _write_stereo_wav_atomic(
-                stem_path,
-                _soft_clip_master(buf, sr=sample_rate),
-                sample_rate,
-                overwrite=overwrite or (output_path is None),
+            if not eff_overwrite and stem_path.exists():
+                raise FileExistsError(f"output_path already exists: {stem_path}; pass overwrite=True to replace it")
+            stem_path.parent.mkdir(parents=True, exist_ok=True)
+            s_fd, s_tmp_name = tempfile.mkstemp(
+                dir=str(stem_path.parent), prefix=f".{stem_path.stem}.", suffix=".tmp.wav"
             )
-            stems_result[str(t_idx)] = {
-                "track": t_idx,
-                "name": mt_info["name"],
-                "path": str(stem_path),
-                "rms_dbfs": t_rms_db,
-                "peak_dbfs": round(_linear_to_dbfs(t_peak), 2),
-            }
+            os.close(s_fd)
+            s_tmp_path = Path(s_tmp_name)
+            s_wf = wave.open(str(s_tmp_path), "wb")
+            s_wf.setnchannels(2)
+            s_wf.setsampwidth(2)
+            s_wf.setframerate(int(sample_rate))
+            # Pad leading silence frames up to chunk_start in bounded blocks.
+            rem_zero = chunk_start
+            zero_blk = bytes(65536 * 4)
+            while rem_zero > 0:
+                take = min(rem_zero, 65536)
+                s_wf.writeframes(zero_blk if take == 65536 else bytes(take * 4))
+                rem_zero -= take
+            handle = {"path": stem_path, "tmp": s_tmp_path, "wf": s_wf}
+            stem_handles[t_idx] = handle
+        _write_stereo_wav_frames(handle["wf"], _soft_clip_master(chunk_buf, sr=sample_rate))
 
-        # Capture compact sidechain trigger envelope before releasing upstream buffer.
-        if emulate_sidechain and t_idx in sidechain_srcs_needed and not mt_muted:
-            if float(np.max(np.abs(buf))) > 1e-4:
-                sidechain_envelopes[t_idx] = _compute_sidechain_envelope_blocks(buf, sample_rate, _AUTO_BLOCK_SIZE)
+    notes_rendered = 0
+    audio_clips_rendered = 0
+    sc_cur_state: dict[int, float] = {t: 0.0 for t in sidechain_srcs_needed}
+    choke_fade_n = max(2, int(round(0.004 * sample_rate)))
+    is_multi_chunk = n_samples > chunk_n
+    raw_peak = 0.0
+    final_peak = 0.0
+    final_sum_sq = 0.0
+    corr_ll = 0.0
+    corr_rr = 0.0
+    corr_lr = 0.0
+    lim_prev_ctx: Any = None
+    lim_pending_tail: Any = None
 
-        # Route post-fader audio to downstream mixer buses / Master, then release upstream buffer.
-        if t_idx != 0:
-            if not mt_muted:
-                for dst, lvl, is_sc in edges.get(t_idx, ()):
-                    if is_sc:
-                        continue
-                    dst_buf = _get_mixer_buf(dst)
-                    if dst_buf is None:
-                        continue
-                    send_lane = auto_lanes.get(("mixer_send", t_idx, None, None, dst, None))
-                    if send_lane:
-                        base_send = _FADER_UNITY if lvl is None else float(lvl)
-                        blk = _eval_lane_blocks(
-                            send_lane,
-                            default_val=base_send,
-                            win_start_sec=win_start_sec,
-                            n_samples=n_samples,
-                            sr=sample_rate,
-                            tempo=tempo,
-                        )
-                        s_gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
-                        dst_buf += buf * _expand_blocks_to_samples(s_gains, n_samples)[:, None]
+    def _emit_limited_master(wf: wave.Wave_write, seg: Any) -> None:
+        nonlocal final_peak, final_sum_sq, corr_ll, corr_rr, corr_lr
+        if seg.shape[0] == 0:
+            return
+        _flush_subnormals(seg)
+        seg_pk = float(np.max(np.abs(seg)))
+        if seg_pk > final_peak:
+            final_peak = seg_pk
+        final_sum_sq += _chunked_sum_sq(seg)
+        ll, rr, lr = _chunked_stereo_corr_accum(seg)
+        corr_ll += ll
+        corr_rr += rr
+        corr_lr += lr
+        _write_stereo_wav_frames(wf, seg)
+
+    try:
+        with wave.open(str(tmp_master_path), "wb") as master_wf:
+            master_wf.setnchannels(2)
+            master_wf.setsampwidth(2)
+            master_wf.setframerate(int(sample_rate))
+
+            for chunk_start in range(0, n_samples, chunk_n):
+                chunk_end = min(n_samples, chunk_start + chunk_n)
+                cn = chunk_end - chunk_start
+                chunk_win_start_sec = win_start_sec + chunk_start / float(sample_rate)
+
+                mixer_buffers: dict[int, Any] = {0: np.zeros((cn, 2), dtype=np.float32)}
+                sidechain_envelopes_chunk: dict[int, Any] = {}
+
+                # Render & mix every track in leaf-to-bus topological order, freeing each leaf immediately!
+                for t_idx in topo_order:
+                    chs_on_track = channels_by_track.get(t_idx) or ()
+                    buf = mixer_buffers.get(t_idx)
+
+                    for ch in chs_on_track:
+                        ch_idx = int(ch["index"])
+                        cm = active_ch_meta[ch_idx]
+                        direct_into_buf = (t_idx != 0 and buf is None and len(chs_on_track) == 1)
+                        ch_buf = np.zeros((cn, 2), dtype=np.float32)
+                        samp_audio = cm["samp_audio"]
+
+                        # 1. Render Audio Clips overlapping [chunk_start, chunk_end).
+                        if samp_audio is not None and cm["aclips"]:
+                            for ac in cm["aclips"]:
+                                c0 = ac["dst_start"]
+                                c1 = c0 + ac["avail"]
+                                ov0 = max(c0, chunk_start)
+                                ov1 = min(c1, chunk_end)
+                                if ov1 <= ov0:
+                                    continue
+                                rel0 = ov0 - c0
+                                rel1 = ov1 - c0
+                                s0 = ac["offset_samp"] + rel0
+                                s1 = ac["offset_samp"] + rel1
+                                seg = samp_audio[s0:s1]
+                                fade_n = ac["fade_n"]
+                                fade_start_rel = ac["avail"] - fade_n
+                                if fade_n > 1 and rel1 > fade_start_rel:
+                                    seg = seg.copy()
+                                    f_ov0 = max(rel0, fade_start_rel)
+                                    f_off0 = f_ov0 - rel0
+                                    f_idx = np.arange(f_ov0 - fade_start_rel, rel1 - fade_start_rel, dtype=np.float32)
+                                    fade_curve = np.float32(1.0) - f_idx / np.float32(max(1, fade_n - 1))
+                                    seg[f_off0:] *= fade_curve[:, None]
+                                ch_buf[ov0 - chunk_start : ov1 - chunk_start] += seg
+                                if not ac["counted"]:
+                                    ac["counted"] = True
+                                    audio_clips_rendered += 1
+
+                        # 2. Mix carried note tails from prior chunk(s).
+                        if cm["carry_voices"]:
+                            next_carry: list[tuple[Any, int]] = []
+                            for voice_arr, v_off in cm["carry_voices"]:
+                                rem_v = voice_arr.shape[0] - v_off
+                                take_v = min(rem_v, cn)
+                                if take_v > 0:
+                                    ch_buf[:take_v] += voice_arr[v_off : v_off + take_v]
+                                if v_off + take_v < voice_arr.shape[0] and chunk_end < n_samples:
+                                    next_carry.append((voice_arr, v_off + take_v))
+                            cm["carry_voices"] = next_carry
+
+                        # 3. Render MIDI Notes starting before chunk_end.
+                        notes_list = cm["notes"]
+                        if notes_list and not (cm["use_sampler"] and samp_audio is None and cm["has_sample_path"]):
+                            n_cur = cm["note_cursor"]
+                            n_tot = len(notes_list)
+                            ch_pitch_lane = cm["pitch_lane"]
+                            choke_triggers = cm["choke_triggers"]
+                            ch_root_note = cm["root_note"]
+                            role = cm["role"]
+                            use_sampler = cm["use_sampler"]
+
+                            while n_cur < n_tot:
+                                ev = notes_list[n_cur]
+                                note_dst_start = int(round((ev["start_sec"] - win_start_sec) * sample_rate))
+                                if note_dst_start >= chunk_end:
+                                    break
+                                nv_idx = n_cur
+                                n_cur += 1
+
+                                eff_midi = _clamp_midi(ev["midi"])
+                                if ch_pitch_lane:
+                                    pv = _eval_lane_at_time(
+                                        ch_pitch_lane, 0.5, ev["start_sec"], tempo, tempo_map=tempo_map
+                                    )
+                                    eff_midi = _clamp_midi(eff_midi + (pv - 0.5) * 4.0)
+                                eff_dur = max(
+                                    0.02,
+                                    min(
+                                        float(ev["duration_sec"]),
+                                        max_sec + 1.0,
+                                        max(0.02, win_end_sec - max(win_start_sec, float(ev["start_sec"]))) + 0.5,
+                                    ),
+                                )
+                                if use_sampler and samp_audio is not None:
+                                    voice = _render_sampler_voice(
+                                        samp_audio,
+                                        midi=eff_midi,
+                                        duration_sec=eff_dur,
+                                        length_ticks=ev["length_ticks"],
+                                        velocity=ev["velocity"],
+                                        release_byte=ev["release"],
+                                        sr=sample_rate,
+                                        note_start_sec=ev["start_sec"],
+                                        slides=ev["slides"],
+                                        root_note=ch_root_note,
+                                        channel_name=ch["name"],
+                                        max_voice_samples=max_voice_samples,
+                                    )
+                                else:
+                                    voice = _synth_generator_voice(
+                                        role=role,
+                                        midi=eff_midi,
+                                        duration_sec=eff_dur,
+                                        velocity=ev["velocity"],
+                                        mod_x=ev["mod_x"],
+                                        release_byte=ev["release"],
+                                        sr=sample_rate,
+                                        note_start_sec=ev["start_sec"],
+                                        slides=ev["slides"],
+                                        voice_seed=(ch_idx + 1) * 100003 + nv_idx,
+                                        channel_name=ch["name"],
+                                        max_voice_samples=max_voice_samples,
+                                    )
+                                if voice.shape[0] == 0:
+                                    continue
+
+                                if choke_triggers:
+                                    next_pos = bisect.bisect_right(choke_triggers, float(ev["start_sec"]) + 1e-6)
+                                    if next_pos < len(choke_triggers):
+                                        t_choke = choke_triggers[next_pos]
+                                        choke_n = max(1, int(round((t_choke - float(ev["start_sec"])) * sample_rate)))
+                                        if choke_n < voice.shape[0]:
+                                            voice = voice[:choke_n].copy()
+                                            fn = min(choke_n, choke_fade_n)
+                                            if fn > 1:
+                                                voice[-fn:] *= np.linspace(1.0, 0.0, fn, dtype=np.float32)[:, None]
+
+                                g_l, g_r = _pan_gains(ev["pan"])
+                                if abs(g_l - 1.0) > 1e-4 or abs(g_r - 1.0) > 1e-4:
+                                    voice[:, 0] *= np.float32(g_l)
+                                    voice[:, 1] *= np.float32(g_r)
+
+                                src_start = max(0, chunk_start - note_dst_start)
+                                dst_in_chunk = max(0, note_dst_start - chunk_start)
+                                copy_n = min(voice.shape[0] - src_start, cn - dst_in_chunk)
+                                if copy_n > 0:
+                                    ch_buf[dst_in_chunk : dst_in_chunk + copy_n] += voice[src_start : src_start + copy_n]
+                                    notes_rendered += 1
+                                next_off = src_start + max(0, copy_n)
+                                if next_off < voice.shape[0] and chunk_end < n_samples:
+                                    cm["carry_voices"].append((voice, next_off))
+                            cm["note_cursor"] = n_cur
+
+                        # 4. Channel-level volume, pan, HPF, and LPF automation (stateful across chunks).
+                        if cm["vol_lane"]:
+                            blk = _eval_lane_blocks(
+                                cm["vol_lane"],
+                                default_val=min(1.0, float(ch["volume"]) * _FADER_UNITY),
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
+                            ch_buf *= _expand_blocks_to_samples(gains, cn)[:, None]
+                        elif abs(float(ch["volume"]) - 1.0) > 1e-4:
+                            ch_buf *= np.float32(ch["volume"])
+
+                        if cm["pan_lane"]:
+                            blk = _eval_lane_blocks(
+                                cm["pan_lane"],
+                                default_val=0.5 + 0.5 * float(ch["pan"]),
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            pan_curve = (_expand_blocks_to_samples(blk, cn) - np.float32(0.5)) * np.float32(2.0)
+                            _apply_pan_automation(ch_buf, pan_curve)
+                        elif abs(float(ch["pan"])) > 1e-4:
+                            g_l, g_r = _pan_gains(float(ch["pan"]))
+                            ch_buf[:, 0] *= np.float32(g_l)
+                            ch_buf[:, 1] *= np.float32(g_r)
+
+                        if cm["hpf_lane"]:
+                            blk = _eval_lane_blocks(
+                                cm["hpf_lane"],
+                                default_val=0.0,
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            hpf_top = min(7500.0, 0.42 * sample_rate)
+                            fc_blocks = 20.0 * ((hpf_top / 20.0) ** np.clip(blk[:-1], 0.0, 1.0))
+                            ch_buf = _apply_highpass_sweep(
+                                ch_buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE, state=cm["hpf_state"]
+                            )
+
+                        if cm["cut_lane"]:
+                            blk = _eval_lane_blocks(
+                                cm["cut_lane"],
+                                default_val=1.0,
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            nyq_top = 0.45 * sample_rate
+                            fc_blocks = 115.0 * ((nyq_top / 115.0) ** np.clip(blk[:-1], 0.0, 1.0))
+                            ch_buf = _apply_lowpass_sweep(
+                                ch_buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE, state=cm["lpf_state"]
+                            )
+
+                        cm["sum_sq"] += _chunked_sum_sq(ch_buf)
+
+                        if direct_into_buf:
+                            buf = ch_buf
+                            mixer_buffers[t_idx] = buf
+                        else:
+                            if buf is None:
+                                buf = np.zeros((cn, 2), dtype=np.float32)
+                                mixer_buffers[t_idx] = buf
+                            buf += ch_buf
+                            del ch_buf
+
+                    if buf is None:
+                        buf = np.zeros((cn, 2), dtype=np.float32)
+                        mixer_buffers[t_idx] = buf
+
+                    tm = track_meta_cache[t_idx]
+                    mt_info = tm["info"]
+                    mt_muted = tm["muted"]
+
+                    if mt_muted:
+                        buf.fill(0.0)
                     else:
-                        s_gain = 1.0 if lvl is None else _fl_fader_gain(float(lvl))
-                        if s_gain > 1e-6:
-                            if abs(s_gain - 1.0) < 1e-4:
-                                dst_buf += buf
-                            else:
-                                dst_buf += buf * np.float32(s_gain)
-            if t_idx in mixer_buffers:
-                del mixer_buffers[t_idx]
-                mixer_buffer_bytes = max(0, mixer_buffer_bytes - buf_bytes_per_track)
+                        if tm["hpf_lane"]:
+                            blk = _eval_lane_blocks(
+                                tm["hpf_lane"],
+                                default_val=0.0,
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            hpf_top = min(7500.0, 0.42 * sample_rate)
+                            fc_blocks = 20.0 * ((hpf_top / 20.0) ** np.clip(blk[:-1], 0.0, 1.0))
+                            buf = _apply_highpass_sweep(
+                                buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE, state=tm["hpf_state"]
+                            )
+                            mixer_buffers[t_idx] = buf
 
-    master = mixer_buffers.get(0)
-    if master is None:
-        master = np.zeros((n_samples, 2), dtype=np.float32)
+                        if tm["lpf_lane"]:
+                            blk = _eval_lane_blocks(
+                                tm["lpf_lane"],
+                                default_val=1.0,
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            nyq_top = 0.45 * sample_rate
+                            fc_blocks = 115.0 * ((nyq_top / 115.0) ** np.clip(blk[:-1], 0.0, 1.0))
+                            buf = _apply_lowpass_sweep(
+                                buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE, state=tm["lpf_state"]
+                            )
+                            mixer_buffers[t_idx] = buf
 
-    # Optional Tier 2 pedalboard processing on Master.
-    master, engine = _apply_optional_pedalboard(
-        master,
-        sample_rate,
-        use_pedalboard=use_pedalboard,
-        vst_plugins=guarded_vst_plugins,
-        warnings_out=warnings,
-    )
+                        if emulate_sidechain and t_idx in sidechain_sources_by_dst:
+                            sc_envs = [
+                                sidechain_envelopes_chunk[s]
+                                for s in sidechain_sources_by_dst[t_idx]
+                                if s in sidechain_envelopes_chunk
+                            ]
+                            if sc_envs:
+                                trig_env = sc_envs[0] if len(sc_envs) == 1 else np.maximum.reduce(sc_envs)
+                                if float(np.max(trig_env)) > 0.08:
+                                    duck_blocks = np.clip(
+                                        1.0 / (1.0 + 4.5 * np.maximum(0.0, trig_env - 0.08) / 0.22),
+                                        0.25,
+                                        1.0,
+                                    )
+                                    buf *= _expand_blocks_to_samples(duck_blocks, cn)[:, None]
 
-    # Pre-limiter peak & clipping audit, then transparent -0.3 dBFS soft-clip safety ceiling.
-    master = np.nan_to_num(master, nan=0.0, posinf=0.0, neginf=0.0)
-    _flush_subnormals(master)
-    raw_peak = float(np.max(np.abs(master))) if master.size else 0.0
+                        if tm["sep_lane"]:
+                            blk = _eval_lane_blocks(
+                                tm["sep_lane"],
+                                default_val=0.5 + 0.5 * float(mt_info.get("stereo_sep", 0.0)),
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            sep_s = (_expand_blocks_to_samples(blk, cn) - np.float32(0.5)) * np.float32(2.0)
+                            mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
+                            side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_s)
+                            buf[:, 0] = mid + side
+                            buf[:, 1] = mid - side
+                        elif abs(float(mt_info.get("stereo_sep", 0.0))) > 1e-4:
+                            sep_v = np.float32(mt_info["stereo_sep"])
+                            mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
+                            side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_v)
+                            buf[:, 0] = mid + side
+                            buf[:, 1] = mid - side
+
+                        if tm["pan_lane"]:
+                            blk = _eval_lane_blocks(
+                                tm["pan_lane"],
+                                default_val=0.5 + 0.5 * float(mt_info.get("pan", 0.0)),
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            pan_curve = (_expand_blocks_to_samples(blk, cn) - np.float32(0.5)) * np.float32(2.0)
+                            _apply_pan_automation(buf, pan_curve)
+                        elif abs(float(mt_info.get("pan", 0.0))) > 1e-4:
+                            g_l, g_r = _pan_gains(float(mt_info["pan"]))
+                            buf[:, 0] *= np.float32(g_l)
+                            buf[:, 1] *= np.float32(g_r)
+
+                        base_vol_pos = float(mt_info.get("volume", _FADER_UNITY))
+                        if tm["vol_lane"]:
+                            blk = _eval_lane_blocks(
+                                tm["vol_lane"],
+                                default_val=base_vol_pos,
+                                win_start_sec=chunk_win_start_sec,
+                                n_samples=cn,
+                                sr=sample_rate,
+                                tempo=tempo,
+                                tempo_map=tempo_map,
+                            )
+                            gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
+                            buf *= _expand_blocks_to_samples(gains, cn)[:, None]
+                        else:
+                            gain = _fl_fader_gain(base_vol_pos)
+                            if abs(gain - 1.0) > 1e-4:
+                                buf *= np.float32(gain)
+
+                    tm["sum_sq"] += _chunked_sum_sq(buf)
+                    buf_pk = float(np.max(np.abs(buf))) if buf.size else 0.0
+                    if buf_pk > tm["peak"]:
+                        tm["peak"] = buf_pk
+
+                    if include_track_stems and t_idx != 0:
+                        _write_stem_chunk(t_idx, mt_info, buf, chunk_start)
+
+                    if emulate_sidechain and t_idx in sidechain_srcs_needed and not mt_muted:
+                        if buf_pk > 1e-4 or sc_cur_state[t_idx] > 1e-4:
+                            sc_env, sc_cur = _compute_sidechain_envelope_blocks_stateful(
+                                buf, sample_rate, _AUTO_BLOCK_SIZE, init_cur=sc_cur_state[t_idx]
+                            )
+                            sidechain_envelopes_chunk[t_idx] = sc_env
+                            sc_cur_state[t_idx] = sc_cur
+
+                    # Sum post-fader track chunk into downstream bus(es) / Master, then immediately release leaf buffer.
+                    if t_idx != 0:
+                        if not mt_muted:
+                            for dst, lvl, is_sc in edges.get(t_idx, ()):
+                                if is_sc:
+                                    continue
+                                dst_buf = mixer_buffers.get(dst)
+                                if dst_buf is None:
+                                    dst_buf = np.zeros((cn, 2), dtype=np.float32)
+                                    mixer_buffers[dst] = dst_buf
+                                send_lane = auto_lanes.get(("mixer_send", t_idx, None, None, dst, None))
+                                if send_lane:
+                                    base_send = _FADER_UNITY if lvl is None else float(lvl)
+                                    blk = _eval_lane_blocks(
+                                        send_lane,
+                                        default_val=base_send,
+                                        win_start_sec=chunk_win_start_sec,
+                                        n_samples=cn,
+                                        sr=sample_rate,
+                                        tempo=tempo,
+                                        tempo_map=tempo_map,
+                                    )
+                                    s_gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
+                                    dst_buf += buf * _expand_blocks_to_samples(s_gains, cn)[:, None]
+                                else:
+                                    s_gain = 1.0 if lvl is None else _fl_fader_gain(float(lvl))
+                                    if s_gain > 1e-6:
+                                        if abs(s_gain - 1.0) < 1e-4:
+                                            dst_buf += buf
+                                        else:
+                                            dst_buf += buf * np.float32(s_gain)
+                        mixer_buffers.pop(t_idx, None)
+                        del buf
+
+                master_chunk = mixer_buffers.pop(0)
+                if pb_board is not None and not pb_failed:
+                    try:
+                        master_chunk = _run_pedalboard_chunk(
+                            pb_board, master_chunk, sample_rate, streaming=is_multi_chunk
+                        )
+                    except Exception as exc:
+                        warnings.append(
+                            f"pedalboard processing failed ({exc}); falling back to Tier 1 DSP output."
+                        )
+                        pb_failed = True
+                        engine = "dsp"
+
+                master_chunk = np.nan_to_num(master_chunk, nan=0.0, posinf=0.0, neginf=0.0)
+                _flush_subnormals(master_chunk)
+                chunk_raw_pk = float(np.max(np.abs(master_chunk))) if master_chunk.size else 0.0
+                if chunk_raw_pk > raw_peak:
+                    raw_peak = chunk_raw_pk
+
+                if not is_multi_chunk:
+                    limited = _soft_clip_master(master_chunk, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
+                    _emit_limited_master(master_wf, limited)
+                else:
+                    halo = min(_LIMITER_HALO_SAMPLES, cn // 2)
+                    if lim_pending_tail is None:
+                        if halo > 0 and chunk_end < n_samples:
+                            lim_full = _soft_clip_master(
+                                master_chunk, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate
+                            )
+                            _emit_limited_master(master_wf, lim_full[:-halo])
+                            ctx_start = max(0, cn - 2 * halo)
+                            lim_prev_ctx = master_chunk[ctx_start : cn - halo].copy()
+                            lim_pending_tail = master_chunk[cn - halo :].copy()
+                        else:
+                            lim_full = _soft_clip_master(
+                                master_chunk, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate
+                            )
+                            _emit_limited_master(master_wf, lim_full)
+                    else:
+                        prev_len = lim_prev_ctx.shape[0] if lim_prev_ctx is not None else 0
+                        pend_len = lim_pending_tail.shape[0]
+                        parts = [lim_prev_ctx, lim_pending_tail, master_chunk] if lim_prev_ctx is not None else [lim_pending_tail, master_chunk]
+                        work = np.concatenate(parts, axis=0)
+                        lim_work = _soft_clip_master(work, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
+                        if halo > 0 and chunk_end < n_samples:
+                            _emit_limited_master(master_wf, lim_work[prev_len : prev_len + pend_len + cn - halo])
+                            ctx_start = max(0, work.shape[0] - 2 * halo)
+                            lim_prev_ctx = work[ctx_start : work.shape[0] - halo].copy()
+                            lim_pending_tail = work[work.shape[0] - halo :].copy()
+                        else:
+                            _emit_limited_master(master_wf, lim_work[prev_len:])
+                            lim_prev_ctx = None
+                            lim_pending_tail = None
+                del master_chunk
+
+            # Flush any remaining limiter halo tail.
+            if lim_pending_tail is not None:
+                prev_len = lim_prev_ctx.shape[0] if lim_prev_ctx is not None else 0
+                work = np.concatenate([lim_prev_ctx, lim_pending_tail], axis=0) if lim_prev_ctx is not None else lim_pending_tail
+                lim_work = _soft_clip_master(work, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
+                _emit_limited_master(master_wf, lim_work[prev_len:])
+
+        if not eff_overwrite and out_wav.exists():
+            raise FileExistsError(f"output_path already exists: {out_wav}; pass overwrite=True to replace it")
+        os.replace(tmp_master_path, out_wav)
+    finally:
+        if tmp_master_path.exists():
+            try:
+                tmp_master_path.unlink()
+            except OSError:
+                pass
+        # Always close any still-open stem writers cleanly on error.
+        for s_h in stem_handles.values():
+            try:
+                s_h["wf"].close()
+            except Exception:
+                pass
+
+    # Finalize per-channel silence, per-track RMS, and optional stems.
+    denom_samples = max(1, n_samples * 2)
+    for cm in active_ch_meta.values():
+        ch_rms = math.sqrt(cm["sum_sq"] / float(denom_samples))
+        if _linear_to_dbfs(ch_rms) < _SILENCE_RMS_THRESH_DBFS and cm["ch"]["name"] not in silent_channels:
+            silent_channels.append(cm["ch"]["name"])
+
+    track_rms_dbfs: dict[str, float] = {}
+    for t_idx in topo_order:
+        tm = track_meta_cache[t_idx]
+        t_rms = math.sqrt(tm["sum_sq"] / float(denom_samples))
+        t_rms_db = round(_linear_to_dbfs(t_rms), 2)
+        track_rms_dbfs[str(t_idx)] = t_rms_db
+        s_h = stem_handles.get(t_idx)
+        if s_h is not None:
+            if t_rms_db > _SILENCE_RMS_THRESH_DBFS:
+                os.replace(s_h["tmp"], s_h["path"])
+                stems_result[str(t_idx)] = {
+                    "track": t_idx,
+                    "name": tm["info"]["name"],
+                    "path": str(s_h["path"]),
+                    "rms_dbfs": t_rms_db,
+                    "peak_dbfs": round(_linear_to_dbfs(tm["peak"]), 2),
+                }
+            elif s_h["tmp"].exists():
+                try:
+                    s_h["tmp"].unlink()
+                except OSError:
+                    pass
+
     raw_peak_dbfs = _linear_to_dbfs(raw_peak)
     clipping = raw_peak > 1.0
     if clipping:
@@ -3796,28 +4688,21 @@ def render_flp_preview(
             f"Master signal exceeded 0.0 dBFS before safety limiter (raw peak {raw_peak_dbfs:+.2f} dBFS)."
         )
 
-    master_out = _soft_clip_master(master, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
-    _flush_subnormals(master_out)
-    final_peak = float(np.max(np.abs(master_out))) if master_out.size else 0.0
-    final_rms = math.sqrt(float(np.mean(master_out.astype(np.float64) ** 2))) if master_out.size else 0.0
+    final_rms = math.sqrt(final_sum_sq / float(denom_samples)) if n_samples > 0 else 0.0
     peak_dbfs = _linear_to_dbfs(final_peak)
     rms_dbfs = _linear_to_dbfs(final_rms)
     is_silent = final_peak < 1e-5 or rms_dbfs < _SILENCE_RMS_THRESH_DBFS
     if is_silent:
         warnings.append("Rendered audio is silent.")
 
-    # Write 16-bit stereo PCM WAV atomically.
-    _write_stereo_wav_atomic(
-        out_wav,
-        master_out,
-        sample_rate,
-        overwrite=overwrite or (output_path is None),
-    )
-
     # Automated BS.1770 loudness & phase audit.
     integrated_lufs: float | None = None
     true_peak_dbtp: float | None = None
-    stereo_corr: float | None = _stereo_correlation(master_out)
+    stereo_corr: float | None = (
+        float(max(-1.0, min(1.0, corr_lr / math.sqrt(corr_ll * corr_rr))))
+        if (n_samples >= 32 and corr_ll > 1e-12 and corr_rr > 1e-12)
+        else None
+    )
     low_corr: float | None = None
     phase_issues: list[str] = []
 
