@@ -30,7 +30,7 @@ was clicked by hand.</sub>
   media attachments, `ctx.report_progress`, `ctx.elicit`, non-blocking background jobs,
   and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 291 individual typed
   tools). Also ships **10 resources** (7 live `fl://*` views + `fl://profile` +
-  `fl://telemetry` + **Session Console 3.0** `ui://flmcp/session-console`) and **12 guided
+  `fl://telemetry` + **Session Console 3.0** `ui://flmcp/session-console`) and **15 guided
   prompts** with argument completions.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
@@ -209,10 +209,11 @@ Without uv: `pip install flmcp-studio`, then use `"command": "python", "args": [
 > *"Analyse `C:\samples\break.wav`, detect key and tempo, and flip it into a
 > 174 BPM drum & bass loop with the track's own melody on top."*
 
-The 12 built-in **prompts** (with `@mcp.completion()` argument suggestions: *Make a Beat*,
+The 15 built-in **prompts** (with `@mcp.completion()` argument suggestions: *Make a Beat*,
 *Write a Chord Progression*, *Hum to Melody*, *Flip Audio to Drum & Bass*, *Review a Mix*,
 *Project Overview*, *Version-Safe Arrangement Edit*, *Master to a Reference*,
-*Vocal Production*, *Build Drum Kit*, *Arrange from Reference*, and *First-Run Setup*)
+*Vocal Production*, *Build Drum Kit*, *Arrange from Reference*, *First-Run Setup*,
+*Match Reference Mix*, *Export Release Pack*, and *Create FL Script*)
 appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 
 ## Tools

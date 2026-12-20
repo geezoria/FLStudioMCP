@@ -393,13 +393,17 @@ def _sanitize_delivery_compliance(raw: Any) -> dict[str, Any] | None:
         status = raw_status if raw_status in _DELIVERY_STATUSES else "warn"
         notes: list[str] = []
         raw_notes = entry.get("notes")
-        if isinstance(raw_notes, list):
-            for note in raw_notes:
-                cleaned = _bounded_str(note, max_len=180)
-                if cleaned:
-                    notes.append(cleaned)
-                if len(notes) >= 3:
-                    break
+        if isinstance(raw_notes, str):
+            raw_notes = [raw_notes]
+        elif not isinstance(raw_notes, list):
+            single_note = entry.get("note")
+            raw_notes = [single_note] if isinstance(single_note, str) else []
+        for note in raw_notes:
+            cleaned = _bounded_str(note, max_len=180)
+            if cleaned:
+                notes.append(cleaned)
+            if len(notes) >= 3:
+                break
         tgt_lufs = _clamped_fnum(entry.get("target_lufs"), -60.0, 0.0, 1)
         max_tp = _clamped_fnum(entry.get("max_true_peak_dbtp"), -12.0, 0.0, 1)
         out_entry: dict[str, Any] = {
@@ -516,8 +520,8 @@ def _sanitize_mixer_tracks(raw: Any) -> list[dict[str, Any]]:
             "volume": vol_norm,
             "volume_db": vol_db,
             "pan": pan,
-            "is_muted": bool(item.get("is_muted", False)),
-            "is_solo": bool(item.get("is_solo", False)),
+            "is_muted": bool(item.get("is_muted", item.get("muted", False))),
+            "is_solo": bool(item.get("is_solo", item.get("solo", False))),
             "color": color,
         })
     tracks.sort(key=lambda t: (t["index"] != 0, t["index"]))
@@ -540,13 +544,20 @@ def _sanitize_health(raw: Any) -> dict[str, Any] | None:
             label = _bounded_str(chk.get("label") or chk.get("step") or cid, max_len=80)
             if not label:
                 continue
-            raw_st = str(chk.get("status") or "warn").strip().lower()
+            raw_st = str(chk.get("status") or chk.get("state") or "warn").strip().lower()
+            if raw_st == "ok":
+                raw_st = "pass"
+            elif raw_st in ("error", "err"):
+                raw_st = "fail"
             status = raw_st if raw_st in _HEALTH_STATUSES else "warn"
             entry: dict[str, Any] = {
                 "id": cid or label.lower().replace(" ", "_"),
                 "label": label,
                 "status": status,
-                "summary": _bounded_str(chk.get("summary"), max_len=200) or "",
+                "summary": _bounded_str(
+                    chk.get("summary") or chk.get("detail") or chk.get("message"),
+                    max_len=200,
+                ) or "",
             }
             hint = _bounded_str(chk.get("hint"), max_len=240)
             if hint:

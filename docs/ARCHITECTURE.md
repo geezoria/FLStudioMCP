@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **291 capabilities**, or `FLMCP_TOOLSETS=all` for all **291** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **12 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **291 capabilities**, or `FLMCP_TOOLSETS=all` for all **291** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **15 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete / edit notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -202,7 +202,7 @@ and 80-byte playlist rows.
   middleware (`serialize_fl_calls`), records mutating calls to the Action
   Journal, registers tools (`tools/`), all 10 resources (`resources/project.py`
   for the 7 live `fl://*` views plus `fl://profile`, `fl://telemetry`, and
-  `ui://flmcp/session-console`), and 12 prompts (`prompts.py`), and supplies the
+  `ui://flmcp/session-console`), and 15 prompts (`prompts.py`), and supplies the
   model-facing `instructions`.
 - `tools/_meta.py` — `ToolRegistrar.read(title)` / `.write(title, destructive=)`
   attach MCP tool annotations (`readOnlyHint`, `destructiveHint`,
@@ -215,10 +215,11 @@ and 80-byte playlist rows.
   Flat presets (`core` 56, `lean` 64, `mix` 85, `all` 291) or individual groups
   can be chosen at startup or loaded dynamically via `fl_enable_toolsets`
   (`tools/list_changed`).
-- `prompts.py` — **12 guided prompts** (`make_beat`, `write_chord_progression`,
+- `prompts.py` — **15 guided prompts** (`make_beat`, `write_chord_progression`,
   `hum_to_melody`, `flip_song_to_dnb`, `mix_check`, `project_overview`,
   `version_safe_arrange`, `master_to_reference`, `vocal_production`,
-  `build_kit_workflow`, `arrange_from_reference`, `first_run_setup`) with
+  `build_kit_workflow`, `arrange_from_reference`, `first_run_setup`,
+  `match_reference_mix`, `export_release_pack`, `create_fl_script`) with
   `@mcp.completion()` argument completions for genres, keys, moods, templates,
   vocal/kit styles, BPMs, bars, and target LUFS.
 - `mcp_ux.py` — MCP 2.x rich-media and interaction layer: turns `_media` file

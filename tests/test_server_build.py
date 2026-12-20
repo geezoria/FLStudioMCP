@@ -190,8 +190,20 @@ def test_mcp_prompts_list_and_render():
             {},
             ("fl_ping", "fl_setup", "[audio]"),
         ),
+        "match_reference_mix": (
+            {"reference_path": r"C:\Music\Reference.wav"},
+            (r"C:\Music\Reference.wav", "match_reference"),
+        ),
+        "export_release_pack": (
+            {"flp_path": r"C:\Music\Song.flp", "output_dir": r"C:\Music\Delivery"},
+            (r"C:\Music\Song.flp", r"C:\Music\Delivery", "delivery_pack"),
+        ),
+        "create_fl_script": (
+            {"goal": "Euclidean arpeggiator"},
+            ("Euclidean arpeggiator", "script_list", "script_generate"),
+        ),
     }
-    assert len(workflows) == 12
+    assert len(workflows) == 15
 
     async def exercise():
         async with Client(build_app()) as client:
