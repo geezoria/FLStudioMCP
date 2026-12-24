@@ -535,14 +535,12 @@ def _select_factory_graft_for_voice(
         if allow_version_bump and target_version != (26, 99, 99):
             tv_candidates.append((26, 99, 99))
 
-        seen_q: set[str] = set()
-        candidates: list[Path] = []
+        unique_queries: dict[str, str] = {}
         for q in queries:
-            q_low = q.casefold()
-            if q_low in seen_q:
-                continue
-            seen_q.add(q_low)
-            for row in factory_patches.list_factory_presets("Sytrus", character=q, limit=12):
+            unique_queries.setdefault(q.casefold(), q)
+        candidates: list[Path] = []
+        for rows in factory_patches.list_factory_presets_multi("Sytrus", list(unique_queries.values()), limit=12):
+            for row in rows:
                 raw_p = str(row.get("path") or "")
                 if not raw_p or flp_builder._is_generic_init_fst_path(raw_p, "Sytrus"):
                     continue

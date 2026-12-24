@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
@@ -453,17 +454,68 @@ def test_list_factory_presets_character_ranking_and_mtime_cache(tmp_path: Path):
     assert warm_rows[0]["score"] > warm_rows[1]["score"] > 0
 
     # Cache hit verified on repeat call, and clear_cache resets it cleanly.
-    hits_before = factory_patches._list_preset_records_cached.cache_info().hits
+    hits_before = factory_patches._score_preset_records.cache_info().hits
     again = factory_patches.list_factory_presets("Sytrus", character="warm pad", limit=2, preset_roots=[tmp_path])
     assert again == warm_rows
-    assert factory_patches._list_preset_records_cached.cache_info().hits > hits_before
+    assert factory_patches._score_preset_records.cache_info().hits > hits_before
 
     factory_patches.clear_cache()
     assert factory_patches._list_preset_records_cached.cache_info().currsize == 0
+    assert factory_patches._score_preset_records.cache_info().currsize == 0
 
     # Non-matching character returns empty list; limit <= 0 returns empty list.
     assert factory_patches.list_factory_presets("Sytrus", character="unmatched_xyz", preset_roots=[tmp_path]) == []
     assert factory_patches.list_factory_presets("Sytrus", limit=0, preset_roots=[tmp_path]) == []
+
+
+def test_list_factory_presets_multi_matches_single_queries_and_checks_the_disk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gen = tmp_path / "Generators"
+    _make_generator_fst(gen, "Sytrus", "Default.fst", "Sytrus", b"\x01" * 16)
+    _make_generator_fst(gen, "Sytrus/Pad", "Warm.fst", "Sytrus", b"\x02" * 16)
+    _make_generator_fst(gen, "Sytrus/Pad", "Airy.fst", "Sytrus", b"\x03" * 16)
+    _make_generator_fst(gen, "Sytrus/Bass", "Sub Bass.fst", "Sytrus", b"\x04" * 16)
+    factory_patches.clear_cache()
+
+    queries = ["warm pad", None, "bass", "unmatched_xyz", "warm pad"]
+    single = [
+        factory_patches.list_factory_presets("Sytrus", character=q, limit=3, preset_roots=[tmp_path]) for q in queries
+    ]
+    assert [bool(rows) for rows in single] == [True, True, True, False, True]
+
+    walks: list[Path] = []
+    real_sig = factory_patches._tree_dir_mtime_sig
+    monkeypatch.setattr(factory_patches, "_tree_dir_mtime_sig", lambda path: walks.append(path) or real_sig(path))
+    assert factory_patches.list_factory_presets_multi("Sytrus", queries, limit=3, preset_roots=[tmp_path]) == single
+    assert len(walks) == 1
+
+    assert factory_patches.list_factory_presets_multi("Sytrus", [], preset_roots=[tmp_path]) == []
+    assert factory_patches.list_factory_presets_multi("Sytrus", queries, limit=0, preset_roots=[tmp_path]) == [[]] * 5
+    assert factory_patches.list_factory_presets_multi("", ["pad"], preset_roots=[tmp_path]) == [[]]
+
+
+def test_list_factory_presets_sees_presets_added_and_removed_after_a_cached_query(tmp_path: Path):
+    gen = tmp_path / "Generators"
+    first = _make_generator_fst(gen, "Sytrus/Pad", "Warm.fst", "Sytrus", b"\x02" * 16)
+    pad_dir = first.parent
+
+    def names() -> list[str]:
+        rows = factory_patches.list_factory_presets("Sytrus", character="pad", preset_roots=[tmp_path])
+        return sorted(row["name"] for row in rows)
+
+    os.utime(pad_dir, (1_000_000_000, 1_000_000_000))
+    factory_patches.clear_cache()
+    assert names() == names() == ["Warm"]
+
+    second = _make_generator_fst(gen, "Sytrus/Pad", "Airy.fst", "Sytrus", b"\x03" * 16)
+    os.utime(pad_dir, (1_000_000_100, 1_000_000_100))
+    assert names() == ["Airy", "Warm"]
+
+    # Even when the folder's timestamp doesn't move, a deleted file must not be offered.
+    second.unlink()
+    os.utime(pad_dir, (1_000_000_100, 1_000_000_100))
+    assert names() == ["Warm"]
 
 
 def test_flp_builder_and_midi_to_flp_wire_character_into_factory_graft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
