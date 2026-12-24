@@ -8,6 +8,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 ### Changed
 
 - **Faster monophonic voice and melody transcription (`pitch_tracking.py`, `voice_to_midi.py`).** The search for the most likely pitch path skips jumps that pYIN rules out. It uses about 8x less CPU, which makes pitch tracking as a whole about 5x cheaper, and finds the same notes.
+- **Faster path checks (`path_guard.py`).** The resolved list of sensitive locations is reused until the home folder, the environment or any folder or link on the way to them changes, instead of being resolved from disk on every guarded path. A guarded path takes about 8-14x less CPU. What is blocked stays the same.
+- **Faster factory preset lookups (`factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`).** Ranked preset lists are cached until the plugin's preset folders change, and the new `list_factory_presets_multi` answers several queries about one plugin with a single check of the disk. The preset search behind beat sketches and MIDI-to-FLP uses about 8x less CPU once warm and picks the same presets.
 
 ## [2.0.0] — 2026-12-20
 

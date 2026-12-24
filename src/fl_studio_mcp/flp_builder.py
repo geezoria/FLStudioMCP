@@ -3728,8 +3728,7 @@ def _probe_factory_melodic_graft(
             if not compact_plugin:
                 continue
             scored: dict[Path, tuple[int, int, str]] = {}
-            for q in queries:
-                rows = factory_patches.list_factory_presets(cand_plugin, character=q, limit=40)
+            for rows in factory_patches.list_factory_presets_multi(cand_plugin, queries, limit=40):
                 for row in rows:
                     p_str = str(row.get("path") or "")
                     if not p_str or _is_generic_init_fst_path(p_str, cand_plugin):

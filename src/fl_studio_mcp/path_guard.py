@@ -14,6 +14,7 @@ import logging
 import ntpath
 import os
 import re
+import stat
 import sys
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Literal
@@ -274,15 +275,17 @@ def allowed_roots() -> list[Path]:
     return roots
 
 
-def _sensitive_rules() -> list[tuple[Path, str, bool]]:
+def _sensitive_rules(watch: list[Path] | None = None) -> list[tuple[Path, str, bool]]:
     """Return ``(resolved_path, category, is_directory)`` rules for the active platform.
 
-    Computed dynamically so environment overrides (e.g. ``HOME``/``USERPROFILE``
-    or ``SystemRoot`` in tests) take effect immediately.
+    Always resolves every rule from disk; :func:`_active_rules` decides when that is needed.
+    ``watch`` collects the unresolved paths the result depends on.
     """
     rules: list[tuple[Path, str, bool]] = []
 
     def _add(p: Path, category: str, *, is_dir: bool = True) -> None:
+        if watch is not None:
+            watch.append(p)
         try:
             resolved = _resolve_path(p)
         except ValueError:
@@ -346,6 +349,72 @@ def _sensitive_rules() -> list[tuple[Path, str, bool]]:
     return rules
 
 
+_Rule = tuple[Path, str, bool, PurePath]  # resolved path, category, is_directory, _path_key(path)
+
+# (inputs, watched components, their state, rules) of the last resolution. Replaced as one tuple, so
+# threads never see a mix of two.
+_rules_cache: tuple[tuple[str, ...], tuple[str, ...], tuple[object, ...], tuple[_Rule, ...]] | None = None
+
+
+def _rule_inputs() -> tuple[str, ...] | None:
+    """The settings the rules are built from, or None when their resolution must not be cached."""
+    try:
+        home = str(Path.home())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    inputs = [home]
+    if sys.platform == "win32":
+        if os.name != "nt":
+            return None  # simulated platform
+        inputs.append(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+        if any("~" in p for p in inputs):
+            return None  # 8.3 short names resolve to a long name that lstat() doesn't show
+    # A relative path also depends on the working directory.
+    return (sys.platform, *inputs) if all(os.path.isabs(p) for p in inputs) else None
+
+
+def _component_state(components: tuple[str, ...]) -> tuple[object, ...]:
+    """What decides how ``components`` resolve: which exist, which are links, and where links lead."""
+    state: list[object] = []
+    for comp in components:
+        try:
+            st = os.lstat(comp)
+        except (OSError, ValueError):
+            state.append(None)
+            continue
+        # Junctions and other reparse points are links too, but not S_ISLNK.
+        is_link = stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        state.append((st.st_dev, st.st_ino, os.path.realpath(comp) if is_link else None))
+    return tuple(state)
+
+
+def _active_rules() -> tuple[_Rule, ...]:
+    """:func:`_sensitive_rules` with match keys, resolved again only when the answer could differ.
+
+    Resolving about 20 paths for every guarded file took most of the guard's time. A path without a
+    link in any component resolves to itself, so each call checks the components with ``lstat`` and
+    follows links again. A changed ``HOME``/``USERPROFILE``/``SystemRoot``, or a directory that became
+    a link or points elsewhere, therefore takes effect on the next call.
+    """
+    global _rules_cache
+    inputs = _rule_inputs()
+    cached = _rules_cache
+    if inputs is not None and cached is not None and cached[0] == inputs and _component_state(cached[1]) == cached[2]:
+        return cached[3]
+    if inputs is None:
+        return tuple((p, cat, is_dir, _path_key(p)) for p, cat, is_dir in _sensitive_rules())
+
+    # Read the state on both sides of the resolution: a link swapped in between is not cached.
+    watch: list[Path] = [Path.home()]
+    rules = tuple((p, cat, is_dir, _path_key(p)) for p, cat, is_dir in _sensitive_rules(watch))
+    components = tuple(dict.fromkeys(str(c) for p in watch for c in (p, *p.parents)))
+    before = _component_state(components)
+    again = tuple((p, cat, is_dir, _path_key(p)) for p, cat, is_dir in _sensitive_rules())
+    if again == rules and _component_state(components) == before:
+        _rules_cache = (inputs, components, before, again)
+    return again
+
+
 def _explicitly_allowed(resolved: Path, target: Path, roots: list[Path], *, is_dir: bool) -> bool:
     """True when an ``FLMCP_ALLOWED_DIRS`` root explicitly targets ``target`` (or inside it)."""
     if not roots:
@@ -379,8 +448,9 @@ def _match_sensitive_local(
 ) -> str | None:
     """Return blocked category name if ``local_path`` matches a sensitive rule without explicit opt-in."""
     allow_check = resolved_path if resolved_path is not None else local_path
-    for target, category, is_dir in _sensitive_rules():
-        matched = _is_within(local_path, target) if is_dir else (_path_key(local_path) == _path_key(target))
+    local_key = _path_key(local_path)
+    for target, category, is_dir, target_key in _active_rules():
+        matched = local_key.is_relative_to(target_key) if is_dir else local_key == target_key
         if matched:
             if _explicitly_allowed(allow_check, target, roots, is_dir=is_dir):
                 return None

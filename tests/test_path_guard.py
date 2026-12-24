@@ -677,3 +677,109 @@ def test_usr_merged_symlinked_sensitive_dir_still_blocks_external_target(
     assert path_guard.is_sensitive_path(fake_sbin / "init") is not None
     with pytest.raises(ValueError, match="Refusing"):
         path_guard.guard_path(fake_sbin / "init", mode="read")
+
+
+# ---------------------------------------------------------------------------
+# Rule cache: fast, and never stale
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cached_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A fake home whose rules are cached when the temp folder allows it."""
+    home = tmp_path.resolve() / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(path_guard, "_rules_cache", None)
+    if path_guard._rule_inputs() is None:
+        pytest.skip("this machine's paths are not cacheable (8.3 short names)")
+    return home
+
+
+def _link_dir(src: Path, dst: Path) -> None:
+    try:
+        os.symlink(dst, src, target_is_directory=True)
+    except OSError:
+        made = sys.platform == "win32" and subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(src), str(dst)], capture_output=True).returncode == 0
+        if not made:
+            pytest.skip("OS user does not have symlink or junction creation privileges")
+
+
+def _count_resolutions(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls = [0]
+    real = path_guard._sensitive_rules
+
+    def counting(watch: list[Path] | None = None) -> list[tuple[Path, str, bool]]:
+        calls[0] += 1
+        return real(watch)
+
+    monkeypatch.setattr(path_guard, "_sensitive_rules", counting)
+    return calls
+
+
+def test_rules_are_resolved_once_for_repeated_guards(
+    monkeypatch: pytest.MonkeyPatch, cached_home: Path, tmp_path: Path,
+) -> None:
+    calls = _count_resolutions(monkeypatch)
+    path_guard.guard_path(tmp_path / "a.wav")
+    first = calls[0]
+    for i in range(20):
+        path_guard.guard_path(tmp_path / f"b{i}.wav", mode="write")
+    assert calls[0] == first
+    fresh = [(p, cat, is_dir) for p, cat, is_dir, _key in path_guard._active_rules()]
+    assert fresh == path_guard._sensitive_rules()
+
+
+def test_cached_rules_follow_a_directory_that_becomes_a_link_and_moves(cached_home: Path, tmp_path: Path) -> None:
+    vault_a, vault_b = tmp_path / "vault_a", tmp_path / "vault_b"
+    vault_a.mkdir()
+    vault_b.mkdir()
+    ssh = cached_home / ".ssh"
+    assert path_guard.is_sensitive_path(vault_a / "id_rsa") is None  # caches the rules
+
+    _link_dir(ssh, vault_a)
+    assert "SSH" in str(path_guard.is_sensitive_path(vault_a / "id_rsa"))
+    assert path_guard.is_sensitive_path(vault_b / "id_rsa") is None
+
+    if ssh.is_symlink():
+        ssh.unlink()
+    else:
+        os.rmdir(ssh)  # removes the junction, not what it points to
+    _link_dir(ssh, vault_b)
+    assert "SSH" in str(path_guard.is_sensitive_path(vault_b / "id_rsa"))
+    assert path_guard.is_sensitive_path(vault_a / "id_rsa") is None
+    assert "SSH" in str(path_guard.is_sensitive_path(ssh / "id_rsa"))
+
+
+def test_cached_rules_follow_a_linked_parent_directory(cached_home: Path, tmp_path: Path) -> None:
+    real_config = tmp_path / "dotfiles"
+    (real_config / "gh").mkdir(parents=True)
+    assert path_guard.is_sensitive_path(real_config / "gh" / "hosts.yml") is None
+    _link_dir(cached_home / ".config", real_config)
+    assert "GitHub" in str(path_guard.is_sensitive_path(real_config / "gh" / "hosts.yml"))
+
+
+def test_cached_rules_follow_the_environment(
+    monkeypatch: pytest.MonkeyPatch, cached_home: Path, tmp_path: Path,
+) -> None:
+    other = tmp_path.resolve() / "other_home"
+    other.mkdir()
+    assert path_guard.is_sensitive_path(other / ".aws" / "credentials") is None
+    monkeypatch.setenv("HOME", str(other))
+    monkeypatch.setenv("USERPROFILE", str(other))
+    assert "AWS" in str(path_guard.is_sensitive_path(other / ".aws" / "credentials"))
+    assert path_guard.is_sensitive_path(cached_home / ".aws" / "credentials") is None
+
+
+def test_rules_that_depend_on_more_than_links_are_not_cached(
+    monkeypatch: pytest.MonkeyPatch, cached_home: Path,
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("relative_home")))
+    assert path_guard._rule_inputs() is None
+    if sys.platform == "win32":
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path(r"C:\Users\LONGNA~1")))
+        assert path_guard._rule_inputs() is None
+    assert path_guard._active_rules()
+    assert path_guard._rules_cache is None
