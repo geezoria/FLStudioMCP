@@ -34,6 +34,7 @@ import re
 import secrets
 import select
 import socket
+import socketserver
 import sys
 import tempfile
 import threading
@@ -2102,6 +2103,12 @@ class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
     ) -> None:
         self.console_server = console_server
         super().__init__(server_address, handler_class)
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind also looks up the host's full name, which can take 35 s on macOS
+        # and is never used here.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc, _ = sys.exc_info()

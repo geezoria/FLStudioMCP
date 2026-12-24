@@ -126,6 +126,15 @@ def test_console_server_accepts_localhost_and_binds_loopback():
         assert len(srv.token) >= 24
 
 
+def test_console_server_starts_without_a_host_name_lookup(monkeypatch):
+    def lookup(*_args: Any) -> str:
+        raise AssertionError("a reverse DNS lookup can block for 35 s on macOS")
+
+    monkeypatch.setattr(console_server.socket, "getfqdn", lookup)
+    with console_server.ConsoleServer(port=0, state_provider=_sample_state) as srv:
+        assert srv.port > 0
+
+
 # --------------------------------------------------------------------------- Real loopback HTTP
 
 
