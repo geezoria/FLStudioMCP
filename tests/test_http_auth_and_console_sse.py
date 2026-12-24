@@ -392,6 +392,7 @@ def test_console_sse_security_invariants_and_methods():
         assert st == 405 and json.loads(body)["error"] == "method_not_allowed"
 
 
+@pytest.mark.timing
 def test_console_sse_realtime_push_latency_and_action_broadcast():
     current_bpm = [128.0]
 
@@ -481,6 +482,7 @@ def test_console_sse_realtime_push_latency_and_action_broadcast():
         th.join(timeout=2.0)
 
 
+@pytest.mark.timing
 def test_console_sse_heartbeat_subscriber_cap_and_non_blocking_stop():
     srv = console_server.ConsoleServer(
         port=0,

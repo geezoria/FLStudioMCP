@@ -215,6 +215,7 @@ def test_sec_f8_batch_dot_float32_blobs_sanitizes_non_finite_and_checks_length(
 
 
 @needs_dsp
+@pytest.mark.timing
 def test_r6_6_similar_to_plus_query_20k_under_70ms_and_omits_json_cols(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

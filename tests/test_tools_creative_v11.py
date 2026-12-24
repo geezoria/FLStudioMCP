@@ -289,7 +289,7 @@ def test_audio_build_kit_preserves_media_preview_through_mcp(
         return {
             "ok": True,
             "results": [
-                {"path": str(p), "filename": p.name, "folder": str(p.parent), "category": cat}
+                {"path": str(p), "filename": p.name, "folder": p.parent.name, "category": cat}
                 for p in mapping.get(cat, [])
             ],
         }

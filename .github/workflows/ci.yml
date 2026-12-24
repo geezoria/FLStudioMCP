@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # pytest-xdist already uses every core; numpy threads on top of that only fight over them.
+  OPENBLAS_NUM_THREADS: 1
+  OMP_NUM_THREADS: 1
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -40,7 +45,9 @@ jobs:
       - name: Byte-compile FL-side scripts (FL bundles Python 3.12)
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -n auto --dist loadfile -m "not timing"
+      - name: Tests with a wall-clock budget (one at a time)
+        run: python -m pytest -m timing
       - name: docs/TOOLS.md is in sync with the tool registry
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/gen_tools_doc.py --check
@@ -76,7 +83,9 @@ jobs:
       - name: Byte-compile FL-side scripts (FL bundles Python 3.12)
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -n auto --dist loadfile -m "not timing"
+      - name: Tests with a wall-clock budget (one at a time)
+        run: python -m pytest -m timing
       - name: FLBench (100/100)
         if: matrix.python == '3.12'
         run: python scripts/run_flbench.py --strict

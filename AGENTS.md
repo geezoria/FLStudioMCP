@@ -26,7 +26,8 @@ If you change the wire format, bump `PROTOCOL` on **both** sides.
 ```bash
 pip install -e ".[dev]"                  # dev setup (.venv already exists on the maintainer's machine)
 ruff check .                             # lint (pyflakes rules)
-pytest                                   # offline, ~10 s, no FL needed
+pytest                                   # offline, several minutes, no FL needed
+pytest -n auto --dist loadfile -m "not timing"   # the same in parallel, as CI runs it; then `pytest -m timing`
 python -m py_compile fl_bridge/device_FLStudioMCP.py
 python scripts/gen_tools_doc.py          # regenerate docs/TOOLS.md after any tool change (CI checks it)
 python -m fl_studio_mcp doctor           # diagnose a live install
@@ -60,7 +61,8 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
 4. **Tests.** Add bridge handler tests in `tests/test_bridge_handlers.py`. They
    import the bridge against `fl-studio-api-stubs`, which catches wrong arity
    and wrong argument order. Add server-side tests when the tool has its own
-   logic.
+   logic. Mark a test that asserts a wall-clock budget with `@pytest.mark.timing`, and
+   don't rely on state another test file left behind: CI runs the files in parallel.
 5. Run `scripts/gen_tools_doc.py`, then add a `CHANGELOG.md` entry under *Unreleased*.
 
 ## FL API pitfalls (verified)

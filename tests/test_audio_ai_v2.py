@@ -215,6 +215,7 @@ def test_v1_sqlite_schema_migrates_safely_and_reads_unmigrated(tmp_path):
 
 
 @needs_dsp
+@pytest.mark.timing
 def test_opaque_semantic_search_accuracy_and_literal_priority(tmp_path):
     from fl_studio_mcp import bench_suite
 
@@ -749,6 +750,7 @@ def test_bs_roformer_4stem_direct_and_unavailable_error(tmp_path, monkeypatch):
     assert set(res["stems"].keys()) == set(stem_separation.STEM_NAMES)
 
 
+@pytest.mark.timing
 def test_semantic_query_latency_stays_fast_at_1000_samples(tmp_path):
     db = tmp_path / "scale1000.sqlite"
     conn = sample_library._open_db(db)

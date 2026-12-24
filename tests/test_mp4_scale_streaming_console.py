@@ -468,6 +468,7 @@ def test_mp4_wavpack_wv_decoding_fallback_and_single_hint_warning(
 
 
 @needs_numpy
+@pytest.mark.timing
 def test_mp4_sample_library_20k_blob_migration_speed_and_indexes(tmp_path: Path) -> None:
     import numpy as np
 
