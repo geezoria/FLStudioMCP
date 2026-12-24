@@ -16,7 +16,17 @@ import pytest
 from anyio import run
 from mcp.client import Client
 
-from fl_studio_mcp import action_journal, bridge_client, cli, fl_render, loudness, project_memory, session_console
+from fl_studio_mcp import (
+    action_journal,
+    bridge_client,
+    cli,
+    fl_render,
+    job_manager,
+    loudness,
+    project_memory,
+    session_console,
+    variations,
+)
 from fl_studio_mcp.server import build_app
 from fl_studio_mcp.tools import (
     channels as ch_tools,
@@ -513,9 +523,12 @@ def test_session_console_payload_trimmed_under_3kb_and_journal_truncates_errors(
     raw_mem_bytes = len(json.dumps(mem))
     assert raw_mem_bytes > 12_000
 
-    # The journal and the telemetry are process-wide: start clean whatever ran before.
+    # These are process-wide and part of the payload: start clean whatever ran before.
     monkeypatch.setattr(action_journal, "_DEFAULT_JOURNAL", action_journal.ActionJournal())
+    monkeypatch.setattr(variations, "get_takes_store", variations.TakesStore)
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
     session_console.clear_telemetry()
+    job_manager.reset_job_manager(wait=True)
 
     class _Offline:
         def is_connected(self) -> bool:

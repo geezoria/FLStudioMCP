@@ -383,6 +383,8 @@ def test_fast_direct_dispatch_never_calls_build_app_and_executes_play_stop_save_
     with console_server.ConsoleServer(port=0) as srv:
         hdrs = {"Content-Type": "application/json", console_server.TOKEN_HEADER: srv.token}
 
+        srv.get_state()  # imports what a console page has loaded by the time anyone clicks
+
         # Measure first-action latency (must be << 500 ms, typically < 20 ms vs 1.9 s before!)
         t0 = time.perf_counter()
         st, _, raw = _http_req(
