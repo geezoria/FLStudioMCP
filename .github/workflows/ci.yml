@@ -27,13 +27,19 @@ jobs:
       - run: uvx ruff check .
 
   test:
-    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    name: test (${{ matrix.os }}, py${{ matrix.python }})${{ matrix.os == 'windows-latest' && format(' {0}/2', matrix.shard) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
         python: ["3.10", "3.12", "3.13"]
+        shard: [1, 2]
+        exclude:  # Windows takes about twice as long, so only its tests are split in two
+          - os: ubuntu-latest
+            shard: 2
+    env:
+      FLMCP_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'windows-latest' && 2 || 1 }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
