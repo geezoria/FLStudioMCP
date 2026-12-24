@@ -244,8 +244,10 @@ def test_live_streamable_http_bearer_auth_e2e_real_tcp_server():
 
     try:
         # 1. Missing Authorization header -> 401 Unauthorized
+        # The refusal comes before the body is read. Windows can then reset the connection and
+        # lose the answer, so the refused requests carry no body.
         st_missing, hdrs_missing, _ = _http_req(
-            f"{base_url}/mcp", method="POST", headers=common_headers, body=init_body,
+            f"{base_url}/mcp", method="POST", headers=common_headers,
         )
         assert st_missing == 401
         assert "Bearer" in (hdrs_missing.get("www-authenticate") or "")
@@ -255,7 +257,6 @@ def test_live_streamable_http_bearer_auth_e2e_real_tcp_server():
             f"{base_url}/mcp",
             method="POST",
             headers={**common_headers, "Authorization": "Bearer totally-wrong-secret-token"},
-            body=init_body,
         )
         assert st_wrong == 401
 

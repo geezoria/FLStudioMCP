@@ -541,7 +541,6 @@ def test_live_profile_and_telemetry_resources(monkeypatch, tmp_path: Path):
     session_console.clear_telemetry()
     session_console.record_meters({"integrated_lufs": -9.2, "true_peak_dbtp": -0.8, "correlation": 0.72})
 
-    job_manager.reset_job_manager(wait=True)  # an earlier test may have shut the shared one down
     mgr = job_manager.get_job_manager()
     job_info = mgr.submit("test_telemetry", lambda _ctx: {"ok": True}, label="W2 telemetry check")
     mgr.result(job_info["job_id"], wait_sec=5.0)
