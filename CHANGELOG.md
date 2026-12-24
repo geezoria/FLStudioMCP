@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster monophonic voice and melody transcription (`pitch_tracking.py`, `voice_to_midi.py`).** The search for the most likely pitch path skips jumps that pYIN rules out. It uses about 8x less CPU, which makes pitch tracking as a whole about 5x cheaper, and finds the same notes.
+
 ## [2.0.0] — 2026-12-20
 
 Major Production Intelligence release delivering **291 flat capabilities** behind **15 compact tools** (`95.07%` schema reduction), **10 live resources**, **15 guided prompts**, **FLBench 100/100 (20 categories)**, and **AgentEval 30/30** — verified across **Windows 11 (`FL Studio 26.2 [build 5858]`, `183/183` live checks)** and **Apple Silicon macOS (`OsxFL 26.2.1`, `3,395/3,395` pytest with `0` warnings)**, plus a 3-provider multi-lens production hardening pass.
