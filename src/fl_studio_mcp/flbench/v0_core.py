@@ -272,7 +272,8 @@ def t_flp_binary_invariants(tmp: Path) -> dict[str, Any]:
         _check(k in keys, f"event {k} missing")
     ev9 = next(d for k, d, _ in evs if k == 9)
     ev10 = next(d for k, d, _ in evs if k == 10)
-    _check(ev9 == b"\x01" and ev10 == b"\x01", "Song Mode events are not 1")
+    _check(ev9 == b"\x01", "Song Mode event is not 1")
+    _check(ev10 == b"\x00", "the project would open FL's Song info window")
     ev103 = struct.unpack("<H", next(d for k, d, _ in evs if k == 103))[0]
     ev236 = [d for k, d, _ in evs if k == 236]
     _check(ev103 == len(ev236) == 18, f"mixer tracks ev103={ev103}, ev236={len(ev236)}")

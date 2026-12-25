@@ -41,7 +41,7 @@ async def _render() -> str:
     logging.disable(logging.CRITICAL)
     from fl_studio_mcp import server
     from fl_studio_mcp.tools._compact import ROUTER_DEFS
-    from fl_studio_mcp.tools._toolsets import GROUPS
+    from fl_studio_mcp.tools._toolsets import EXTENSIONS, GROUPS
 
     os.environ["FLMCP_TOOLSETS"] = "compact"
     compact_app = server.build_app()
@@ -56,6 +56,11 @@ async def _render() -> str:
     groups = listing["groups"]
     resources = await app.list_resources()
     prompts = await app.list_prompts()
+
+    os.environ["FLMCP_TOOLSETS"] = ",".join(name for name, *_ in EXTENSIONS)
+    extended_app = server.build_app()
+    extended = {t.name: t for t in await extended_app.list_tools()}
+    extensions = (await extended_app.call_tool("fl_list_toolsets", {})).structured_content["extensions"]
 
     out = [
         "# fLMCP — Tool reference",
@@ -98,6 +103,18 @@ async def _render() -> str:
         if "mixer_bulk" in names:
             selector = tools["mixer_bulk"].input_schema["properties"]["name_pattern"]
             out += [f"**`mixer_bulk.name_pattern`** — {selector['description']}", ""]
+
+    for name, description, _ in EXTENSIONS:
+        names = extensions[name]["enabled_tools"]
+        out += [f"## Extension `{name}` — {description} ({len(names)})", "",
+                f"Off in every preset. Turn it on with `flmcp install --with {name}`, `FLMCP_TOOLSETS=compact,{name}` "
+                f"or `fl_enable_toolsets(enable=[\"{name}\"])`.", "",
+                "| Tool | Parameters | Kind | Description |", "| --- | --- | --- | --- |"]
+        for tool_name in names:
+            t = extended[tool_name]
+            out.append(f"| `{t.name}` | {_signature(t.input_schema)} | {_kind(t.annotations)} "
+                       f"| {_summary(t.description)} |")
+        out.append("")
 
     out += ["## Resources", "", "| URI | Description |", "| --- | --- |"]
     for r in resources:

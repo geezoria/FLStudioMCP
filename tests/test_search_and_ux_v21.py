@@ -769,3 +769,20 @@ def test_resolve_project_path_falls_back_to_project_sync_tracked(
     assert path_none is None and err_none is not None and err_none["error"] == "unsaved_project"
 
     project_sync.reset_sync_tracker()
+
+
+def test_search_finds_the_instrument_loader_only_when_asked_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    wanted = ("add a bass synth", "load serum", "insert a piano", "open flex", "new instrument channel",
+              "add an instrument to the project")
+    unwanted = ("load reverb", "load serum preset", "add a synth bassline", "add piano chords", "open plugin editor")
+
+    async def exercise() -> None:
+        async with Client(build_app()) as client:
+            for query in wanted + unwanted:
+                res = (await client.call_tool("fl_search_tools", {"query": query, "limit": 5})).structured_content
+                names = [row["name"] for row in res["tools"]]
+                assert (names[0] == "channel_load_instrument") is (query in wanted), (query, names)
+
+    run(exercise)

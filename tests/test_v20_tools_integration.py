@@ -173,7 +173,7 @@ def test_compact_15_tools_under_30k_and_search_discovers_all_new_v20_tools(monke
     async def exercise():
         monkeypatch.setenv("FLMCP_TOOLSETS", "all")
         all_tools = await build_app().list_tools()
-        assert len(all_tools) == 291
+        assert len(all_tools) == 292
         all_chars = len(json.dumps([t.model_dump(mode="json", exclude_none=True) for t in all_tools]))
 
         monkeypatch.setenv("FLMCP_TOOLSETS", "compact")

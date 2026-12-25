@@ -126,9 +126,9 @@ def register(tools: ToolRegistrar) -> None:
     ) -> dict[str, Any]:
         """Open FL Studio 2026's Plugin Picker or Project Picker overlay for the user.
 
-        Use `mode='plugin'` when the user needs to load a Channel Rack instrument (FL's
-        scripting API can load mixer effects via `mixer_load_effect`, but cannot load
-        instruments into the Channel Rack). Returns `ok=False` on FL versions lacking the API.
+        Use `mode='plugin'` when the user wants to choose a plugin themselves, or to add an
+        instrument on macOS. To load a known one, use `channel_load_instrument` (Windows) or
+        `mixer_load_effect` for effects. Returns `ok=False` on FL versions lacking the API.
         """
         return get_client().call("ui.showPicker", mode=mode)
 

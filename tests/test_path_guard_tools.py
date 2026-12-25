@@ -18,6 +18,7 @@ from fl_studio_mcp import (
     action_journal,
     audio_synth,
     drum_transcribe,
+    fl_handoff,
     fl_render,
     flp_builder,
     flp_parser,
@@ -40,6 +41,7 @@ from fl_studio_mcp import (
     vocal_engine,
 )
 from fl_studio_mcp.tools import audio as audio_tools
+from fl_studio_mcp.tools import channels as channel_tools
 from fl_studio_mcp.tools import generators as generator_tools
 from fl_studio_mcp.tools import mixer as mixer_tools
 from fl_studio_mcp.tools import piano_roll as pr_tools
@@ -79,8 +81,10 @@ def _clean_sandbox_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def all_tools() -> dict[str, Any]:
+def all_tools(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    monkeypatch.setattr(fl_handoff, "is_supported", lambda: True)  # guard paths on every platform
     reg = _Registrar()
+    channel_tools.register(reg)
     project_tools.register(reg)
     audio_tools.register(reg)
     plugin_tools.register(reg)
@@ -649,6 +653,8 @@ def test_mixer_and_generator_tools_block_sensitive_and_nul_paths_before_disk(
             lambda b=bad: all_tools["mixer_fit_eq2_master"](audio_path=safe_wav, target=b),
             lambda b=bad: all_tools["mixer_load_effect"](track=1, plugin=b),
             lambda b=bad: all_tools["mixer_load_effect"](track=1, plugin="Fruity Reeverb 2", preset=b),
+            lambda b=bad: all_tools["channel_load_instrument"](plugin=b),
+            lambda b=bad: all_tools["channel_load_instrument"](plugin="Sytrus", preset=b),
             lambda b=bad: all_tools["mixer_setup_send"](source_tracks=[1], effect=b),
             lambda b=bad: all_tools["mixer_setup_send"](source_tracks=[1], effect="reverb_return", preset=b),
             lambda b=bad: all_tools["mixer_vocal_chain"](track=1, audio_path=b),
@@ -832,6 +838,13 @@ def test_allowed_dirs_enforced_across_mixer_and_generator_tools(
     ):
         with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
             bad_fx_call()
+    for bad_instrument_call in (
+        lambda: all_tools["channel_load_instrument"](plugin=str(out_fst)),
+        lambda: all_tools["channel_load_instrument"](plugin="Sytrus", preset=str(out_fst)),
+        lambda: all_tools["channel_load_instrument"](plugin=str(allowed / ".." / "outside" / "evil.fst")),
+    ):
+        with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+            bad_instrument_call()
 
     monkeypatch.setattr(mixer_tools.mix_session, "save", lambda *a, **k: None)
     assert all_tools["mixer_setup_send"](source_tracks=[1], effect="reverb_return", dry_run=True)["ok"] is True
@@ -1306,3 +1319,38 @@ def test_patch_graft_sample_path_blocked_in_build_queue_and_tx_preview_commit(
     # Safe FL macro and allowed-dir sample_path pass _guard_tx_paths cleanly.
     project_tools._guard_tx_paths(tx_safe, mode="read")
     project_tools._guard_tx_paths(tx_safe_in, mode="write")
+
+
+def test_relative_fst_traversal_from_deep_cwd_cannot_escape_plugin_db(
+    all_tools: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relative `..` .fst path that stays inside FLMCP_ALLOWED_DIRS relative to CWD must not
+    escape FL's Plugin database root or read an outside file via fst_content_kind."""
+    from fl_studio_mcp import fl_handoff, paths
+
+    allowed = tmp_path / "allowed"
+    deep_cwd = allowed / "a" / "b" / "c"
+    fl_db = tmp_path / "fl_user" / "Plugin database"
+    outside = tmp_path / "secret.fst"
+    deep_cwd.mkdir(parents=True)
+    fl_db.mkdir(parents=True)
+    outside.write_bytes(b"FLhd" + b"\x06\x00\x00\x00\x30\x00\x01\x00\x60\x00FLdt\x00\x00\x00\x00")
+
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+    monkeypatch.setattr(paths, "plugin_database_dir", lambda: fl_db)
+    monkeypatch.setattr(plugin_database, "_factory_plugin_db_dirs", lambda: [])
+    monkeypatch.setattr(fl_handoff, "is_supported", lambda: True)
+    monkeypatch.chdir(deep_cwd)
+
+    opened: list[Path] = []
+    orig_kind = plugin_database.fst_content_kind
+
+    def spy_kind(p: Path) -> str | None:
+        opened.append(p)
+        return orig_kind(p)
+
+    monkeypatch.setattr(plugin_database, "fst_content_kind", spy_kind)
+
+    with pytest.raises(ValueError, match="preset not found"):
+        all_tools["channel_load_instrument"](plugin="../../secret.fst")
+    assert opened == []

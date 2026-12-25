@@ -722,10 +722,17 @@ def test_reload_project_guidance_platforms_and_mru_status(tmp_path, monkeypatch)
     assert mac["method"] == "open_apple_event" and mac["filename"] == "MyTrack.flp"
     assert mac["mru"]["in_mru"] is True and mac["mru"]["position"] == 1 and mac["currently_open"] is True
 
-    # Windows with FL running and project in MRU position #2.
+    # Windows with one FL running: it takes the project itself.
     monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [other, flp])
     monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Other.flp - FL Studio 2026")
+    direct = fl_windows.reload_project_guidance(flp)
+    assert direct["can_trigger_directly"] is True and direct["requires_manual_recent_files"] is False
+    assert direct["method"] == "hand_to_running_fl"
+    assert "unsaved changes" in direct["guidance"] and "File > Recent files (item #2" in direct["guidance"]
+
+    # Windows with two FLs running: the user picks the right one. Project in MRU position #2.
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 2)
     win_mru = fl_windows.reload_project_guidance(flp)
     assert win_mru["can_trigger_directly"] is False and win_mru["requires_manual_recent_files"] is True
     assert win_mru["method"] == "manual_recent_files"
@@ -733,7 +740,7 @@ def test_reload_project_guidance_platforms_and_mru_status(tmp_path, monkeypatch)
     assert win_mru["mru"]["position"] == 2 and win_mru["mru"]["is_most_recent"] is False
     assert "File > Recent files" in win_mru["guidance"] and "MyTrack.flp" in win_mru["guidance"]
 
-    # Windows with FL running and project NOT in MRU.
+    # Windows with two FLs running and project NOT in MRU.
     monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [other])
     win_no_mru = fl_windows.reload_project_guidance(flp)
     assert win_no_mru["can_trigger_directly"] is False and win_no_mru["method"] == "manual_file_open"
@@ -1155,3 +1162,105 @@ def test_mac_coregraphics_window_dialog_title_and_welcome_fallback(monkeypatch):
     )
     assert fl_windows.fl_welcome_wizard_open() is False
     assert fl_windows.fl_welcome_wizard_open(bridge_offline=True) is True
+
+
+def test_message_boxes_of_one_process_are_closed(monkeypatch):
+    posted = []
+
+    class User32:
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            posted.append((hwnd, msg))
+
+    monkeypatch.setattr(fl_windows, "_user32", User32)
+    monkeypatch.setattr(fl_windows, "_windows", lambda _u, parent=None: [
+        (1, fl_windows.MAIN_FORM_CLASS, "Song - FL Studio 2026", 11),
+        (2, "TMsgForm", "Error", 11),
+        (3, "TFLMsgForm", "Warning", 11),
+        (4, "TMsgForm", "Error", 22),
+        (5, fl_windows.MAIN_FORM_CLASS, "FL Studio 2026", 22),
+    ])
+    assert fl_windows.open_dialogs() == ["Error", "Warning", "Error"]
+    assert fl_windows.close_message_boxes(11) == ["Error", "Warning"]
+    assert posted == [(2, fl_windows.WM_CLOSE), (3, fl_windows.WM_CLOSE)]
+    monkeypatch.setattr(fl_windows, "_user32", lambda: None)
+    assert fl_windows.close_message_boxes(11) == []
+
+
+def test_close_message_boxes_rejects_invalid_pids(monkeypatch):
+    posted = []
+
+    class User32:
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            posted.append((hwnd, msg))
+
+    monkeypatch.setattr(fl_windows, "_user32", User32)
+    monkeypatch.setattr(fl_windows, "_windows", lambda _u, parent=None: [
+        (1, "TMsgForm", "Stray", 0),
+    ])
+    for bad_pid in (0, -1, False):
+        assert fl_windows.close_message_boxes(bad_pid) == []
+    assert posted == []
+
+
+def test_relaunch_fl_project_safely_matches_song_title(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fl_studio_mcp import fl_render
+
+    name = ("Night Drive\0").encode("utf-16le")
+    body = bytes([199, 12]) + b"26.2.3.5893\0" + bytes([194, len(name)]) + name
+    flp = tmp_path / "beat_v7.flp"
+    flp.write_bytes(
+        b"FLhd" + (6).to_bytes(4, "little") + bytes([0, 0, 1, 0, 96, 0])
+        + b"FLdt" + len(body).to_bytes(4, "little") + body
+    )
+    fake_exe = tmp_path / "FL64.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    posted: list[tuple[int, int, int, int]] = []
+    popen_calls: list[list[str]] = []
+
+    class FakeUser32:
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            posted.append((hwnd, msg, wparam, lparam))
+            return 1
+
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32())
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(fl_windows, "_process_image_path", lambda _pid: fake_exe)
+    monkeypatch.setattr(fl_windows, "_open_process_sync_handle", lambda _pid: None)
+    monkeypatch.setattr(fl_windows, "_wait_process_exit", lambda pid, timeout, sync_handle=None: True)
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: [(101, fl_windows.MAIN_FORM_CLASS, "Night Drive - FL Studio 2026", 11)],
+    )
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "Popen",
+        lambda cmd, **kw: popen_calls.append(list(cmd)) or SimpleNamespace(pid=54321),
+    )
+    monkeypatch.setattr(fl_windows.time, "sleep", lambda _dt: None)
+
+    clean = lambda: {"ok": True, "changed": False, "flag": 0}  # noqa: E731
+
+    # Window title naming a different `.flp` file (even with the same text as song title) is still refused.
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Night Drive.flp - FL Studio 2026")
+    refused = fl_windows.relaunch_fl_project_safely(flp, allow_restart=True, changed_flag_fn=clean)
+    assert refused["ok"] is False and refused["error"] == "different_project_open"
+    assert posted == [] and popen_calls == []
+
+    # Song title without `.flp` passes the pre-close guard AND confirms relaunch open!
+    titles = iter(["Night Drive - FL Studio 2026", None, "Night Drive - FL Studio 2026"])
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: next(titles, "Night Drive - FL Studio 2026"))
+    res = fl_windows.relaunch_fl_project_safely(
+        flp,
+        allow_restart=True,
+        post_close_grace_sec=0.0,
+        confirm_relaunch_sec=1.0,
+        changed_flag_fn=clean,
+    )
+    assert res["ok"] is True and res["reloaded"] is True and res["load_confirmed"] is True
+    assert posted == [(101, fl_windows.WM_CLOSE, 0, 0)]
+    assert popen_calls == [[str(fake_exe), str(flp.resolve())]]

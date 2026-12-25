@@ -24,17 +24,17 @@ def _valid_wav_bytes(frames: int = 128) -> bytes:
     return struct.pack("<4sI4s", b"RIFF", 4 + len(fmt) + len(data), b"WAVE") + fmt + data
 
 
-def test_render_windows_stages_output_and_handles_spaces(source, monkeypatch):
+def test_render_windows_stages_output_and_handles_spaces(source, monkeypatch, run_fl_with):
     def run(args, **opts):
         assert args[1:3] == ["/Rmix", "/Eflac"]
         assert args[4] == str(source)
-        assert opts["timeout"] == 32 and opts["cwd"] == source.parent
+        assert opts["cwd"] == source.parent
         assert opts["stdin"] == opts["stdout"] == subprocess.DEVNULL
         (Path(args[3][2:]) / "mix.flac").write_bytes(b"audio")
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
-    monkeypatch.setattr(fl_render.subprocess, "run", run)
+    run_fl_with(run)
     out = source.parent / "output audio.flac"
     r = Registrar()
     project.register(r)
@@ -105,7 +105,7 @@ def test_render_darwin_normal_exit_and_stay_open_termination(source, monkeypatch
 
 
 @pytest.mark.parametrize("failure", ["timeout", "no_file", "process_error"])
-def test_failed_render_preserves_old_output(source, monkeypatch, failure):
+def test_failed_render_preserves_old_output(source, monkeypatch, failure, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
 
     def run(args, **opts):
@@ -113,12 +113,35 @@ def test_failed_render_preserves_old_output(source, monkeypatch, failure):
             raise subprocess.TimeoutExpired(args, 1)
         return subprocess.CompletedProcess(args, int(failure == "process_error"))
 
-    monkeypatch.setattr(fl_render.subprocess, "run", run)
+    run_fl_with(run)
     out = source.with_suffix(".wav")
     out.write_bytes(b"original")
     assert not fl_render.render(source)["ok"]
     assert out.read_bytes() == b"original"
     assert set(source.parent.iterdir()) == {source, out}
+
+
+@pytest.mark.parametrize("crashes", [1, 2])
+def test_fl_is_started_again_after_one_crash(source, monkeypatch, run_fl_with, crashes):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    runs = []
+
+    def run(args, **opts):
+        staged = Path(args[3][2:]) / "mix.wav"
+        assert not staged.exists()
+        runs.append(args)
+        staged.write_bytes(_valid_wav_bytes(8 if len(runs) <= crashes else 128))
+        return subprocess.CompletedProcess(args, 0xC0000005 if len(runs) <= crashes else 0)
+
+    run_fl_with(run)
+    result = fl_render.render(source)
+    assert len(runs) == 2
+    if crashes == 1:
+        assert result["ok"] and "crashed" in result["note"]
+        assert source.with_suffix(".wav").read_bytes() == _valid_wav_bytes()
+    else:
+        assert not result["ok"] and "crashed twice" in result["error"]
+        assert not source.with_suffix(".wav").exists()
 
 
 def test_validation_and_unsupported_options(source, monkeypatch):
@@ -208,7 +231,7 @@ def _fake_audio(fmt: str) -> bytes:
 
 
 def _windows_runner(calls, *, skip=(), zip_ok=True):
-    """Fake `subprocess.run` for FL64: writes every /E format (minus `skip`) or the /Z zip."""
+    """Stand-in for an FL64 run: writes every /E format (minus `skip`) or the /Z zip."""
     def run(args, **opts):
         calls.append(list(args))
         if args[1].startswith("/Z"):
@@ -223,10 +246,10 @@ def _windows_runner(calls, *, skip=(), zip_ok=True):
     return run
 
 
-def test_multi_format_single_invocation(source, monkeypatch):
+def test_multi_format_single_invocation(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
     calls = []
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner(calls))
+    run_fl_with(_windows_runner(calls))
     stages = []
     base = source.parent / "bounce"
     result = fl_render.render(source, base, formats=["wav", "MP3", "wav"],
@@ -242,9 +265,9 @@ def test_multi_format_single_invocation(source, monkeypatch):
     assert set(source.parent.iterdir()) == {source, source.parent / "bounce.wav", source.parent / "bounce.mp3"}
 
 
-def test_multi_format_output_path_forms(source, monkeypatch):
+def test_multi_format_output_path_forms(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([]))
+    run_fl_with(_windows_runner([]))
     out_dir = source.parent / "renders"
     out_dir.mkdir()
     r = fl_render.render(source, out_dir, formats="flac,ogg")
@@ -259,7 +282,7 @@ def test_multi_format_output_path_forms(source, monkeypatch):
         fl_render.render(source, formats=[])
 
 
-def test_multi_format_falls_back_to_separate_runs(source, monkeypatch):
+def test_multi_format_falls_back_to_separate_runs(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
     calls = []
     runner = _windows_runner(calls, skip=("mp3",))
@@ -272,15 +295,15 @@ def test_multi_format_falls_back_to_separate_runs(source, monkeypatch):
             return subprocess.CompletedProcess(args, 0)
         return runner(args, **opts)
 
-    monkeypatch.setattr(fl_render.subprocess, "run", run)
+    run_fl_with(run)
     r = fl_render.render(source, formats=["wav", "mp3"])
     assert r["ok"] and [c[2] for c in calls] == ["/Ewav,mp3", "/Emp3"]
     assert "rendered separately" in r["note"]
 
 
-def test_multi_format_partial_failure_writes_nothing(source, monkeypatch):
+def test_multi_format_partial_failure_writes_nothing(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([], skip=("ogg",)))
+    run_fl_with(_windows_runner([], skip=("ogg",)))
     old = source.with_suffix(".wav")
     old.write_bytes(b"original")
     r = fl_render.render(source, formats=["wav", "ogg"])
@@ -289,10 +312,10 @@ def test_multi_format_partial_failure_writes_nothing(source, monkeypatch):
     assert set(source.parent.iterdir()) == {source, old}
 
 
-def test_export_zip_runs_z_switch_and_keeps_old_zip_on_failure(source, monkeypatch):
+def test_export_zip_runs_z_switch_and_keeps_old_zip_on_failure(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
     calls = []
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner(calls))
+    run_fl_with(_windows_runner(calls))
     old_zip = source.with_suffix(".zip")
     old_zip.write_bytes(b"old zip")
     r = fl_render.render(source, export_zip=True)
@@ -304,7 +327,7 @@ def test_export_zip_runs_z_switch_and_keeps_old_zip_on_failure(source, monkeypat
     # A failed zip export keeps the earlier zip and the earlier audio untouched.
     old_zip.write_bytes(b"old zip")
     source.with_suffix(".wav").write_bytes(b"old wav")
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([], zip_ok=False))
+    run_fl_with(_windows_runner([], zip_ok=False))
     r = fl_render.render(source, export_zip=True)
     assert not r["ok"] and "zip" in r["error"]
     assert old_zip.read_bytes() == b"old zip"
@@ -312,23 +335,23 @@ def test_export_zip_runs_z_switch_and_keeps_old_zip_on_failure(source, monkeypat
     assert set(source.parent.iterdir()) == {source, old_zip, source.with_suffix(".wav")}
 
 
-def test_header_validation_warns_without_failing(source, monkeypatch):
+def test_header_validation_warns_without_failing(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
 
     def run(args, **opts):
         (Path(args[3][2:]) / "mix.wav").write_bytes(b"RIFF-truncated")
         return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(fl_render.subprocess, "run", run)
+    run_fl_with(run)
     r = fl_render.render(source)
     assert r["ok"] and r["header_valid"] is False and "incomplete" in r["warnings"][0]
 
 
-def test_analyze_loudness_attaches_report(source, monkeypatch):
+def test_analyze_loudness_attaches_report(source, monkeypatch, run_fl_with):
     from fl_studio_mcp import loudness
 
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([]))
+    run_fl_with(_windows_runner([]))
     seen = []
 
     def report(path, target_lufs=-14.0):
@@ -412,13 +435,37 @@ def test_cancellable_run_times_out(source, monkeypatch):
                  "hint": "Check missing plugins or increase timeout_sec."}
 
 
-def test_wait_for_fl_close_then_render(source, monkeypatch):
+def test_message_box_is_closed_so_fl_can_finish(source, monkeypatch):
+    """A command-line FL that shows a message waits for an answer nobody can give."""
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render, "_PROC_POLL_SEC", 0.01)
+    monkeypatch.setattr(fl_render, "_MESSAGE_POLL_SEC", 0.02)
+
+    class Blocked(_HangingProc):
+        pid = 4321
+
+        def __init__(self, args, **opts):
+            super().__init__(args, **opts)
+            _windows_runner([])(args)
+
+    def close(pid):
+        assert pid == Blocked.pid
+        _HangingProc.instances[-1]._rc = 0
+        return ["Error"]
+
+    monkeypatch.setattr(fl_render.subprocess, "Popen", Blocked)
+    monkeypatch.setattr(fl_render.fl_windows, "close_message_boxes", close)
+    r = fl_render.render(source, timeout_sec=10)
+    assert r["ok"] and '"Error"' in r["note"]
+
+
+def test_wait_for_fl_close_then_render(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
     monkeypatch.setattr(fl_render, "_WAIT_POLL_SEC", 0.01)
     monkeypatch.setattr(fl_render, "_POST_CLOSE_GRACE_SEC", 0.0)
     counts = iter([1, 1, 1, 0])
     monkeypatch.setattr(fl_render, "fl_instance_count", lambda: next(counts, 0))
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([]))
+    run_fl_with(_windows_runner([]))
     stages = []
     r = fl_render.render(source, wait_for_fl_close_sec=5, progress_cb=lambda f, s: stages.append(s))
     assert r["ok"] and r["waited_for_fl_sec"] >= 0
@@ -477,26 +524,9 @@ def test_darwin_multi_format_waits_for_every_file(source, monkeypatch):
     assert r["ok"] and terminated == [True] and "terminated cleanly" in r["note"]
 
 
-class _WritingProc:
-    """Popen stand-in for an FL run that writes every requested format and exits 0."""
-
-    def __init__(self, args, **opts):
-        _windows_runner([])(args)
-        self._rc = 0
-
-    def poll(self):
-        return self._rc
-
-    def wait(self, timeout=None):
-        return self._rc
-
-
-def test_render_job_and_queue(source, monkeypatch):
+def test_render_job_and_queue(source, monkeypatch, run_fl_with):
     monkeypatch.setattr(fl_render.sys, "platform", "win32")
-    calls = []
-    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner(calls))
-    # The queue always passes a cancel event, so renders go through Popen.
-    monkeypatch.setattr(fl_render.subprocess, "Popen", _WritingProc)
+    run_fl_with(_windows_runner([]))
     with pytest.raises(ValueError):
         fl_render.RenderJob(str(source), options={"bogus": 1})
     with pytest.raises(ValueError):
@@ -541,3 +571,33 @@ def test_render_queue_cancels_queued_and_running_jobs(source, monkeypatch):
     assert queue.wait(running, timeout=5)["cancelled"]
     assert queue.status(running)["state"] == "cancelled"
     assert queue.wait(queued, timeout=1)["cancelled"]
+
+
+def test_crash_retry_respects_cancel_and_failure_keeps_notes(source, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+
+    # 1) When cancel_event is set during/after a crash, do NOT launch FL a second time.
+    cancel = threading.Event()
+    calls = []
+
+    def crash_then_cancel(args, **_kw):
+        calls.append(args)
+        cancel.set()
+        return 0xC0000005, None
+
+    monkeypatch.setattr(fl_render, "_invoke", crash_then_cancel)
+    cancelled = fl_render.render(source, cancel_event=cancel)
+    assert cancelled["ok"] is False and cancelled["cancelled"] is True
+    assert len(calls) == 1
+
+    # 2) When FL crashes twice after closing a message box, the failure keeps the diagnostic notes.
+    monkeypatch.setattr(
+        fl_render,
+        "_invoke",
+        lambda args, **_kw: (0xC0000005, 'FL showed a message during the render ("Oops"); it was closed so FL could finish.'),
+    )
+    failed = fl_render.render(source)
+    assert failed["ok"] is False and failed["error"] == "FL crashed twice during the render"
+    assert "Oops" in failed["note"] and "started again" in failed["note"]

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fl_studio_mcp import __version__, bridge_client, midi_wake, paths, protocol
+from fl_studio_mcp import __version__, bridge_client, fl_windows, midi_wake, paths, protocol
 from fl_studio_mcp.bridge_client import BridgeClient, RPCError
 
 DEVICE_SCRIPT = Path(__file__).resolve().parents[1] / "fl_bridge" / "device_FLStudioMCP.py"
@@ -126,7 +126,8 @@ def test_idle_ping_echo_and_heartbeat(idle):
     assert not list(idle.SCRIPT_DIR.glob("*.tmp"))
     heartbeat = _read(idle.HEARTBEAT_FILE)
     base_keys = {"bridge_version", "protocol", "api_version", "fl_version", "pid",
-                 "last_id", "idle_calls", "midi_wakes", "automation", "ts", "changed_flag"}
+                 "last_id", "idle_calls", "midi_wakes", "automation", "ts", "changed_flag",
+                 "busy", "waiting_id"}
     assert base_keys <= set(heartbeat.keys())
     assert set(heartbeat.keys()) <= (base_keys | {"project_title", "session_nonce"})
     if "target_nonce" in req and "session_nonce" in heartbeat:
@@ -289,6 +290,106 @@ def test_timed_out_command_cannot_run_later(controller, monkeypatch):
     controller.OnIdle()
     assert seen == []
     assert _read(controller.COMMAND_FILE)["batch"] == []
+
+
+def test_commands_wait_while_fl_is_loading(idle, monkeypatch):
+    ran = []
+    busy_until = float("inf")
+    monkeypatch.setattr(idle.general, "safeToEdit", lambda: int(time.monotonic() >= busy_until), raising=False)
+    monkeypatch.setitem(idle._HANDLERS, "test.mark", lambda _: ran.append(time.monotonic()) or {"ok": True})
+    client = BridgeClient(timeout=5)
+    assert client.ping()["busy"] is True  # answered right away
+    busy_until = time.monotonic() + 0.6
+    assert client.call("test.mark") == {"ok": True}
+    assert len(ran) == 1 and ran[0] >= busy_until
+    assert client.ping()["busy"] is False
+
+
+@pytest.mark.timing
+@pytest.mark.parametrize(("dialogs", "message", "timeout"), [
+    ([], "not run, because FL was busy for 2s", 2),
+    (["Recording"], "not run, because FL is showing a dialog: 'Recording'", 10),
+])
+def test_a_command_held_back_too_long_never_runs(idle, monkeypatch, dialogs, message, timeout):
+    ran = []
+    busy = [True]
+    monkeypatch.setattr(idle.general, "safeToEdit", lambda: 0 if busy[0] else 1, raising=False)
+    monkeypatch.setitem(idle._HANDLERS, "test.mark", lambda _: ran.append(True))
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: dialogs)
+    started = time.monotonic()
+    with pytest.raises(RPCError, match=message):
+        BridgeClient(timeout=timeout).call_batch([("meta.ping", {}), ("test.mark", {})])
+    assert time.monotonic() - started < 8
+    busy[0] = False
+    assert BridgeClient().ping()["ok"] is True and ran == []
+
+
+def test_bridge_clears_waiting_id_in_heartbeat_before_dispatch(controller, monkeypatch):
+    busy = [True]
+    observed_waiting = []
+
+    def mark(_):
+        hb = _read(controller.HEARTBEAT_FILE)
+        observed_waiting.append((hb.get("waiting_id"), hb.get("last_id")))
+        return {"ok": True}
+
+    monkeypatch.setattr(controller.general, "safeToEdit", lambda: 0 if busy[0] else 1, raising=False)
+    monkeypatch.setitem(controller._HANDLERS, "test.mark", mark)
+    controller.OnInit()
+    req_id = 424242
+    controller.COMMAND_FILE.write_bytes(protocol.encode_command(req_id, {"action": "test.mark"}))
+    controller.OnIdle()
+    assert _read(controller.HEARTBEAT_FILE).get("waiting_id") == req_id
+    busy[0] = False
+    controller.OnIdle()
+    assert observed_waiting == [(None, req_id)]
+
+
+def test_held_back_command_cancel_failure_reports_unknown(idle, monkeypatch):
+    monkeypatch.setattr(idle.general, "safeToEdit", lambda: 0, raising=False)
+    monkeypatch.setitem(idle._HANDLERS, "test.mark", lambda _: {"ok": True})
+    client = BridgeClient(timeout=0.5)
+    real_write = client._write_command
+    writes = [0]
+
+    def fail_on_cancel(body, deadline):
+        writes[0] += 1
+        if writes[0] > 1:
+            raise PermissionError("file locked")
+        real_write(body, deadline)
+
+    monkeypatch.setattr(client, "_write_command", fail_on_cancel)
+    with pytest.raises(RPCError, match="execution status unknown") as info:
+        client.call("test.mark")
+    assert "not run, because" not in str(info.value)
+
+
+def test_held_back_command_that_beats_cancel_returns_real_result(controller, monkeypatch):
+    busy = [True]
+    ran = []
+    monkeypatch.setattr(controller.general, "safeToEdit", lambda: 0 if busy[0] else 1, raising=False)
+    monkeypatch.setitem(controller._HANDLERS, "test.mark", lambda _: ran.append(1) or {"ran": True})
+    controller.OnInit()
+    client = BridgeClient(timeout=0.4)
+    real_write = client._write_command
+    writes = [0]
+
+    def wake():
+        controller.OnIdle()
+        return True
+
+    def dispatch_before_cancel(body, deadline):
+        writes[0] += 1
+        if writes[0] > 1:
+            # Simulate FL finishing its load and executing the original command right before cancel lands.
+            busy[0] = False
+            controller.OnIdle()
+        real_write(body, deadline)
+
+    client._wake_sender = wake
+    monkeypatch.setattr(client, "_write_command", dispatch_before_cancel)
+    assert client.call("test.mark") == {"ran": True}
+    assert ran == [1]
 
 
 def test_live_wake_only_controller_recovers_stale_heartbeat(wake_only):

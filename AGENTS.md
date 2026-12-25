@@ -12,7 +12,7 @@ in **three different Python environments**. Know which one you are editing:
 | Path | Runs in | Constraints |
 | --- | --- | --- |
 | `src/fl_studio_mcp/` | The user's Python ≥ 3.10, as a stdio MCP server | Normal Python. Depends on `mcp>=2.3,<3`. **Never print to stdout** — stdout is the MCP channel; log with `logging`. |
-| `fl_bridge/device_FLStudioMCP.py` | Inside FL Studio, as a MIDI controller script (Python 3.12, sandboxed) | Only the standard library plus FL modules. **No threads, sockets, subprocess or `os.remove/replace/stat/mkdir`.** Only `open()` I/O. Never block or sleep: every callback runs on FL's UI thread. Must keep working on FL 2024 (API 3x) through FL 2026 (API 45). |
+| `fl_bridge/device_FLStudioMCP.py` | Inside FL Studio, as a MIDI controller script (Python 3.12, sandboxed) | Only the standard library plus FL modules. **No threads, sockets, subprocess or `os.remove/replace/stat/mkdir`.** Only `open()` I/O. Never block or sleep in a callback, and never read channels or plugins while FL loads (`_must_wait`). Must keep working on FL 2024 (API 3x) through FL 2026 (API 45). |
 | `fl_bridge/piano_roll/ComposeWithLLM.pyscript` | FL's piano roll, when triggered | The only place `flpianoroll` exists. |
 | `mcpb/` | Claude Desktop, as a `.mcpb` bundle run by uv | Only a manifest, an icon, a `pyproject.toml` that pins the PyPI `flmcp-studio` package (`flmcp-studio==X.Y.Z`), and a short `src/server.py` that runs its `fl_studio_mcp.cli` `serve` command. No code of its own. |
 
@@ -57,7 +57,10 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
    annotations. Return `dict[str, Any]`. The docstring is what the model reads,
    so state units, ranges and index bases.
 3. **Toolsets.** New groups go in `GROUPS` in `tools/_toolsets.py`. Consider
-   whether the tool belongs in `LEAN_TOOLS`.
+   whether the tool belongs in `LEAN_TOOLS`. Tools for one kind of user (a genre, a
+   workflow) go in an **extension** instead: `EXTENSIONS` in the same file, plus the name in
+   `cli.EXTENSIONS`. It stays out of every preset and must cost others nothing: no
+   import of heavy packages, no port and no thread before one of its tools runs.
 4. **Tests.** Add bridge handler tests in `tests/test_bridge_handlers.py`. They
    import the bridge against `fl-studio-api-stubs`, which catches wrong arity
    and wrong argument order. Add server-side tests when the tool has its own
@@ -83,10 +86,24 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   length/clear/duplicate/move/clone, channel swing, float tempo, project
   title/author/genre, mixer track count, plugin mute and more. FL 2024/2025
   lack them, so gate them.
-- **Not scriptable at all:** placing or deleting playlist clips, loading
-  instruments into the channel rack, opening or creating projects through the controller. Saved projects can render
+- **Not scriptable at all:** placing or deleting playlist clips, and creating
+  projects. Loading instruments and opening projects isn't in the scripting API
+  either, but works from the server on Windows (next point). Saved projects can render
   through the separate FL executable while interactive FL is closed. See
   `docs/LIMITATIONS.md`. Don't promise these.
+- **A second `FL64.exe <file>` hands the file to the running FL** (Windows,
+  `fl_handoff.py`, checked on 26.2.3). It loads a generator `.fst` as a new last
+  channel and opens an `.flp`, then exits 0 whatever happened, so confirm through
+  the bridge. An effect `.fst` lands on the selected mixer track, so check
+  `plugin_database.fst_content_kind` first. The channel appears as "Generator" before
+  its plugin has loaded, and a rename before then is lost; FL adds the undo step at
+  the end. FL resets the undo history when a project loads, before its plugins are in.
+  With unsaved changes FL opens a "Confirm" dialog whose *Yes* overwrites the file, so
+  `open_project` refuses first. `tests/conftest.py` keeps the tests away from a real FL: no FL process counts as
+  running, and starting `FL64.exe` fails the test.
+- **FL's title shows the song title.** With one set in Project info, the main window
+  shows it in place of the file name, and several files can share it. The recent-files
+  list in the registry doesn't name a project opened by a hand-off.
 - **Effects load through `ui.launchAudioEditor`.** `launchAudioEditor(False, "",
   track, preset, "")` loads any .fst (a Plugin database entry) into the track's
   next free FX slot. `preset` is relative to `<FL>/Data/System` of the FL that
@@ -95,6 +112,12 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   and the server copies the preset to the temp folder on FL's drive and asks
   again. The bridge can't stat files, so the server resolves the preset
   (`plugin_database.py`) and the bridge diffs slot names to report what loaded.
+- **Commands run on FL's MIDI input thread on Windows**, not on its UI thread (seen in
+  crash dumps of 26.2.3). While the UI thread loads a project or a plugin,
+  `channels.getChannelPitch` and similar reads crash FL. `general.safeToEdit()` is 0 for
+  the whole load and while a modal dialog is open, and 1 during playback and behind an
+  open menu. `_must_wait()` holds commands back while it is 0. Add an action to
+  `_SAFE_WHILE_BUSY` only if it reads plain numbers. `getChangedFlag()` is 1 during a load.
 - **FX slot switches are REC events.** `mixer.getTrackPluginId(track, slot) +
   midi.REC_Plug_Mute` (the slot's on/off, 1 = on) and `+ midi.REC_Plug_MixLevel`.
   FL's `midi.py` has these constants but the API stubs don't, so look them up
@@ -137,7 +160,10 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   `FLMCP_PIANO_ROLL_DIR`, then `FLMCP_USER_DATA_DIR`, then the script's own folder.
 - **Focused plugins steal the transport.** `transport.start/stop/record` act on a
   focused plugin window that has its own transport (Edison). Call the bridge's
-  `_song_transport()` before driving the song transport.
+  `_song_transport()` before driving the song transport. The same goes for undo:
+  a focused plugin with its own history (Sytrus) swallows `general.undoUp()`, so the
+  bridge calls `_unfocus_plugin()` first. Undo takes effect 0.1-0.4 s after the
+  callback, so the server checks `history_moved` with a second call (`undo_history.py`).
 - **Arming Record opens a prompt.** Unless the user ticked "Don't show this in
   the future", `transport.record()` opens FL's modal "Recording" dialog ("What
   would you like to record?"). While it is open, `ui.getFocusedFormCaption()`
@@ -162,6 +188,41 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   the user's and FL's built-in scripts sorted together, so *n* is counted from
   the end of that list. FL 26.1.7's `patterns.clearPattern` doesn't ask for
   confirmation.
+- **Offline level and envelope laws** (measured with the FL 26.2.3 command-line render).
+  Channel volume follows `(e^(1.8733 v) - 1) / (e^1.8733 - 1)` with 1.0 = 100 % and at
+  most +5.18 dB at 1.28; note velocity follows the same shape with 3.06. A Sampler at
+  volume 1.0 and full velocity plays its file at -1.94 dB. The volume envelope (`ev 218`)
+  stores times as `ms = 65.9 * (e^(1.0477e-4 x) - 1)`. Without an envelope FL plays the
+  whole sample whatever the note length; with one the note length gates it. Slide notes
+  bend Sampler channels too. FL smooths a jump in mixer-volume automation over about
+  22 ms, so a duck must start about 15 ms before its hit, and the last automation value
+  holds after the clip ends.
+- **A command-line render can wait for a message box forever** (`TMsgForm`, for example
+  "Undefined external error" or a trial notice). `fl_render` closes the boxes of its own
+  FL process with `WM_CLOSE` and reports what they said in `note`.
+- **`dnb_preview` stands in for the FL render.** `dnb/mixdown.py` copies FL's faders, sends, duck
+  and limiter in numpy; on three finished tracks it came within 0.5 LU of the command-line render.
+  It reads levels, sends and effect settings from `dnb/project.py`, so a new kind of effect there
+  needs a counterpart in the mixdown (until then the preview lists it as skipped).
+- **Don't tune DnB ideas with learned quality scores.** Audio aesthetics models preferred full,
+  melodic drops that the maintainer found terrible. What matched their ear was `gaps_db` (at least
+  16 in a drop), crest (7 dB or more) and leaving pads, loops and melodies out of the drops. A listening
+  verdict from the maintainer beats every measurement.
+- **A jam's files are the session.** `dnb/jam.py` is the only writer; the page (`dnb/jam_server.py`,
+  `dnb/ui/`) and the tools (`tools/dnb_jam.py`) both go through it. Keep `flmcp jam` quick to
+  start: it must not import `tools/` or `mcp`. A theme is the only thing humming, songs, voices and
+  `dnb_idea` share, so new ways to bring music in should end in `theme.of_take`.
+- **The track adapts to a voice, not the voice to the track.** `singing.py` pins a voice to the beat
+  and leaves its pitch alone where it can; the track takes its key. Never install
+  `audio-separator` from code without a click or a tool argument that asks for it (about 3 GB).
+- **Measure song reading on labelled music** before changing `beats.py`, `chords.py` or `song.py`
+  (GTZAN beats, GuitarSet chords). `tests/conftest.py` keeps the models away from the tests, so the
+  offline suite only covers the reading without them and the decoders.
+- **Transient Processor may be a trial** in the user's edition. Don't put it, or any other
+  effect outside `fx_states.EFFECTS`, into generated projects.
+- **"The handle is invalid" when a DLL loads** came from CPython 3.12.0-3.13.3 on a busy PC: the
+  WMI query behind `platform.machine()` (called by `import soundfile`) can close a foreign handle.
+  `fl_studio_mcp/__init__.py` keeps `platform` off WMI there; don't import `_wmi`.
 - **One FL at a time.** Two FL processes share the bridge folder, race for
   commands and can both execute one call. `doctor` warns about it.
 - `meta.introspect` (via `fl_call_raw`) dumps every callable and docstring the

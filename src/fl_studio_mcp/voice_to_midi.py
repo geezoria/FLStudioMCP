@@ -25,6 +25,7 @@ import math
 import re
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -43,18 +44,18 @@ log = logging.getLogger("fl_studio_mcp.voice_to_midi")
 # Optional-dependency probe
 # ---------------------------------------------------------------------------
 
-def ensure_audio_deps(need_mic: bool = False) -> str | None:
+def ensure_audio_deps(need_mic: bool = False, required: Sequence[str] = ("numpy", "librosa", "soundfile")) -> str | None:
     """Return None if the audio extras are importable, else a help message.
 
     `need_mic=True` additionally requires `sounddevice` (live recording).
     Tools call this first and surface the message as a structured error so the
     user gets the install hint instead of a raw ImportError traceback.
     """
-    required = ["numpy", "librosa", "soundfile"]
+    mods = [required] if isinstance(required, str) else list(required)
     if need_mic:
-        required.append("sounddevice")
+        mods.append("sounddevice")
     missing = []
-    for mod in required:
+    for mod in dict.fromkeys(mods):
         try:
             __import__(mod)
         except Exception:

@@ -28,6 +28,8 @@ log = logging.getLogger("fl_studio_mcp.fl_windows")
 MAIN_FORM_CLASS = "TFruityLoopsMainForm"
 WELCOME_WIZARD_CLASS = "TWelcomeWizard"
 DIALOG_CLASS = "TMsgForm"
+# FL's own message boxes; the second one carries its trial and licence notices.
+MESSAGE_CLASSES = (DIALOG_CLASS, "TFLMsgForm")
 BUTTON_CLASS = "TQuickFocusBtn"
 RECORD_PROMPT_TITLE = "Recording"
 # Buttons of the record prompt, top to bottom (FL 2024-2026). The buttons carry
@@ -497,7 +499,29 @@ def _fl_dialogs(user32) -> list[tuple[int, str]]:
     windows = _windows(user32)
     fl_pids = {pid for _, cls, _, pid in windows if cls == MAIN_FORM_CLASS}
     return [(hwnd, title) for hwnd, cls, title, pid in windows
-            if cls == DIALOG_CLASS and pid in fl_pids]
+            if cls in MESSAGE_CLASSES and pid in fl_pids]
+
+
+def close_message_boxes(pid: int) -> list[str]:
+    """Close the message boxes process `pid` is showing and return their titles.
+
+    Meant for a command-line FL, where nobody is there to answer. Closing a box
+    is the same as pressing Esc on it.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return []
+    user32 = _user32()
+    if user32 is None:
+        return []
+    closed: list[str] = []
+    try:
+        for hwnd, cls, title, owner in _windows(user32):
+            if owner == pid and cls in MESSAGE_CLASSES:
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                closed.append(title.strip() or cls)
+    except Exception:
+        log.debug("could not close the message boxes of process %s", pid, exc_info=True)
+    return closed
 
 
 def open_dialogs() -> list[str]:
@@ -1638,10 +1662,9 @@ def _norm_path_key(path: Path) -> str:
 def reload_project_guidance(flp_path: str | Path) -> dict[str, Any]:
     """Summarize how to reload `flp_path` in FL Studio on the current platform.
 
-    Reports whether live reload can be triggered directly (macOS Apple Event or
-    Windows while FL is closed) or requires `File > Recent files` (Windows while
-    FL is running, because launching `FL64.exe` again opens a duplicate instance),
-    along with the exact project filename and FL's MRU status.
+    Reports whether `reopen_project_in_fl` can do it (macOS, or Windows with at most
+    one FL running) or the user must use `File > Recent files`, along with the exact
+    project filename and FL's MRU status.
     """
     from . import fl_render, flp_transaction
 
@@ -1695,19 +1718,25 @@ def reload_project_guidance(flp_path: str | Path) -> dict[str, Any]:
         )
     elif sys.platform == "win32":
         if fl_running:
-            can_trigger_directly = False
-            requires_manual_recent_files = True
-            method = "manual_recent_files" if in_mru else "manual_file_open"
-            if in_mru and mru_index is not None:
+            if mru_index is not None:
+                manual_method = "manual_recent_files"
+                manual_step = f"File > Recent files (item #{mru_index + 1} in FL's MRU list)"
+            else:
+                manual_method = "manual_file_open"
+                manual_step = f"File > Open (Ctrl+O): '{resolved}'"
+            can_trigger_directly = instances == 1
+            requires_manual_recent_files = not can_trigger_directly
+            if can_trigger_directly:
+                method = "hand_to_running_fl"
                 guidance = (
-                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
-                    f"Reopen '{filename}' via File > Recent files (item #{mru_index + 1} in FL's MRU list)."
+                    f"reopen_project_in_fl() can open '{filename}' in the running FL Studio while FL has no "
+                    f"unsaved changes. Otherwise reopen it via {manual_step}."
                 )
             else:
+                method = manual_method
                 guidance = (
-                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
-                    f"'{filename}' is not in FL's File > Recent files list yet; open '{resolved}' via "
-                    f"File > Open (Ctrl+O), or close FL first to launch it directly."
+                    f"{instances} FL Studio processes are running, so '{filename}' could open in the wrong one. "
+                    f"Close all but one, or reopen it via {manual_step}."
                 )
         else:
             exe = fl_render.executable()
@@ -1753,16 +1782,37 @@ def reload_project_guidance(flp_path: str | Path) -> dict[str, Any]:
     }
 
 
+def _open_in_running_fl(path: Path, timeout: float) -> dict[str, Any]:
+    from . import bridge_client, fl_handoff
+
+    try:
+        result = fl_handoff.open_project(
+            path, bridge_client.get_client(), timeout=max(timeout, fl_handoff.LOAD_TIMEOUT_SEC))
+    except fl_handoff.HandoffError as exc:
+        out = exc.as_dict()
+    except Exception as exc:  # noqa: BLE001 - the bridge didn't answer, so nothing was handed over
+        out = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "hint": f"The fLMCP bridge in FL Studio didn't answer, so '{path.name}' was not opened. "
+                    "Run `flmcp doctor`, or reopen it via File > Recent files.",
+        }
+    else:
+        return {**result, "triggered": True, "reload_requested": True, "path": str(path),
+                "loaded": result["load_confirmed"] is True,
+                "note": f"Handed {path.name} to the running FL Studio."}
+    return {**out, "triggered": False, "path": str(path), "reload_guidance": reload_project_guidance(path)}
+
+
 def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
                          confirm_load_sec: float = 0.0) -> dict[str, Any]:
-    """Ask FL Studio to open `flp_path` without spawning a duplicate Windows instance.
+    """Ask FL Studio to open `flp_path`, in the FL that is already running if there is one.
 
     macOS sends an `odoc` Apple Event via `open -a` to the FL Studio app that is
     running (else the newest installed one), checking its exit status.
-    On Windows, invoking `FL64.exe <path>` launches a *second* FL instance when FL is
-    already running (breaking bridge file arbitration and process loopback), so this
-    refuses with a clear File > Recent files hint while FL is open and only launches a
-    detached `FL64.exe` when no FL instance is running. With `wait_load_sec` > 0, polls
+    On Windows a running FL takes the file through `fl_handoff.open_project`, which
+    refuses while FL has unsaved changes and waits for the load itself; with FL closed
+    this launches a detached `FL64.exe`. With `wait_load_sec` > 0, polls
     the main window title for an exact project filename match for up to 120 s.
 
     A successful answer only means the reopen was *requested* (`reload_requested`).
@@ -1806,16 +1856,8 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
             return {"ok": False, "triggered": False, "path": str(p), "error": err,
                     "hint": f"Reopen {p.name} via FL Studio's File > Recent files menu."}
     elif sys.platform == "win32":
-        if fl_render.fl_instance_count() > 0:
-            guidance = reload_project_guidance(p)
-            return {
-                "ok": False,
-                "triggered": False,
-                "path": str(p),
-                "error": "fl_already_running_windows",
-                "hint": guidance["guidance"],
-                "reload_guidance": guidance,
-            }
+        if fl_render._check_fl_instance_count(fresh=True) > 0:
+            return _open_in_running_fl(p, max(wait, confirm))
         exe = fl_render.executable()
         if exe is None:
             return {"ok": False, "triggered": False, "path": str(p),
@@ -1888,6 +1930,35 @@ def _fl_title_project_stem(title: str | None) -> str | None:
     return basename.strip()
 
 
+def _read_flp_song_title(flp_path: Path) -> str | None:
+    try:
+        from . import flp_parser
+
+        return flp_parser.song_title(flp_path)
+    except (OSError, ValueError):
+        log.debug("could not read song title from %s", flp_path, exc_info=True)
+        return None
+
+
+def _fl_title_matches_project(
+    title: str | None,
+    flp_path: Path,
+    *,
+    song_title: str | None = None,
+    read_song_title: bool = True,
+) -> bool:
+    """Return True when FL's window caption (or heartbeat project_title) names `flp_path`."""
+    active_stem = _fl_title_project_stem(title)
+    if not active_stem:
+        return False
+    if active_stem.casefold() == flp_path.stem.casefold():
+        return True
+    if ".flp" in str(title).casefold():
+        return False
+    song = song_title if song_title is not None else (_read_flp_song_title(flp_path) if read_song_title else None)
+    return bool(song) and (_fl_title_project_stem(song) or "").casefold() == active_stem.casefold()
+
+
 def _title_indicates_unsaved_changes(title: str | None) -> bool:
     """Return True when FL Studio's main window caption indicates unsaved edits."""
     if not title:
@@ -1907,7 +1978,7 @@ def _fl_blocking_dialogs(
     user32: Any = None,
     windows: list[tuple[int, str, str, int]] | None = None,
 ) -> list[str]:
-    """Return visible blocking modal dialog titles (`TMsgForm` and `#32770`) owned by FL PIDs."""
+    """Titles of the visible message boxes and file dialogs owned by FL PIDs."""
     u32 = _user32() if user32 is None else user32
     if u32 is None and windows is None:
         return []
@@ -1921,7 +1992,7 @@ def _fl_blocking_dialogs(
     }
     if not pids:
         return []
-    blocking_classes = (DIALOG_CLASS, FILE_DIALOG_CLASS)
+    blocking_classes = (*MESSAGE_CLASSES, FILE_DIALOG_CLASS)
     found: list[str] = []
     for _hwnd, cls, title, pid in win_list:
         if pid in pids and cls in blocking_classes:
@@ -2029,16 +2100,15 @@ def _wait_process_exit(pid: int, timeout_sec: float, *, sync_handle: tuple[Any, 
 
 
 def _confirm_relaunch_open(flp_path: Path, confirm_sec: float, launched_at: float) -> tuple[bool, str | None]:
-    """Poll FL's window title (and fresh heartbeat telemetry) until `flp_path.stem` is open."""
+    """Poll FL's window title (and fresh heartbeat telemetry) until `flp_path` is open."""
     deadline = time.monotonic() + max(0.0, confirm_sec)
-    target_stem = flp_path.stem.casefold()
+    song_title = _read_flp_song_title(flp_path)
     last_title: str | None = None
     while True:
         title = fl_main_window_title()
         if title:
             last_title = title
-            stem = _fl_title_project_stem(title)
-            if stem and stem.casefold() == target_stem:
+            if _fl_title_matches_project(title, flp_path, song_title=song_title, read_song_title=False):
                 return True, title
         try:
             from .bridge_client import BridgeClient
@@ -2055,8 +2125,7 @@ def _confirm_relaunch_open(flp_path: Path, confirm_sec: float, launched_at: floa
                 and isinstance(hb_title, str)
                 and hb_title.strip()
             ):
-                hb_stem = _fl_title_project_stem(hb_title)
-                if hb_stem and hb_stem.casefold() == target_stem:
+                if _fl_title_matches_project(hb_title, flp_path, song_title=song_title, read_song_title=False):
                     return True, hb_title
         except Exception:
             log.debug("relaunch heartbeat poll failed", exc_info=True)
@@ -2158,7 +2227,7 @@ def relaunch_fl_project_safely(
 
     fl_pids = {pid for _hwnd, _t, pid in main_windows}
     try:
-        instance_count = int(fl_render.fl_instance_count())
+        instance_count = int(fl_render._check_fl_instance_count(fresh=True))
     except Exception:
         instance_count = 0
     was_running = bool(main_windows) or instance_count > 0
@@ -2193,7 +2262,7 @@ def relaunch_fl_project_safely(
         if not title and main_windows and main_windows[0][1]:
             title = main_windows[0][1]
         active_stem = _fl_title_project_stem(title)
-        if active_stem and active_stem.casefold() != p.stem.casefold():
+        if active_stem and not _fl_title_matches_project(title, p):
             return {
                 "ok": False,
                 "error": "different_project_open",
@@ -2289,7 +2358,7 @@ def relaunch_fl_project_safely(
                     )
                 except Exception:
                     log.debug("could not check FL windows during close wait", exc_info=True)
-                if not still_has_window and fl_render.fl_instance_count() == 0:
+                if not still_has_window and fl_render._check_fl_instance_count(fresh=True) == 0:
                     exited = True
                     break
                 remaining = deadline - time.monotonic()

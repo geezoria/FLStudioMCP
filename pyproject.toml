@@ -112,6 +112,7 @@ exclude = ["docs/demo.gif"]
 testpaths = ["tests"]
 addopts = "-q"
 markers = [
+    "real_fl: starts the FL Studio installed on this machine",
     "timing: asserts a wall-clock budget; CI runs these alone, after the parallel tests",
 ]
 

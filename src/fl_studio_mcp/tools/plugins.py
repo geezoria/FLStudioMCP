@@ -786,7 +786,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = "",
         kind: Annotated[
             Literal["effect", "generator", "any"],
-            Field(description="Filter plugin type: 'effect' (default, loadable via `mixer_load_effect`), 'generator' (instruments), or 'any'."),
+            Field(description="Filter plugin type: 'effect' (default, loadable via `mixer_load_effect`), 'generator' (instruments, loadable via `channel_load_instrument`), or 'any'."),
         ] = "effect",
         limit: Annotated[
             int,
@@ -795,8 +795,8 @@ def register(tools: ToolRegistrar) -> None:
     ) -> dict[str, Any]:
         """Search FL Studio's local Plugin database (stock plugins plus scanned VST/AU plugins) by name or category.
 
-        Use to discover exact effect names before calling `mixer_load_effect`; use
-        `plugin_list_mixer_track` or `mixer_fx_slots` to inspect plugins already loaded in
+        Use to discover exact names before calling `mixer_load_effect` (effects) or
+        `channel_load_instrument` (`kind='generator'`); use `plugin_list_mixer_track` or `mixer_fx_slots` to inspect plugins already loaded in
         the live project. Reads local `.fst` database files directly so FL Studio does not
         need to be running.
         """
@@ -817,7 +817,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         kind: Annotated[
             Literal["effect", "generator", "mixer", "any"],
-            Field(description="Preset tree to search: 'effect' (default, loadable via `mixer_load_effect(plugin=..., preset=...)`), 'generator', 'mixer' (mixer track presets), or 'any'."),
+            Field(description="Preset tree to search: 'effect' (default, loadable via `mixer_load_effect(plugin=..., preset=...)`), 'generator' (instruments, loadable via `channel_load_instrument(plugin=..., preset=...)`), 'mixer' (mixer track presets), or 'any'."),
         ] = "effect",
         limit: Annotated[
             int,
@@ -828,8 +828,9 @@ def register(tools: ToolRegistrar) -> None:
 
         Scans both `<user data>/FL Studio/Presets/Plugin presets` (user presets take priority)
         and `<FL install>/Data/Patches/Plugin presets` (factory presets), plus `Mixer presets`.
-        Pass a returned preset name or `.fst` path to `mixer_load_effect` to load a named effect
-        preset directly instead of stepping with `plugin_next_preset`. Runs offline without FL Studio.
+        Pass a returned preset name or `.fst` path to `mixer_load_effect` (effects) or
+        `channel_load_instrument` (`kind='generator'`) to load it directly instead of stepping
+        with `plugin_next_preset`. Runs offline without FL Studio.
         """
         from ..plugin_database import search_presets
 

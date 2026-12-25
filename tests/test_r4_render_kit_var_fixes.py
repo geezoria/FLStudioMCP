@@ -86,7 +86,7 @@ def _scratch_flp(path: Path) -> Path:
 # 1. fl_render.py regressions
 # ---------------------------------------------------------------------------
 
-def test_export_zip_snapshots_preexisting_zips_and_ignores_unrelated(tmp_path, monkeypatch):
+def test_export_zip_snapshots_preexisting_zips_and_ignores_unrelated(tmp_path, monkeypatch, run_fl_with):
     project = tmp_path / "song.flp"
     project.write_bytes(b"flp")
     unrelated = tmp_path / "unrelated.zip"
@@ -105,7 +105,7 @@ def test_export_zip_snapshots_preexisting_zips_and_ignores_unrelated(tmp_path, m
         (Path(args[3][2:]) / "mix.wav").write_bytes(_valid_wav_bytes())
         return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(fl_render.subprocess, "run", run_no_zip)
+    run_fl_with(run_no_zip)
     res = fl_render.render(project, export_zip=True)
     assert not res["ok"]
     assert unrelated.is_file() and preexisting_prefix.is_file()
@@ -120,7 +120,7 @@ def test_export_zip_snapshots_preexisting_zips_and_ignores_unrelated(tmp_path, m
         (Path(args[3][2:]) / "mix.wav").write_bytes(_valid_wav_bytes())
         return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(fl_render.subprocess, "run", run_other_zip)
+    run_fl_with(run_other_zip)
     res2 = fl_render.render(project, export_zip=True)
     assert not res2["ok"]
     assert other_new.is_file()
@@ -133,7 +133,7 @@ def test_export_zip_snapshots_preexisting_zips_and_ignores_unrelated(tmp_path, m
         (Path(args[3][2:]) / "mix.wav").write_bytes(_valid_wav_bytes())
         return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(fl_render.subprocess, "run", run_prefixed_zip)
+    run_fl_with(run_prefixed_zip)
     res3 = fl_render.render(project, export_zip=True)
     assert res3["ok"] and Path(res3["zip_path"]).read_bytes() == _valid_zip_bytes()
     assert unrelated.is_file() and preexisting_prefix.is_file()
@@ -343,7 +343,7 @@ def test_stop_process_posix_killpg_and_windows_taskkill_and_oserror(monkeypatch)
     assert proc.killed is True
 
 
-def test_format_normalization_single_formats_multi_deadline_and_pre_replace_cancel(tmp_path, monkeypatch):
+def test_format_normalization_single_formats_multi_deadline_and_pre_replace_cancel(tmp_path, monkeypatch, run_fl_with):
     project = tmp_path / "norm.flp"
     project.write_bytes(b"flp")
     monkeypatch.setattr(fl_render, "executable", lambda: Path("FL64.exe"))
@@ -358,7 +358,7 @@ def test_format_normalization_single_formats_multi_deadline_and_pre_replace_canc
             (Path(args[3][2:]) / f"mix.{fmt}").write_bytes(_fake_audio(fmt))
         return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(fl_render.subprocess, "run", ok_run)
+    run_fl_with(ok_run)
 
     # Format normalization (uppercase / leading dot).
     r1 = fl_render.render(project, format=".WAV")
@@ -374,18 +374,18 @@ def test_format_normalization_single_formats_multi_deadline_and_pre_replace_canc
     # Shared deadline prevents fallback /Z from getting a full second timeout after time expires.
     clock = [100.0]
     monkeypatch.setattr(fl_render.time, "monotonic", lambda: clock[0])
-    seen_timeouts: list[float] = []
+    launches: list[str] = []
 
     def slow_run(args, **opts):
-        seen_timeouts.append(opts["timeout"])
+        launches.append(args[1])
         clock[0] += 12.0  # exceeds 10s budget during first run
         (Path(args[3][2:]) / "mix.wav").write_bytes(_valid_wav_bytes())
         return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(fl_render.subprocess, "run", slow_run)
+    run_fl_with(slow_run)
     r3 = fl_render.render(project, export_zip=True, timeout_sec=10.0)
     assert not r3["ok"] and "timed out" in r3["error"].lower()
-    assert len(seen_timeouts) == 1  # /Z never even launched because shared deadline expired!
+    assert launches == ["/Rmix"]  # /Z never even launched because shared deadline expired!
 
     # Cancellation right before final os.replace preserves existing destination file!
     monkeypatch.setattr(fl_render.time, "monotonic", time.monotonic)

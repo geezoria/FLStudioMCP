@@ -35,7 +35,7 @@ import uuid
 import zipfile
 from typing import Any, Callable, Sequence
 
-from . import paths
+from . import fl_windows, paths
 from .cli import AUDIO_EXTRA_HINT, fl_instance_count as _cli_fl_instance_count
 
 fl_instance_count = _cli_fl_instance_count
@@ -56,6 +56,8 @@ _DARWIN_STABLE_SEC = 2.5
 _DARWIN_PARTIAL_GRACE_SEC = 5.0
 _PROC_POLL_SEC = 0.1
 _WAIT_POLL_SEC = 1.0
+# How often a render looks for a message box that keeps FL from finishing.
+_MESSAGE_POLL_SEC = 2.0
 # FL writes its settings and releases files for a moment after its window closes.
 _POST_CLOSE_GRACE_SEC = 2.0
 # Lossless first: a lossy decode shifts true peak and band levels slightly.
@@ -288,21 +290,30 @@ def _popen_kwargs(cwd: Path) -> dict[str, Any]:
     return kwargs
 
 
-def _run_cancellable(
+def _run_to_end(
     args: list[str],
     *,
     cwd: Path,
     timeout_sec: float,
     cancel_event: threading.Event | None,
-) -> int:
-    """Run the FL CLI, polling so a set `cancel_event` stops the process."""
+) -> tuple[int, str | None]:
+    """Run the FL CLI to its end. Returns (exit code, note).
+
+    A set `cancel_event` stops the process. A command-line FL still opens message
+    boxes, for example when a MIDI port is busy, and waits for an answer even
+    when the audio is already written. Nobody can give one, so they are closed
+    and named in the note.
+    """
     proc = subprocess.Popen(args, **_popen_kwargs(cwd))
+    pid = getattr(proc, "pid", None)
     deadline = time.monotonic() + timeout_sec
+    next_look = time.monotonic() + _MESSAGE_POLL_SEC
+    closed: list[str] = []
     try:
         while True:
             rc = proc.poll()
             if rc is not None:
-                return rc
+                return rc, _message_note(closed)
             if _cancelled(cancel_event):
                 _stop_process(proc)
                 raise RenderCancelled()
@@ -310,11 +321,26 @@ def _run_cancellable(
             if now >= deadline:
                 _stop_process(proc, grace_sec=3.0)
                 raise subprocess.TimeoutExpired(args, timeout_sec)
+            if pid is not None and now >= next_look:
+                next_look = now + _MESSAGE_POLL_SEC
+                closed += [title for title in fl_windows.close_message_boxes(pid) if title not in closed]
             _sleep(min(_PROC_POLL_SEC, deadline - now), cancel_event)
     except BaseException:
         if proc.poll() is None:
             _stop_process(proc, grace_sec=1.0)
         raise
+
+
+def _crashed(returncode: int) -> bool:
+    """Whether Windows ended the process, for example with 0xC0000005 (access violation)."""
+    return returncode & 0xF0000000 == 0xC0000000
+
+
+def _message_note(titles: Sequence[str]) -> str | None:
+    if not titles:
+        return None
+    named = ", ".join(f'"{title}"' for title in titles)
+    return f"FL showed a message during the render ({named}); it was closed so FL could finish."
 
 
 def _present_signatures(expected: Sequence[tuple[Path, str]]) -> dict[int, tuple[int, int]]:
@@ -445,11 +471,7 @@ def _invoke(
             args, cwd=cwd, timeout_sec=timeout_sec, rendered=expected[0][0], fmt=expected[0][1],
             also_expect=expected[1:], cancel_event=cancel_event,
         )
-    if cancel_event is None:
-        result = subprocess.run(args, cwd=cwd, timeout=timeout_sec, check=False,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-        return result.returncode, None
-    return _run_cancellable(args, cwd=cwd, timeout_sec=timeout_sec, cancel_event=cancel_event), None
+    return _run_to_end(args, cwd=cwd, timeout_sec=timeout_sec, cancel_event=cancel_event)
 
 
 def _wait_for_fl_close(
@@ -848,18 +870,29 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         staged = {f: staging / f"{staged_stem}.{f}" for f in fmts}
 
         def run_formats(group: list[str]) -> int:
+            nonlocal crashed
             args = [str(binary), render_switch, flag + "E" + ",".join(group), flag + "O" + tmp, str(project)]
-            rem = _remaining_timeout(args)
-            rc, note = _invoke(args, cwd=project.parent, timeout_sec=rem,
-                               expected=[(staged[f], f) for f in group], cancel_event=cancel_event)
-            if note:
-                notes.append(note)
-            return rc
+            while True:
+                rem = _remaining_timeout(args)
+                rc, note = _invoke(args, cwd=project.parent, timeout_sec=rem,
+                                   expected=[(staged[f], f) for f in group], cancel_event=cancel_event)
+                if note:
+                    notes.append(note)
+                if crashed or not _crashed(rc):
+                    return rc
+                if _cancelled(cancel_event):
+                    raise RenderCancelled()
+                # FL 26.2.3 sometimes crashes in FLEngine_x64.dll on a project it renders fine the next time.
+                crashed = True
+                notes.append("FL crashed during the render and was started again.")
+                for f in group:
+                    _unlink_with_retry(staged[f])
 
         def missing_formats() -> list[str]:
             return [f for f in fmts if not staged[f].is_file() or not staged[f].stat().st_size]
 
         _progress(progress_cb, 0.1, "rendering")
+        crashed = False
         staged_zip: Path | None = None
         zip_rc = 0
         try:
@@ -888,20 +921,27 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         except subprocess.TimeoutExpired:
             out_err: dict[str, Any] = {"ok": False, "error": "Render timed out",
                                        "hint": "Check missing plugins or increase timeout_sec."}
+            if notes:
+                out_err["note"] = " ".join(notes)
             if warnings:
                 out_err["warnings"] = warnings
             return out_err
         except OSError as exc:
             out_err = {"ok": False, "error": str(exc), "hint": "Check executable path and permissions."}
+            if notes:
+                out_err["note"] = " ".join(notes)
             if warnings:
                 out_err["warnings"] = warnings
             return out_err
         if returncode or missing:
-            failed: dict[str, Any] = {"ok": False, "error": "FL did not complete the requested export",
+            failed: dict[str, Any] = {"ok": False, "error": "FL crashed twice during the render" if _crashed(returncode)
+                                      else "FL did not complete the requested export",
                                       "exit_code": returncode,
                                       "hint": "Check FL licensing, project media, plugins and render settings."}
             if multi:
                 failed["missing_formats"] = missing
+            if notes:
+                failed["note"] = " ".join(notes)
             if warnings:
                 failed["warnings"] = warnings
             return failed
@@ -911,6 +951,8 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
                 "hint": "Audio rendered fine but was not kept. Check the project's media paths, "
                         "or render without export_zip.",
             }
+            if notes:
+                zip_err["note"] = " ".join(notes)
             if warnings:
                 zip_err["warnings"] = warnings
             return zip_err

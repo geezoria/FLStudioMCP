@@ -938,6 +938,7 @@ def test_r6_4_fl_render_project_folder_uses_bare_R_and_project_stem(
     flag: str,
     folder: str,
     fname: str,
+    run_fl_with: Any,
 ) -> None:
     """On <Song>/<Song>.flp Project Folders, fl_render passes bare /R (or -R) and reads <stem>.<fmt>."""
     proj_dir = tmp_path / folder
@@ -961,7 +962,7 @@ def test_r6_4_fl_render_project_folder_uses_bare_R_and_project_stem(
                 (staging_dir / f"{proj.stem}.{fmt}").write_bytes(wav_bytes if fmt == "wav" else b"ID3" + b"\x00" * 200)
             return subprocess.CompletedProcess(args, 0)
 
-        monkeypatch.setattr(fl_render.subprocess, "run", fake_run)
+        run_fl_with(fake_run)
     else:
         monkeypatch.setattr(fl_render, "_DARWIN_POLL_SEC", 0.01)
         monkeypatch.setattr(fl_render, "_DARWIN_STABLE_SEC", 0.02)
@@ -993,6 +994,7 @@ def test_r6_4_fl_render_project_folder_uses_bare_R_and_project_stem(
 
 
 @needs_numpy
+@pytest.mark.real_fl
 @pytest.mark.skipif(
     sys.platform != "win32" or fl_render.executable() is None or fl_render.fl_instance_count() > 0,
     reason="Real FL64.exe test requires Windows with FL64 installed and interactive FL closed",

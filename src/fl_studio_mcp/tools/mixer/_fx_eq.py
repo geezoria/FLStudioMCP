@@ -353,8 +353,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         or `mixer_apply_chain` for a curated multi-effect stock chain with checkpoints.
         Returns the 0-based slot index it landed in so you can tune it via
         `plugin_set_param_value(..., location='mixer')`; fails if all allocated FX slots on
-        the track are full or the preset cannot be resolved. (FL's API cannot load Channel
-        Rack instruments.)
+        the track are full or the preset cannot be resolved. For instruments, use
+        `channel_load_instrument`.
         """
         from ... import paths
         from ...plugin_database import resolve, resolve_preset

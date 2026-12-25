@@ -216,7 +216,7 @@ def test_sync_state_disk_ahead_and_mark_reloaded_to_in_sync(
     assert commit["disk_ahead"] is True
     assert commit["disk_sha256"] != commit["live_sha256"]
 
-    # On Windows while FL is running -> can_auto_reopen is False.
+    # On Windows a running FL can take the file too -> can_auto_reopen is True.
     monkeypatch.setattr(project_sync.sys, "platform", "win32")
     monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     ahead_win = tracker.get_sync_status(flp, fl_running=True, fl_title="Neon.flp - FL Studio 2026")
@@ -225,12 +225,13 @@ def test_sync_state_disk_ahead_and_mark_reloaded_to_in_sync(
     assert ahead_win["disk_version_id"] == "v0002"
     assert ahead_win["live_version_id"] == "v0001"
     assert ahead_win["commit_summary"] == "Added 808 + hi-hats"
-    assert ahead_win["can_auto_reopen"] is False
+    assert ahead_win["can_auto_reopen"] is True
     assert ahead_win["needs_reload"] is True
     assert ahead_win["safe_to_edit_offline"] is False
     assert ahead_win["safe_to_render_cli"] is False
     assert isinstance(ahead_win["reload_guidance"], dict)
-    assert ahead_win["reload_guidance"]["requires_manual_recent_files"] is True
+    assert ahead_win["reload_guidance"]["requires_manual_recent_files"] is False
+    assert ahead_win["reload_guidance"]["method"] == "hand_to_running_fl"
 
     # On macOS while FL is running -> can_auto_reopen is True.
     monkeypatch.setattr(project_sync.sys, "platform", "darwin")
@@ -256,7 +257,10 @@ def test_sync_state_disk_ahead_and_mark_reloaded_to_in_sync(
     assert after["disk_version_id"] == "v0002"
 
 
-def test_disk_ahead_detected_on_external_hash_drift_or_title_unavailable(tmp_path: Path) -> None:
+def test_disk_ahead_detected_on_external_hash_drift_or_title_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: None)
     tracker = project_sync.ProjectSyncTracker()
     flp = _write_flp(tmp_path / "Artist - Track.flp", b"original")
     tracker.record_live_baseline(flp, version_id="v0001")
@@ -352,7 +356,7 @@ def test_prepare_save_handoff_timeout_and_failure(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_execute_reload_handoff_windows_running_never_spawns_duplicate(
+def test_execute_reload_handoff_windows_running_hands_over_or_explains(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(project_sync.sys, "platform", "win32")
@@ -364,23 +368,43 @@ def test_execute_reload_handoff_windows_running_never_spawns_duplicate(
     _write_flp(flp, b"v2")
     tracker.record_disk_commit(flp, version_id="v0002", summary="Re-arranged chorus")
 
-    called: list[Path] = []
+    title = "WinBeat.flp - FL Studio 2026"
+
+    # FL refuses while it has unsaved changes: say why, keep disk_ahead, and don't offer a restart,
+    # which would refuse for the same reason.
     res = tracker.execute_reload_handoff(
-        flp,
-        fl_running=True,
-        fl_title="WinBeat.flp - FL Studio 2026",
-        reopen_fn=lambda p: (called.append(p), {"ok": True})[1],
+        flp, fl_running=True, fl_title=title,
+        reopen_fn=lambda p: {"ok": False, "error": "unsaved_changes", "hint": "FL Studio has unsaved changes."},
     )
-    assert called == [], "Windows while FL running must NEVER spawn a duplicate FL instance"
-    assert res["ok"] is True
     assert res["reloaded"] is False
     assert res["manual_reload_required"] is True
+    assert res["reopen_result"]["error"] == "unsaved_changes"
+    assert res["hint"].startswith("FL Studio has unsaved changes.")
     assert "File -> Recent files" in res["hint"]
     assert "WinBeat.flp" in res["hint"]
     assert "mark_reloaded" in res["hint"]
-    assert isinstance(res["reload_guidance"], dict)
-    assert res["reload_guidance"]["requires_manual_recent_files"] is True
+    assert "allow_restart" not in res["hint"]
     assert res["sync"]["state"] == "disk_ahead"
+
+    # Another failure leaves the clean restart as an option.
+    other = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title=title,
+        reopen_fn=lambda p: {"ok": False, "error": "second_instance_started", "hint": "Restart FL normally."},
+    )
+    assert other["manual_reload_required"] is True and "allow_restart=True" in other["hint"]
+
+    # FL took the file but nothing confirmed the load.
+    unconfirmed = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title=title, reopen_fn=lambda p: {"ok": True, "load_confirmed": None},
+    )
+    assert unconfirmed["reloaded"] is False
+    assert unconfirmed["sync"]["state"] == "disk_ahead"
+
+    done = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title=title, reopen_fn=lambda p: {"ok": True, "load_confirmed": True},
+    )
+    assert done["ok"] is True and done["reloaded"] is True
+    assert done["sync"]["state"] == "in_sync"
 
 
 def test_execute_reload_handoff_windows_closed_launches_and_marks_reloaded(
@@ -1866,3 +1890,96 @@ def test_project_sync_clear_disk_only_and_equal_timestamp_touched_key_merge(
     monkeypatch.setattr(state_store, "update_state", _io_boom)
     res_io = t1.record_live_baseline(flp_b, version_id="v0004")
     assert res_io["ok"] is True
+
+
+def _song_flp(path: Path, title: str, extra: bytes = b"") -> Path:
+    name = (title + "\0").encode("utf-16le")
+    body = bytes([199, 12]) + b"26.2.3.5893\0" + bytes([194, len(name)]) + name + extra
+    path.write_bytes(b"FLhd" + (6).to_bytes(4, "little") + bytes([0, 0, 1, 0, 96, 0])
+                     + b"FLdt" + len(body).to_bytes(4, "little") + body)
+    return path
+
+
+def test_window_title_can_be_the_song_title(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """FL shows the song title from Project info in place of the file name."""
+    monkeypatch.setattr(project_sync.sys, "platform", "win32")
+    tracker = project_sync.ProjectSyncTracker(persist=False)
+    flp = _song_flp(tmp_path / "beat_v7.flp", "Night Drive")
+    tracker.record_live_baseline(flp)
+
+    def state(title: str) -> str:
+        return tracker.get_sync_status(flp, fl_running=True, fl_title=title)["state"]
+
+    assert state("Night Drive - FL Studio 2026") == "in_sync"
+    assert state("beat_v7.flp - FL Studio 2026") == "in_sync"
+    assert state("Morning Drive - FL Studio 2026") == "different_project"
+    assert state("Night Drive.flp - FL Studio 2026") == "different_project"  # a file name, so another file
+    # A new save with another title is read again.
+    _song_flp(flp, "Morning Drive")
+    tracker.record_live_baseline(flp)
+    assert state("Morning Drive - FL Studio 2026") == "in_sync"
+    assert state("Night Drive - FL Studio 2026") == "different_project"
+
+
+def test_save_that_did_not_reach_the_file_is_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Two files can share a song title, so FL may have saved the other one."""
+    monkeypatch.setattr(project_sync.sys, "platform", "win32")
+    tracker = project_sync.ProjectSyncTracker(persist=False)
+    flp = _song_flp(tmp_path / "a.flp", "Night Drive")
+    other = _song_flp(tmp_path / "b.flp", "Night Drive")
+    tracker.record_live_baseline(flp)
+    result = tracker.prepare_save_handoff(
+        flp, save_fn=lambda: (_song_flp(other, "Night Drive", b"\x15\x02"), {"ok": True})[1],
+        fl_running=True, fl_title="Night Drive - FL Studio 2026", has_unsaved_edits=True, wait_sec=0.2,
+    )
+    assert result["ok"] is False and result["error"] == "save_not_detected"
+    assert "another file" in result["hint"]
+
+
+def test_sync_handoff_save_and_prepare_probes_changed_flag_even_when_stale_wake_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Wake-only FL 2026 bridges report is_connected()==False after 5s idle; save_and_prepare
+    must still probe project.changedFlag so save_not_detected works."""
+    from fl_studio_mcp.tools import project as project_tools
+
+    monkeypatch.setattr(project_sync.sys, "platform", "win32")
+    tracker = project_sync.ProjectSyncTracker(persist=False)
+    flp = _song_flp(tmp_path / "a.flp", "Night Drive")
+    tracker.record_live_baseline(flp)
+
+    calls: list[str] = []
+
+    class WakeOnlyClient:
+        def is_connected(self) -> bool:
+            return False  # stale heartbeat on wake-only FL 2026
+
+        def call(self, action: str, **_params: Any) -> dict[str, Any]:
+            calls.append(action)
+            if action == "project.changedFlag":
+                return {"ok": True, "changed": True, "flag": 1}
+            if action == "project.save":
+                return {"ok": True}
+            return {"ok": True}
+
+    monkeypatch.setattr(project_tools, "get_client", lambda: WakeOnlyClient())
+    monkeypatch.setattr(project_tools, "_resolve_sync_path", lambda p, mode="read": (flp, None))
+    monkeypatch.setattr(project_tools, "_safe_record_console_sync", lambda _s: None)
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: True)
+    monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "Night Drive - FL Studio 2026")
+    monkeypatch.setattr(project_sync, "get_sync_tracker", lambda: tracker)
+
+    registered: dict[str, Any] = {}
+
+    class _Reg:
+        def read(self, *_a: Any, **_kw: Any) -> Any:
+            return lambda fn: registered.setdefault(fn.__name__, fn)
+
+        write = read
+
+    from fl_studio_mcp.tools.project import _sync as sync_tools
+
+    sync_tools.register(_Reg())
+    res = registered["project_sync_handoff"](mode="save_and_prepare", project_path=str(flp), wait_sec=0.1)
+    assert "project.changedFlag" in calls
+    assert res["ok"] is False and res["error"] == "save_not_detected"

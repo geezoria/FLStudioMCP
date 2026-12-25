@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fl_studio_mcp import cli, fl_render, fl_windows, live_audio, mac_audio_tap, mac_reg, plugin_database
+from fl_studio_mcp import cli, fl_handoff, fl_render, fl_windows, live_audio, mac_audio_tap, mac_reg, plugin_database
 from fl_studio_mcp import win_process_loopback as wpl
 
 REAL_MAC_REG_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -657,9 +657,34 @@ def test_reopen_project_on_windows(tmp_path, monkeypatch):
     monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     monkeypatch.setattr(fl_render, "executable", lambda: exe)
     monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
-    # Must refuse to spawn a duplicate FL64.exe while FL Studio is already running!
+    # A running FL takes the project through fl_handoff, never through a plain launch.
+    handed = []
+
+    def open_project(path, client, *, timeout):
+        handed.append((path, timeout))
+        return {"ok": True, "load_confirmed": True, "load_sec": 1.5}
+
+    monkeypatch.setattr(fl_handoff, "open_project", open_project)
     running = fl_windows.reopen_project_in_fl(flp)
-    assert running["ok"] is False and running["error"] == "fl_already_running_windows"
+    assert running["ok"] is True and running["loaded"] is True and running["reload_requested"] is True
+    assert handed == [(flp.resolve(), fl_handoff.LOAD_TIMEOUT_SEC)]
+    fl_windows.reopen_project_in_fl(flp, confirm_load_sec=60)
+    assert handed[-1][1] == 60
+
+    def refuse(path, client, *, timeout):
+        raise fl_handoff.HandoffError("unsaved_changes", "FL Studio has unsaved changes.")
+
+    monkeypatch.setattr(fl_handoff, "open_project", refuse)
+    refused = fl_windows.reopen_project_in_fl(flp)
+    assert refused["ok"] is False and refused["triggered"] is False
+    assert refused["error"] == "unsaved_changes" and refused["reload_guidance"]["filename"] == "Beat.flp"
+
+    def no_answer(path, client, *, timeout):
+        raise TimeoutError("no answer")
+
+    monkeypatch.setattr(fl_handoff, "open_project", no_answer)
+    offline = fl_windows.reopen_project_in_fl(flp)
+    assert offline["ok"] is False and offline["triggered"] is False and "doctor" in offline["hint"]
     assert cmds == []
 
     monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 0)

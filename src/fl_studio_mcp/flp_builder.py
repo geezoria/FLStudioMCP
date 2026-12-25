@@ -727,8 +727,8 @@ def _encode_channel_events(
         enc(32, 0),
         enc(228, _FL_CHAN_228_A),
         enc(228, _FL_CHAN_228_B),
-        enc(218, _FL_CHAN_218_A),
-        enc(218, _FL_CHAN_218_B),
+        enc(218, _FL_CHAN_218_A),                     # FL_EnvLfo: pan, volume, mod X, mod Y, pitch
+        enc(218, _encode_volume_envelope(spec.get("envelope"), name)),
         enc(218, _FL_CHAN_218_A),
         enc(218, _FL_CHAN_218_A),
         enc(218, _FL_CHAN_218_A),
@@ -742,8 +742,54 @@ def _encode_channel_events(
     return b"".join(chunks)
 
 
+# FL's envelope times, measured on rendered samples (26.2.3): ms = 65.9 * (exp(1.0477e-4 * x) - 1).
+_ENV_TIME_SCALE_MS = 65.9
+_ENV_TIME_RATE = 1.0477e-4
+_ENV_TIME_MIN, _ENV_TIME_MAX = 100, 65536
+_ENVELOPE_KEYS = ("attack_ms", "hold_ms", "decay_ms", "sustain", "release_ms")
+
+
+def _envelope_time(ms: float) -> int:
+    raw = round(math.log1p(ms / _ENV_TIME_SCALE_MS) / _ENV_TIME_RATE)
+    return max(_ENV_TIME_MIN, min(_ENV_TIME_MAX, raw))
+
+
+def _encode_volume_envelope(value: Any, channel: str) -> bytes:
+    """Build the sampler's volume envelope (`ev 218`) from real units; None leaves it off.
+
+    Without an envelope FL plays the whole sample whatever the note length is. With one, the
+    note's length gates the sound: `{"attack_ms", "hold_ms", "decay_ms", "sustain", "release_ms"}`
+    default to 0, 0, 0, 1.0 and 5.
+    """
+    if value is None:
+        return _FL_CHAN_218_B
+    if not isinstance(value, dict) or not set(value) <= set(_ENVELOPE_KEYS):
+        raise ValueError(f"Channel {channel!r} envelope must be an object with {', '.join(_ENVELOPE_KEYS)}")
+    defaults = {"attack_ms": 0.0, "hold_ms": 0.0, "decay_ms": 0.0, "sustain": 1.0, "release_ms": 5.0}
+    env: dict[str, float] = {}
+    for key, default in defaults.items():
+        raw = value.get(key, default)
+        top = 1.0 if key == "sustain" else 60000.0
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0.0 <= raw <= top:
+            raise ValueError(f"Channel {channel!r} envelope {key} must be 0..{top:g}, got {raw!r}")
+        env[key] = float(raw)
+    words = list(struct.unpack("<17i", _FL_CHAN_218_B))
+    words[1:8] = [
+        1,
+        _ENV_TIME_MIN,                                # delay
+        _envelope_time(env["attack_ms"]),
+        _envelope_time(env["hold_ms"]),
+        _envelope_time(env["decay_ms"]),
+        round(env["sustain"] * 128),
+        _envelope_time(env["release_ms"]),
+    ]
+    return struct.pack("<17i", *words)
+
+
 _ROOT_NOTE_RE = re.compile(r"^\s*([A-Ga-g])\s*([#♯b♭]?)\s*(-?\d+)\s*$")
 _ROOT_PCS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+# Channel volume law, measured in FL 26.2.3: gain = (e^(k*v) - 1) / (e^k - 1), so 0.5 = -11 dB, 1.28 = +5.2 dB.
+_CHANNEL_CURVE = 1.8733
 _FADER_CURVE = 2.9974
 _FADER_UNITY = 0.8
 _FADER_UNITY_DENOM = math.exp(_FADER_CURVE * _FADER_UNITY) - 1.0
@@ -804,10 +850,7 @@ def _encode_channel_219(spec: dict[str, Any]) -> bytes:
         if isinstance(vol_db, bool) or not isinstance(vol_db, (int, float)) or not math.isfinite(float(vol_db)):
             raise ValueError(f"Channel 'volume_db' must be a finite number, got {vol_db!r}")
         db_val = float(vol_db)
-        if db_val <= -120.0:
-            vol_raw = 0
-        else:
-            vol_raw = max(0, min(12800, int(round((10.0 ** (db_val / 20.0)) * 10000.0))))
+        vol_raw = round(_db_to_channel_volume(db_val) * 10000.0)
 
     return struct.pack("<II", pan_raw, vol_raw) + _FL_CHAN_219_DEFAULT[8:]
 
@@ -834,9 +877,21 @@ def _encode_channel_cut(index: int, spec: dict[str, Any]) -> int:
     return (cg << 16) | cb
 
 
+def _db_to_channel_volume(db: float) -> float:
+    """Channel rack volume (1.0 = FL's default 100%, 1.28 = the top) that is `db` away from 1.0."""
+    if db <= -120.0:
+        return 0.0
+    if db >= 6.0:
+        return 1.28
+    volume = math.log1p((10.0 ** (db / 20.0)) * math.expm1(_CHANNEL_CURVE)) / _CHANNEL_CURVE
+    return max(0.0, min(1.28, volume))
+
+
 def _db_to_fader_pos(db: float) -> float:
     if db <= -120.0:
         return 0.0
+    if db >= 6.0:
+        return 1.0
     pos = math.log(1.0 + (10.0 ** (db / 20.0)) * _FADER_UNITY_DENOM) / _FADER_CURVE
     return max(0.0, min(1.0, pos))
 
@@ -1529,7 +1584,10 @@ def _resolve_mixer_chains(
     *,
     target_version: tuple[int, ...] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """`{track: graft}` from `{track: path | extract_mixer_chain_graft result | {patch_path, ...}}`.
+    """`{track: graft}` from `{track: path | effect list | extract_mixer_chain_graft result | {patch_path, ...}}`.
+
+    An effect list, `[{"plugin": "Fruity Limiter", "params": {"gain_db": 3}}, …]` or the same
+    under an `effects` key, is written from scratch in real units (`fx_states`).
 
     Track keys are 0-based mixer track indices (0 = Master). A dict value with
     `patch_path` may also carry `source_mixer_track` (which `.flp` track to copy) and
@@ -1559,6 +1617,19 @@ def _resolve_mixer_chains(
 
             path_guard.guard_path(str(value), mode="read", purpose="mixer chain patch", allow_missing=True)
             graft = patch_mine.extract_mixer_chain_graft(value, target_version=eff_target)
+        elif isinstance(value, list) or (isinstance(value, dict) and "effects" in value):
+            from . import fx_states  # lazy
+
+            if isinstance(value, dict):
+                extra = set(value) - {"effects"}
+                if extra:
+                    raise ValueError(
+                        f"mixer_chains[{key!r}] with 'effects' does not accept extra key(s): {sorted(extra)}"
+                    )
+                effects_list = value["effects"]
+            else:
+                effects_list = value
+            graft = fx_states.build_chain(track, effects_list)
         elif isinstance(value, dict) and value.get("patch_id") is not None:
             raw_pid = value["patch_id"]
             if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
@@ -1589,7 +1660,8 @@ def _resolve_mixer_chains(
             graft = value
         else:
             raise ValueError(
-                f"mixer_chains[{key!r}] must be a mixer .fst/.flp path, {{patch_id}}, or an extract_mixer_chain_graft result"
+                f"mixer_chains[{key!r}] must be a mixer .fst/.flp path, a list of {{plugin, params}} effects, "
+                "{patch_id}, or an extract_mixer_chain_graft result"
             )
         if not graft.get("slots"):
             raise ValueError(f"mixer_chains[{key!r}] has no FX slots")
@@ -2008,7 +2080,7 @@ def _build_fresh_flp_bytes(
     body.extend(enc(23, 0))
     body.extend(enc(44, 1))
     body.extend(enc(30, 1))
-    body.extend(enc(10, song_mode))                                      # Song/Pattern mode flag
+    body.extend(enc(10, 0))                                              # FL_ShowInfo (1 = open the Song info window)
     body.extend(enc(194, s_enc(title or "", True)))
     body.extend(enc(206, s_enc(genre or "", True)))
     body.extend(enc(207, s_enc(author or "", True)))
@@ -2317,7 +2389,7 @@ def _patch_existing_flp_bytes(
             new_body.extend(enc(156, int(round(tempo * 1000.0))))
             wrote_tempo = True
             continue
-        if key in (9, 10) and placements:
+        if key == 9 and placements:  # song mode; 10 (show the Song info window) stays as it was
             new_body.extend(enc(key, 1))
             continue
         if key in meta_values and meta_values[key] is not None:
@@ -2574,8 +2646,11 @@ def build_flp(
     found) while preserving the caller's `name`, `color`, and `mixer_track`; if no
     factory `.fst` is available, the legacy bare `ev 201` block is written and a
     warning is appended to `warnings`.
+    Sampler channels take an `envelope` (`{attack_ms, hold_ms, decay_ms, sustain, release_ms}`):
+    with one the note length gates the sound, without one FL plays the whole sample.
     `mixer_chains` maps 0-based mixer track indices (0 = Master) to a mixer `.fst`/`.flp`
-    path or an `extract_mixer_chain_graft` result; those tracks get the grafted FX slots
+    path, an `extract_mixer_chain_graft` result or a list of `{plugin, params}` effects in
+    real units (`fx_states.build_chain`); those tracks get the grafted FX slots
     and their `ev 225` parameters. Slots 10..24 require FL Studio 2026.2+ and
     select that format for fresh builds. Earlier projects retain ten slots.
     `mixer_routes` applies offline mixer bus/send/sidechain routing edits via

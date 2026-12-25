@@ -65,7 +65,7 @@
     "toolsets": {
       "type": "string",
       "title": "Tool groups",
-      "description": "Comma-separated groups or presets to expose: compact (default: 15 tools, ~7k tokens), all (291 flat tools), core, lean, mix, transport, mixer, channels, piano_roll, ...",
+      "description": "Comma-separated groups or presets to expose: compact (default: 15 tools, ~7k tokens), all (292 flat tools), core, lean, mix, transport, mixer, channels, piano_roll, ... Add the drum & bass extension with compact,dnb.",
       "default": "compact",
       "required": false
     },

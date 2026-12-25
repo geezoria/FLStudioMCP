@@ -288,6 +288,27 @@ def test_automation_does_not_rearm_when_already_recording(fake_automation):
     assert "record" not in fake.calls[:1] and "start" not in fake.calls
 
 
+@pytest.mark.parametrize(("action", "general_name"), [("project.undo", "undoUp"), ("project.redo", "undoDown")])
+def test_undo_leaves_a_focused_plugin_first(monkeypatch, action, general_name):
+    """A focused plugin with its own undo (Sytrus) would take the command instead of FL."""
+    focused = [True]
+    calls = []
+    plugin_wids = {getattr(bridge.midi, n) for n in ("widPlugin", "widPluginEffect", "widPluginGenerator")
+                   if hasattr(bridge.midi, n)}
+    monkeypatch.setattr(bridge.ui, "getFocused", lambda wid: int(focused[0] and wid in plugin_wids))
+    monkeypatch.setattr(bridge.ui, "getFocusedPluginName", lambda: "Sytrus")
+    monkeypatch.setattr(bridge.ui, "setFocused", lambda wid: (calls.append(("focus", wid)), focused.clear(),
+                                                             focused.append(False)))
+    monkeypatch.setattr(bridge.general, "getUndoHistoryCount", lambda: 4)
+    monkeypatch.setattr(bridge.general, general_name, lambda: calls.append(general_name))
+    r = bridge._execute(action, {})
+    assert r["ok"] is True and r["refocused_from"] == "Sytrus" and r["history_before"]["count"] == 4
+    assert calls == [("focus", bridge.midi.widPlaylist), general_name]
+    calls.clear()
+    assert "refocused_from" not in bridge._execute(action, {})
+    assert calls == [general_name]
+
+
 def test_transport_refocuses_song_when_plugin_has_focus(monkeypatch):
     focus = {"plugin": True}
     calls = []
@@ -1316,7 +1337,7 @@ def test_on_project_load_is_reported_in_status_and_heartbeat(monkeypatch):
     beats = []
     monkeypatch.setattr(bridge, "_LAST_PROJECT_LOAD", None)
     monkeypatch.setattr(bridge, "_write_heartbeat", lambda **kw: beats.append(kw))
-    assert bridge._execute("project.loadStatus", {}) == {"ok": True, "last_project_load": None}
+    assert bridge._execute("project.loadStatus", {})["last_project_load"] is None
     assert bridge._execute("meta.ping", {})["last_project_load"] is None
     assert "last_project_load" not in bridge._heartbeat_status()
 
@@ -1333,6 +1354,52 @@ def test_on_project_load_is_reported_in_status_and_heartbeat(monkeypatch):
     assert bridge._LAST_PROJECT_LOAD["state"] == "error" and bridge._LAST_PROJECT_LOAD["ok"] is False
     bridge.OnProjectLoad("garbage")   # logged, never raised
     assert bridge._LAST_PROJECT_LOAD["state"] == "error"
+
+
+def test_load_status_reads_no_channel_or_plugin(monkeypatch):
+    monkeypatch.setattr(bridge, "channels", SimpleNamespace(channelCount=lambda global_count: 7))
+    monkeypatch.setattr(bridge, "plugins", SimpleNamespace())
+    monkeypatch.setattr(bridge.general, "getChangedFlag", lambda: 1)
+    monkeypatch.setattr(bridge.general, "getUndoHistoryCount", lambda: 4)
+    monkeypatch.setattr(bridge.general, "getUndoHistoryPos", lambda: 1)
+    monkeypatch.setattr(bridge.general, "getUndoHistoryLast", lambda: 2)
+    for safe, busy in ((0, True), (1, False)):
+        monkeypatch.setattr(bridge.general, "safeToEdit", lambda safe=safe: safe)
+        status = bridge._execute("project.loadStatus", {})
+        assert (status["busy"], status["changed"], status["undo"], status["channel_count"]) == (busy, True, [4, 1, 2], 7)
+        # A project that is still loading counts as changed, so the heartbeat doesn't say so.
+        assert bridge._heartbeat_status()["changed_flag"] == (None if busy else 1)
+    monkeypatch.delattr(bridge.general, "safeToEdit")
+    assert bridge._execute("project.loadStatus", {})["busy"] is False
+
+
+def test_load_status_degrades_when_apis_missing_or_raising(monkeypatch):
+    monkeypatch.setattr(bridge, "general", SimpleNamespace())
+    monkeypatch.setattr(bridge, "channels", SimpleNamespace())
+    status = bridge._execute("project.loadStatus", {})
+    assert status["ok"] is True
+    assert status["busy"] is False
+    assert status["changed"] is None
+    assert status["undo"] == [None, None, None]
+    assert status["channel_count"] is None
+
+    def boom(*_a):
+        raise RuntimeError("Operation unsafe at current time")
+
+    monkeypatch.setattr(bridge, "general", SimpleNamespace(
+        safeToEdit=lambda: 0,
+        getChangedFlag=boom,
+        getUndoHistoryCount=boom,
+        getUndoHistoryPos=boom,
+        getUndoHistoryLast=boom,
+    ))
+    monkeypatch.setattr(bridge, "channels", SimpleNamespace(channelCount=boom))
+    status = bridge._execute("project.loadStatus", {})
+    assert status["ok"] is True
+    assert status["busy"] is True
+    assert status["changed"] is None
+    assert status["undo"] == [None, None, None]
+    assert status["channel_count"] is None
 
 
 def test_project_changed_flag_and_version_gate(monkeypatch):

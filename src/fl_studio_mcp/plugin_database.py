@@ -4,16 +4,21 @@ The Plugin Manager keeps one .fst preset per plugin under
 `<user data>/FL Studio/Presets/Plugin database`: FL's curated categories in
 `Effects/` and `Generators/`, and every scanned plugin by format under
 `Installed/Effects/<format>/` and `Installed/Generators/<format>/`. Loading one
-of those presets loads the plugin, which is how `mixer_load_effect` adds effects.
+of those presets loads the plugin, which is how `mixer_load_effect` adds effects and
+`channel_load_instrument` adds instruments.
 """
 
 from __future__ import annotations
 
 import re
+import struct
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import paths
+from . import path_guard, paths
+from .flp_parser import _events
 
 KINDS = {"Effects": "effect", "Generators": "generator"}
 
@@ -27,6 +32,68 @@ class PluginEntry:
 
     def as_dict(self) -> dict[str, str]:
         return {"name": self.name, "kind": self.kind, "category": self.category, "path": str(self.path)}
+
+
+# An `.fst` is an FL event file. The header's format word says what it stores.
+_FST_CHANNEL_STATE = 0x20  # Sampler, Audio Clip, Automation Clip
+_FST_PLUGIN_STATE = 0x30  # a generator or an effect
+_FST_MIXER_STATE = 0x40
+_FST_PLUGIN_WRAPPER_EVENT = 212
+_FST_WRAPPER_FLAGS_OFFSET = 16
+_FST_WRAPPER_GENERATOR = 0x10
+_FST_SCAN_BYTES = 1 << 20
+
+
+def fst_content_kind(path: Path) -> str | None:
+    """What an `.fst` holds: "generator", "channel", "effect" or "mixer"; None if it doesn't say.
+
+    "channel" is a channel without a plugin (Sampler). Modules that only work inside
+    Patcher ("VFX Key Mapper"...) read as "effect" although FL files them under Generators.
+    """
+    try:
+        if path_guard.is_sensitive_path(path) is not None:
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read(_FST_SCAN_BYTES)
+        if len(data) < 22 or data[:4] != b"FLhd":
+            return None
+        header_len = struct.unpack_from("<I", data, 4)[0]
+        if header_len < 6 or 8 + header_len + 8 > len(data):
+            return None
+        dt_offset = 8 + header_len
+        if data[dt_offset : dt_offset + 4] != b"FLdt":
+            return None
+        fmt = struct.unpack_from("<H", data, 8)[0]
+        if fmt == _FST_CHANNEL_STATE:
+            return "channel"
+        if fmt == _FST_MIXER_STATE:
+            return "mixer"
+        if fmt != _FST_PLUGIN_STATE:
+            return None
+        # A payload cut off by the read limit raises ValueError: the flag comes long before that.
+        for event, payload in _events(memoryview(data)[dt_offset + 8:]):  # past the FLdt chunk header
+            if event == _FST_PLUGIN_WRAPPER_EVENT and len(payload) > _FST_WRAPPER_FLAGS_OFFSET:
+                return "generator" if payload[_FST_WRAPPER_FLAGS_OFFSET] & _FST_WRAPPER_GENERATOR else "effect"
+    except (OSError, ValueError, struct.error):
+        return None
+    return None
+
+
+def _fst_candidates(cleaned: str, search_roots: Sequence[Path]) -> list[Path]:
+    """Candidate paths for a `.fst` argument, preventing relative traversal outside FL roots."""
+    if (sys.platform == "win32" and path_guard._is_win_device_namespace(cleaned)) or path_guard._parse_win_unc(cleaned) is not None:
+        reason = path_guard.is_sensitive_path(cleaned)
+        if reason is not None:
+            raise ValueError(f"Refusing read access to {cleaned!r} ({reason})")
+    raw_path = Path(cleaned).expanduser()
+    candidates = [raw_path.resolve()]
+    if not raw_path.is_absolute():
+        for root in search_roots:
+            root_resolved = root.resolve()
+            cand = (root_resolved / raw_path).resolve()
+            if path_guard._is_within(cand, root_resolved):
+                candidates.append(cand)
+    return candidates
 
 
 def _display_name(stem: str) -> str:
@@ -86,16 +153,14 @@ def search(query: str = "", kind: str | None = None, root: Path | None = None,
 def resolve(name: str, kind: str = "effect", root: Path | None = None) -> PluginEntry:
     """The one plugin `name` refers to: an exact name, else a unique partial match."""
     cleaned = name.strip()
+    if not cleaned:
+        raise ValueError(f"{kind} name must not be empty")
     if cleaned.lower().endswith(".fst"):
-        raw_path = Path(cleaned).expanduser()
-        candidates_fst = [raw_path.resolve()]
-        if not raw_path.is_absolute():
-            search_roots = [Path(root).resolve()] if root is not None else [paths.plugin_database_dir().resolve(), *_factory_plugin_db_dirs()]
-            for r in search_roots:
-                candidates_fst.append((r / raw_path).resolve())
+        search_roots = [Path(root).resolve()] if root is not None else [paths.plugin_database_dir().resolve(), *_factory_plugin_db_dirs()]
+        candidates_fst = _fst_candidates(cleaned, search_roots)
         found = next((p for p in candidates_fst if p.is_file()), None)
         if found is None:
-            raise ValueError(f"preset not found: {raw_path.resolve()}")
+            raise ValueError(f"preset not found: {candidates_fst[0]}")
         return PluginEntry(_display_name(found.stem), kind, "", found)
     candidates = search(cleaned, kind, root, names_only=True)
     exact = [e for e in candidates if e.name.lower() == cleaned.lower()]
@@ -223,20 +288,21 @@ def resolve_preset(
 ) -> PresetEntry:
     """Resolve one `.fst` preset by file path, exact name, or unique partial match."""
     cleaned = preset.strip()
+    if not cleaned:
+        raise ValueError(f"{kind} preset name must not be empty")
     if cleaned.lower().endswith(".fst"):
-        raw_path = Path(cleaned).expanduser()
-        candidates_fst = [raw_path.resolve()]
-        if not raw_path.is_absolute():
-            search_roots = (
+        search_roots = [
+            r
+            for _src, r in (
                 (mixer_roots if mixer_roots is not None else paths.mixer_preset_dirs())
                 if kind == "mixer"
                 else (preset_roots if preset_roots is not None else paths.plugin_preset_dirs())
             )
-            for _src, r in search_roots:
-                candidates_fst.append((r / raw_path).resolve())
+        ]
+        candidates_fst = _fst_candidates(cleaned, search_roots)
         found = next((p for p in candidates_fst if p.is_file()), None)
         if found is None:
-            raise ValueError(f"preset not found: {raw_path.resolve()}")
+            raise ValueError(f"preset not found: {candidates_fst[0]}")
         return PresetEntry(found.stem, plugin or "", kind, "file", "", found)
     candidates = search_presets(cleaned, plugin=plugin, kind=kind,
                                 preset_roots=preset_roots, mixer_roots=mixer_roots)
@@ -260,3 +326,26 @@ def resolve_preset(
         f"{preset!r} matches {len(exact or candidates)} {kind} presets: {sample}. "
         "Pass an exact preset name and plugin filter (or full .fst path)."
     )
+
+
+def instrument_file(plugin: str, preset: str | None = None) -> PresetEntry:
+    """The `.fst` that loads instrument `plugin` (or its `preset`) as a channel.
+
+    Checks what the file holds, not only its folder: FL would put an effect into
+    the selected mixer track instead of the Channel Rack.
+    """
+    if preset:
+        entry = resolve_preset(preset, plugin=plugin or None, kind="generator")
+        found = PresetEntry(entry.name, entry.plugin or plugin, "generator", entry.source, entry.category, entry.path)
+    else:
+        plug = resolve(plugin, "generator")
+        found = PresetEntry(plug.name, plug.name, "generator", "", plug.category, plug.path)
+    content = fst_content_kind(found.path)
+    if content == "effect":
+        raise ValueError(f"{found.name!r} is an effect or a module that only works inside Patcher, not an "
+                         "instrument. Load effects with mixer_load_effect.")
+    if content == "mixer":
+        raise ValueError(f"{found.name!r} is a mixer track preset, not an instrument.")
+    if content is None and "Generators" not in found.path.parts:
+        raise ValueError(f"{found.path} is not a readable FL Studio instrument preset.")
+    return found
