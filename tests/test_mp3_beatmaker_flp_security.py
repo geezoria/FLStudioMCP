@@ -201,6 +201,7 @@ def test_mp2_sec2_variations_input_note_caps():
 
 
 @needs_dsp
+@pytest.mark.timing
 def test_mp2_sec2_offline_audition_finite_validation_cap_speed_sr_and_loudness(tmp_path):
     # 1. Non-finite time_bars / duration_bars rejected with clear ValueError.
     for bad_note in (

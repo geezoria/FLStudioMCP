@@ -1457,6 +1457,7 @@ def test_verify_vst_profiles_cli_offline_mocked_and_unreachable(monkeypatch, tmp
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timing
 def test_wr2_h2_learned_cache_exact_label_match_blocks_redos_and_guards_re_error(monkeypatch, tmp_path):
     import json
     import time

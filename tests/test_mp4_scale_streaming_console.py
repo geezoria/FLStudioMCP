@@ -468,6 +468,7 @@ def test_mp4_wavpack_wv_decoding_fallback_and_single_hint_warning(
 
 
 @needs_numpy
+@pytest.mark.timing
 def test_mp4_sample_library_20k_blob_migration_speed_and_indexes(tmp_path: Path) -> None:
     import numpy as np
 
@@ -777,9 +778,11 @@ def test_mp4_console_delta_sse_meters_zero_rehash_zero_ab_reserialization_and_si
 
         # Playback ticks change ONLY transport + peaks -> MUST emit lightweight `event: meters`!
         live_meta.update({"is_playing": True, "bar": 4, "peak_l": 0.5, "peak_r": 0.25})
-        time.sleep(0.12)
-        live_meta.update({"is_playing": True, "bar": 7, "peak_l": 0.7079, "peak_r": 0.5})
-        assert got_meters.wait(timeout=3.0), f"Expected lightweight event: meters frame; got={[(e, sz) for e, _, sz in received_events]}"
+        # Keep moving between two bars: a change that lands before the first poll goes out with the full state.
+        deadline = time.monotonic() + 10.0
+        while not got_meters.wait(timeout=0.12) and time.monotonic() < deadline:
+            live_meta.update({"bar": 11 - live_meta["bar"], "peak_l": 0.7079, "peak_r": 0.5})
+        assert got_meters.is_set(), f"Expected lightweight event: meters frame; got={[(e, sz) for e, _, sz in received_events]}"
 
         meters_frames = [(d, sz) for ev, d, sz in received_events if ev == "meters"]
         assert meters_frames, "Expected at least one event: meters frame"

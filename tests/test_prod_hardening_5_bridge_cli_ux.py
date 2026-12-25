@@ -299,6 +299,7 @@ def test_near_criterion_matches_the_linear_scan(pyscript):
     assert not near(edge, 60, 107, 6) and not near(edge, 61, 100, 6)
 
 
+@pytest.mark.timing
 def test_indexed_matching_scales_to_19000_notes(pyscript):
     rng = random.Random(11)
     criteria = [(rng.randrange(0, 128), rng.randrange(0, 10**7)) for _ in range(19000)]

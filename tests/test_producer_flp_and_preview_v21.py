@@ -890,6 +890,7 @@ def test_preview_supersaw_role_cutoff_shift_and_stereo_width_plus_reese_mono_sub
 
 
 @needs_dsp
+@pytest.mark.timing
 def test_preview_studio_drum_mix_balance_and_8bar_speed(tmp_path):
     kit = tmp_path / "kit"
     kit.mkdir()
