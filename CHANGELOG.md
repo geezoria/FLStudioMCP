@@ -10,6 +10,11 @@ All notable changes to fLMCP are documented here. This project adheres to
 - **Faster path checks (`path_guard.py`).** The resolved list of sensitive locations is reused until the home folder, the environment or any folder or link on the way to them changes, instead of being resolved from disk on every guarded path. A guarded path takes about 8-14x less CPU. What is blocked stays the same.
 - **Faster factory preset lookups (`factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`).** Ranked preset lists are cached until the plugin's preset folders change, and the new `list_factory_presets_multi` answers several queries about one plugin with a single check of the disk. The preset search behind beat sketches and MIDI-to-FLP uses about 8x less CPU once warm and picks the same presets.
 
+### Fixed
+
+- **The Session Console starts at once on Macs with slow reverse DNS.** Its local web server looked up
+  the computer's full name first, which could take 35 s.
+
 ## [2.0.0] — 2026-12-20
 
 Major Production Intelligence release delivering **291 flat capabilities** behind **15 compact tools** (`95.07%` schema reduction), **10 live resources**, **15 guided prompts**, **FLBench 100/100 (20 categories)**, and **AgentEval 30/30** — verified across **Windows 11 (`FL Studio 26.2 [build 5858]`, `183/183` live checks)** and **Apple Silicon macOS (`OsxFL 26.2.1`, `3,395/3,395` pytest with `0` warnings)**, plus a 3-provider multi-lens production hardening pass.
