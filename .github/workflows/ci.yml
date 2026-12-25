@@ -19,6 +19,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A merge often puts a tree on main that its pull request has just tested. Look for that run and
+  # skip the test matrix when there is one. Any doubt or API error means the tests run.
+  tested:
+    name: Already tested on the pull request?
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.find.outputs.skip }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          tree() { gh api "repos/$REPO/commits/$1" --jq .commit.tree.sha; }
+          find_run() {
+            local head merged_tree behind runs
+            merged_tree=$(tree "$SHA") || return 1
+            for head in $(gh api "repos/$REPO/commits/$SHA/pulls" \
+                --jq '.[] | select(.merged_at != null and .base.ref == "main") | .head.sha'); do
+              # Same files as the pull request's head, and that head already contained the old main,
+              # so the merge commit its CI checked out had these files too.
+              [ "$(tree "$head")" = "$merged_tree" ] || continue
+              behind=$(gh api "repos/$REPO/compare/$BEFORE...$head" --jq .behind_by) || continue
+              [ "$behind" = 0 ] || continue
+              runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success" \
+                --jq '.workflow_runs[0].html_url // empty') || continue
+              [ -n "$runs" ] && echo "$runs" && return 0
+            done
+            return 1
+          }
+          if run=$(find_run); then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "These files passed CI in $run, so the test matrix is skipped." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No finished pull request run covers these files: running the tests." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -29,6 +74,8 @@ jobs:
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})${{ matrix.os == 'windows-latest' && format(' {0}/2', matrix.shard) || '' }}
     runs-on: ${{ matrix.os }}
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +119,8 @@ jobs:
   test-macos:
     name: test (macos-latest, py${{ matrix.python }})
     runs-on: macos-latest
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
