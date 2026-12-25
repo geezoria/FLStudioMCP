@@ -131,39 +131,46 @@ def _strip_win_verbatim_prefix(path_str: str) -> str:
 
 
 def _probe_case_insensitive_dir(anc: Path, target_dev: int) -> bool:
-    """Detect whether the volume ``target_dev`` hosting ``anc`` folds filename case (APFS/HFS+/NTFS)."""
-    if os.name == "nt" or sys.platform == "win32":
-        return True
-    cur: Path | None = anc
+    """Detect whether the volume ``target_dev`` hosting ``anc`` folds filename case (APFS/HFS+/NTFS).
+
+    Looks at directories first. A state file can be replaced by another process between
+    the two lookups of a comparison, which makes one file look like two. The answer is
+    cached and part of the lock name, so a wrong one would leave this process holding a
+    different lock from its peers.
+    """
+    top = anc if anc.is_dir() else anc.parent
+    cur: Path | None = top
     while cur is not None and cur.name:
         try:
             if os.stat(cur).st_dev != target_dev:
                 break
+            swapped = cur.name.swapcase()
+            if swapped != cur.name:
+                alt = cur.with_name(swapped)
+                return alt.exists() and os.path.samefile(cur, alt)
         except OSError:
             break
-        swapped = cur.name.swapcase()
-        if swapped != cur.name:
-            alt = cur.with_name(swapped)
-            try:
-                return alt.exists() and os.path.samefile(cur, alt)
-            except OSError:
-                return False
         parent = cur.parent
         cur = None if parent == cur else parent
     try:
-        if anc.is_dir():
-            with os.scandir(anc) as it:
-                for entry in it:
-                    swapped = entry.name.swapcase()
-                    if swapped != entry.name:
-                        alt = anc / swapped
-                        try:
-                            return alt.exists() and os.path.samefile(entry.path, alt)
-                        except OSError:
+        with os.scandir(top) as it:
+            for entry in it:
+                swapped = entry.name.swapcase()
+                if swapped == entry.name:
+                    continue
+                alt = top / swapped
+                try:
+                    if not alt.exists():
+                        if os.path.lexists(entry.path):
                             return False
+                    elif os.path.samefile(entry.path, alt):
+                        return True
+                    # Otherwise the entry was removed or replaced meanwhile: ask the next one.
+                except OSError:
+                    continue
     except OSError:
         pass
-    return sys.platform == "darwin"
+    return sys.platform in ("darwin", "win32")
 
 
 def _is_case_insensitive_path(path: Path) -> bool:

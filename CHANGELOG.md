@@ -9,6 +9,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 - **Faster factory preset lookups (`factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`).** Ranked preset lists are cached until the plugin's preset folders change, and the new `list_factory_presets_multi` answers several queries about one plugin with a single check of the disk. The preset search behind beat sketches and MIDI-to-FLP uses about 8x less CPU once warm and picks the same presets.
 
+### Fixed
+
+- **Lost action journal entries on macOS (`state_store.py`).** When several fLMCP processes wrote to the journal at once, one could misjudge whether the disk ignores letter case, because another process replaced the file during the check. It then used a different lock from the others and could overwrite their entries. The check now looks at folders, which aren't replaced.
+
 ## [2.0.0] — 2026-12-20
 
 Major Production Intelligence release delivering **291 flat capabilities** behind **15 compact tools** (`95.07%` schema reduction), **10 live resources**, **15 guided prompts**, **FLBench 100/100 (20 categories)**, and **AgentEval 30/30** — verified across **Windows 11 (`FL Studio 26.2 [build 5858]`, `183/183` live checks)** and **Apple Silicon macOS (`OsxFL 26.2.1`, `3,395/3,395` pytest with `0` warnings)**, plus a 3-provider multi-lens production hardening pass.
