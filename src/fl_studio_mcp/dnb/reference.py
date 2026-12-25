@@ -126,7 +126,7 @@ def sections_of(r: Reading) -> list[Span]:
         title += f" {count[kind]}" if kind == "drop" or count[kind] > 1 else ""
         parts = range(start, stop, _MAX_SECTION) if size > _MAX_SECTION else (start,)
         for part, at in enumerate(parts):
-            out.append(Span(title + (_NAMES[part].upper() if len(parts) > 1 else ""), kind, at, min(stop - at, _MAX_SECTION)))
+            out.append(Span(title + (_label(part).upper() if len(parts) > 1 else ""), kind, at, min(stop - at, _MAX_SECTION)))
     return out
 
 
@@ -292,9 +292,15 @@ def _words(x: Any, r: Reading) -> tuple[Any, dict[str, Any]]:
     votes = {}
     for i in clean:
         start = r.grid.start_s + (i + 0.15) * r.grid.step_s
-        part = listen(x[max(0, round(start * SR)):round((start + 1.6 * r.grid.step_s) * SR)], frames=frames)
+        try:
+            part = listen(x[max(0, round(start * SR)):round((start + 1.6 * r.grid.step_s) * SR)], frames=frames)
+        except ValueError:
+            continue
         votes[int(i)] = int((models * shape(part, part.times)).sum(axis=(1, 2)).argmax())
-    common = [w for w, n in Counter(votes.values()).most_common(3) if n >= 0.08 * len(votes)]
+    if not votes:
+        return out, {"growl_a": {"voice": "growl", "say": "yao"}}
+    ranked = Counter(votes.values()).most_common(3)
+    common = [w for w, n in ranked if n >= 0.08 * len(votes)] or [ranked[0][0]]
     for i, vote in votes.items():
         out[i] = common.index(vote) + 1 if vote in common else 1
     return out, {f"growl_{_NAMES[n]}": {"voice": "growl", "say": _WORDS[w]} for n, w in enumerate(common)}
@@ -341,8 +347,9 @@ def _copies(path: Path, layer: str, r: Reading, bars: Sequence[int], note: int,
     eighth_s = 2.0 * r.grid.step_s
     size = round(eighth_s * SR)
     starts = [r.grid.start_s + i * eighth_s for i in range(r.grid.bars * STEPS // 2)]
+    bar_set = set(bars)
     cuts = {i: x[at:at + size] for i, s in enumerate(starts)
-            if i // 8 in set(bars) and (at := round(s * SR)) >= 0 and at + size <= len(x)}
+            if i // 8 in bar_set and (at := round(s * SR)) >= 0 and at + size <= len(x)}
     level = {i: _loudness(cut) for i, cut in cuts.items()}
     heard = sorted((i for i in cuts if level[i] > -60.0), key=lambda i: -level[i])
     # A vocal may shout only a few times, so the loudest bar sets the level, not the average.
@@ -357,7 +364,15 @@ def _copies(path: Path, layer: str, r: Reading, bars: Sequence[int], note: int,
         rows = np.maximum(rows, rows.max() - 40.0)
         return rows - rows.mean()
 
-    shapes = {i: shape(cuts[i]) for i in heard}
+    shapes: dict[int, Any] = {}
+    for i in heard:
+        try:
+            shapes[i] = shape(cuts[i])
+        except ValueError:
+            continue
+    heard = [i for i in heard if i in shapes]
+    if not heard:
+        return _Phrases({}, lambda row: None, lambda a, b: 0.0, 0.0), {}
     near = 3.5
     while True:
         # The loudest eighths come first: they are the cleanest, so the others copy them.
@@ -546,6 +561,8 @@ def _round(value: float) -> float:
 def levels(r: Reading, bars: Sequence[int]) -> dict[str, Any]:
     """Mean level of some bars: overall, per band, and side against mid."""
     at = list(bars)
+    if not at:
+        return {"rms_db": -90.0, "side_db": -60.0, "bands_db": dict.fromkeys(BALANCE, -90.0)}
 
     def mean(values: Any) -> Any:
         return 10.0 * np.log10(np.maximum((10.0 ** (values[at] / 10.0)).mean(axis=0), 1e-9))

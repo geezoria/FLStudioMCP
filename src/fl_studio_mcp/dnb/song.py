@@ -18,13 +18,18 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from scipy import ndimage
-
 from . import beats, chords, fit, listen
 from .dsp import fft, np, signal
 from .listen import FRAME_S, HOP, RATE
 from .spec import STEPS
 from .theme import SIZES, Line, Note, in_lead, key_name
+
+try:
+    from scipy import ndimage
+except ImportError as exc:  # pragma: no cover - depends on the install
+    raise RuntimeError(
+        'The drum & bass engine needs numpy and scipy. Install with: pip install "flmcp-studio[audio]"'
+    ) from exc
 
 LONGEST_S = 600.0
 _TRIADS = [(root, minor) for root in range(12) for minor in (False, True)]
@@ -41,15 +46,20 @@ _FAR_TEMPO, _REPEATS = -0.37, 3.01
 _READINGS = 6
 
 
-def _spectra(x: Any, size: int, hop: int) -> Any:
+def _spectra(x: Any, size: int, hop: int, *, transform: Callable[[Any], Any] | None = None) -> Any:
     """Magnitudes, a few thousand frames at a time to keep memory small."""
     frames, window = listen._frames(x, size, hop), np.hanning(size)
-    return np.concatenate([np.abs(fft.rfft(frames[i:i + 2048] * window, axis=1)).astype(np.float32) for i in range(0, len(frames), 2048)])
+    parts = []
+    for i in range(0, len(frames), 2048):
+        chunk = np.abs(fft.rfft(frames[i:i + 2048] * window, axis=1)).astype(np.float32)
+        parts.append(transform(chunk) if transform is not None else chunk)
+    return np.concatenate(parts)
 
 
 def _onsets(x: Any) -> tuple[Any, Any]:
     """How much starts in every frame: over the whole spectrum, and in the kick's range."""
-    bands = _spectra(x, 1024, HOP) @ listen._weights(40, 30.0, 9000.0)
+    weights = listen._weights(40, 30.0, 9000.0)
+    bands = _spectra(x, 1024, HOP, transform=lambda chunk: chunk @ weights)
     level = np.log10(bands / max(1e-9, float(np.percentile(bands, 98))) + 0.003)
     rise = np.maximum(np.diff(level, axis=0, prepend=level[:1]), 0.0)
 
@@ -81,6 +91,8 @@ def _beats(onsets: Any, period: float) -> Any:
     back = np.arange(math.floor(0.8 * period), math.ceil(1.25 * period) + 1)
     fee = -600.0 * np.log(back / period) ** 2
     local = np.convolve(onsets, np.exp(-0.5 * (np.arange(-3, 4) / 1.2) ** 2), "same")
+    if len(local) <= int(back[-1]):
+        return np.array([], dtype=float)
     total, came = local.copy(), np.full(len(local), -1)
     for t in range(int(back[-1]), len(local)):
         score = total[t - back] + fee
@@ -165,7 +177,7 @@ def _held(x: Any) -> tuple[Any, Any]:
     """The spectrum of what is held, E1 to G#5, every 23 ms, and the MIDI note of each of its bins."""
     midi = 69.0 + 12.0 * np.log2(np.arange(1, _SIZE // 2 + 1) * RATE / _SIZE / 440.0)
     keep = (midi > _LOW - 0.5) & (midi < _HIGH + 0.5)
-    return _spectra(x, _SIZE, _STRIDE)[:, 1:][:, keep], midi[keep]
+    return _spectra(x, _SIZE, _STRIDE, transform=lambda chunk: chunk[:, 1:][:, keep]), midi[keep]
 
 
 def _chroma(spectra: Any, midi: Any, edges_s: Any) -> tuple[Any, Any, float]:
@@ -287,10 +299,10 @@ def _at_once(*jobs: Callable[[], Any]) -> list[Any]:
 
 def _part(x: Any, size: int, moving: bool) -> Any:
     """Only what moves in windows of `size`, or only what is held."""
-    _, _, spectra = signal.stft(x, RATE, "hann", size, size * 3 // 4)
+    _, _, spectra = signal.stft(np.asarray(x, np.float32), RATE, "hann", size, size * 3 // 4)
     loud = np.abs(spectra)
     held, struck = _at_once(lambda: ndimage.median_filter(loud, (1, 17)) ** 2, lambda: ndimage.median_filter(loud, (31, 1)) ** 2)
-    share = (struck if moving else held) / (held + struck + 1e-12)
+    share = (struck if moving else held) / (held + struck + np.float32(1e-12))
     out = signal.istft(spectra * share, RATE, "hann", size, size * 3 // 4)[1][:len(x)]
     return np.pad(out, (0, len(x) - len(out)))
 
@@ -358,20 +370,30 @@ def read(path: str | Path, parts: Mapping[str, str | Path] | None = None, right:
 def hear(path: str | Path, parts: Mapping[str, str | Path] | None = None) -> Heard:
     """Listen to a song. The last two are remembered, so correcting one doesn't take long."""
     files = {"": path, **(parts or {})}
-    return _hear(tuple((name, str(Path(file).resolve()), Path(file).stat().st_mtime_ns) for name, file in files.items()))
+    key = []
+    for name, file in sorted(files.items()):
+        resolved = Path(file).resolve()
+        stat = resolved.stat()
+        key.append((name, str(resolved), stat.st_mtime_ns, stat.st_size))
+    return _hear(tuple(key))
 
 
 @lru_cache(2)
-def _hear(files: tuple[tuple[str, str, int], ...]) -> Heard:
-    sounds = {name: listen.mono(file, 0.0, LONGEST_S) for name, file, _ in files}
+def _hear(files: tuple[tuple[str, str, int, int], ...]) -> Heard:
+    sounds = {name: listen.mono(file, 0.0, LONGEST_S) for name, file, _, _ in files}
     x = sounds.pop("")
-    if len(x) < 4 * RATE or float(np.abs(x).max()) < 1e-3:
+    if len(x) < 4 * RATE or not np.all(np.isfinite(x)) or float(np.abs(x).max()) < 1e-3:
         raise ValueError("the song is silent or shorter than 4 seconds")
     return listened(x, sounds)
 
 
 def listened(x: Any, parts: Mapping[str, Any] | None = None) -> Heard:
     """`hear` for signals at `RATE`."""
+    x = np.asarray(x)
+    if not len(x) or not np.all(np.isfinite(x)):
+        raise ValueError("the song contains non-finite or empty audio")
+    if len(x) < 4 * RATE or float(np.abs(x).max()) < 1e-3:
+        raise ValueError("the song is silent or shorter than 4 seconds")
     parts = parts or {}
     taste = listen.Taste()
 
@@ -381,11 +403,14 @@ def listened(x: Any, parts: Mapping[str, Any] | None = None) -> Heard:
             heard = _by_onsets(x, *held)
         if "bass" in parts and "music" in parts:
             # Neither drums nor singers play the chords.
-            held = _held(parts["bass"] + parts["music"])
+            bass, music = np.asarray(parts["bass"]), np.asarray(parts["music"])
+            n = min(len(bass), len(music))
+            if n >= RATE and np.all(np.isfinite(bass[:n])) and np.all(np.isfinite(music[:n])):
+                held = _held(bass[:n] + music[:n])
         return heard, held, chords.hear(x)
 
     def tune() -> list[listen.Sung]:
-        return listen.notes_of(listen.follow(parts["vocals"]), taste) if "vocals" in parts else _tune(x, taste)
+        return listen.sung_notes(parts["vocals"], taste) if "vocals" in parts else _tune(x, taste)
 
     (heard, held, said), sung = _at_once(count_and_chords, tune)
     power = np.concatenate([[0.0], np.cumsum((np.pad(x, (0, -len(x) % HOP)) ** 2).reshape(-1, HOP).sum(axis=1, dtype=float))])
@@ -436,13 +461,15 @@ def _on_grid(sung: Sequence[listen.Sung], starts: Any, slot: Any, steps: float, 
         if not starts[0] <= note.start < starts[-1]:
             continue
         first, last = (float(np.interp(at, starts, np.arange(len(starts)))) for at in (note.start, note.end))
-        at = (int(slot[int(first)]) + first % 1.0) * steps
+        idx = min(int(first), len(slot) - 1)
+        at = (int(slot[idx]) + (first - idx)) * steps
         step = round(at)
         if out and step <= out[-1]["step"]:
             continue
         if out:
             out[-1]["length"] = min(out[-1]["length"], step - out[-1]["step"])
-        out.append({"step": step, "length": max(1, round(at + (last - first) * steps) - step), "midi": round(note.midi - turn), "sure": round(note.sure, 2)})
+        midi = max(0, min(127, round(note.midi - turn)))
+        out.append({"step": step, "length": max(1, round(at + (last - first) * steps) - step), "midi": midi, "sure": round(note.sure, 2)})
     return out
 
 
@@ -451,7 +478,10 @@ def _on_grid(sung: Sequence[listen.Sung], starts: Any, slot: Any, steps: float, 
 
 def _wide(sheet: Mapping[str, Any], bpm: float) -> int:
     """How many bars of the track one bar of the song becomes: whichever changes its tempo less."""
-    return min((1, 2), key=lambda times: abs(math.log2(bpm / times / (sheet["bpm"] * 4 / _per(sheet)))))
+    song_bpm = float(sheet["bpm"])
+    if isinstance(bpm, bool) or not math.isfinite(bpm) or bpm <= 0 or not math.isfinite(song_bpm) or song_bpm <= 0:
+        raise ValueError(f"bpm must be a positive number, got {bpm!r}")
+    return min((1, 2), key=lambda times: abs(math.log2(bpm / times / (song_bpm * 4 / _per(sheet)))))
 
 
 def _per(sheet: Mapping[str, Any]) -> int:

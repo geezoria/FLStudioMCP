@@ -17,7 +17,7 @@ export function roll(box, take, changed) {
   const size = take.bars * 16, before = items.some((item) => item.step < 0) ? 16 : 0;
   const names = drums ? DRUMS.map(([, name]) => name) : growl ? ["The voice"] : null;
   const pitches = names || !items.length ? [60] : items.map((item) => item.midi);
-  const [low, high] = [Math.min(...pitches) - 3, Math.max(...pitches) + 3];
+  const [low, high] = [Math.max(0, Math.min(...pitches) - 3), Math.min(127, Math.max(...pitches) + 3)];
   const rows = names?.length ?? high - low + 1;
   const width = Math.max(560, box.clientWidth || 560);
   const step = (width - LEFT - 8) / (size + before);
@@ -60,11 +60,14 @@ export function roll(box, take, changed) {
   };
   const at = (event) => {
     const frame = svg.getBoundingClientRect();
-    return { s: ((event.clientX - frame.left) * (width / frame.width) - LEFT) / step - before, row: Math.floor(((event.clientY - frame.top) * (width / frame.width) - TOP) / ROW) };
+    const scale = width / (frame.width || 1);
+    return { s: ((event.clientX - frame.left) * scale - LEFT) / step - before, row: Math.floor(((event.clientY - frame.top) * scale - TOP) / ROW) };
   };
   const heard = (item) => { if (drums) drumPing(item.drum); else if (!growl) ping(item.midi); };
   const put = (item, row) => { if (growl) return; if (drums) item.drum = DRUMS[row][0]; else item.midi = high - row; };
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  // The last line of a voice may ring on into the bar after the take.
+  const maxStep = (item) => (voice ? Math.max(-before, Math.min(size - 1, Math.floor(size + 16 - Math.max(item.length, item.warp?.at(-1)?.[0] ?? 0)))) : size - 1);
 
   svg.addEventListener("pointerdown", (event) => {
     const item = event.target.item;
@@ -78,14 +81,20 @@ export function roll(box, take, changed) {
     const move = (e) => {
       const to = at(e);
       const ds = Math.round(to.s - from.s), row = clamp(was.row + to.row - from.row, 0, rows - 1);
-      const before = [item.step, item.length, rowOf(item)].join();
+      const prev = [item.step, item.length, rowOf(item)].join();
       if (pull) item.length = clamp(was.length + ds, 1, size - item.step);
-      else { item.step = clamp(was.step + ds, -before, size - 1); if (row !== rowOf(item)) { put(item, row); heard(item); } }
-      if ([item.step, item.length, rowOf(item)].join() !== before) { moved = true; item.sure = 1; draw(); }
+      else { item.step = clamp(was.step + ds, -before, maxStep(item)); if (row !== rowOf(item)) { put(item, row); heard(item); } }
+      if ([item.step, item.length, rowOf(item)].join() !== prev) { moved = true; item.sure = 1; draw(); }
     };
-    const up = () => { svg.removeEventListener("pointermove", move); svg.removeEventListener("pointerup", up); if (moved) save(); };
+    const up = () => {
+      svg.removeEventListener("pointermove", move);
+      svg.removeEventListener("pointerup", up);
+      svg.removeEventListener("pointercancel", up);
+      if (moved) save();
+    };
     svg.addEventListener("pointermove", move);
     svg.addEventListener("pointerup", up);
+    svg.addEventListener("pointercancel", up);
   });
   svg.addEventListener("dblclick", (event) => {
     const item = event.target.item, { s, row } = at(event);
@@ -101,11 +110,23 @@ export function roll(box, take, changed) {
     save();
   });
   svg.addEventListener("keydown", (event) => {
-    if (!chosen) return;
+    if (!chosen) {
+      if ((event.key === "ArrowRight" || event.key === "ArrowLeft") && items.length) {
+        chosen = items[0];
+        event.preventDefault();
+        event.stopPropagation();
+        draw();
+      }
+      return;
+    }
     const moves = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
     if (event.key === "Delete" || event.key === "Backspace") { items.splice(items.indexOf(chosen), 1); chosen = null; }
-    else if (moves) { chosen.step = clamp(chosen.step + moves[0], -before, size - 1); put(chosen, clamp(rowOf(chosen) + moves[1], 0, rows - 1)); }
-    else return;
+    else if (moves) {
+      chosen.step = clamp(chosen.step + moves[0], -before, maxStep(chosen));
+      const nextRow = clamp(rowOf(chosen) + moves[1], 0, rows - 1);
+      if (nextRow !== rowOf(chosen)) { put(chosen, nextRow); heard(chosen); }
+      chosen.sure = 1;
+    } else return;
     event.preventDefault();
     event.stopPropagation();
     draw();

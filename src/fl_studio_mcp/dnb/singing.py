@@ -7,6 +7,7 @@ is, never doubled or left out. A change of pitch keeps the formants, so nobody t
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -27,6 +28,7 @@ _WINDOW, _REACH = 1024, 440  # samples of a piece, and how far around its place 
 _FRAME = 2048
 _LIFTER = 66  # what of a spectrum's cepstrum is the mouth and not the note
 _AROUND_S = 0.25  # of the recording is read on both sides
+_MAX_STEPS = 512 * 16  # matches spec.MAX_BARS * STEPS, bounds RAM from malformed warps
 
 
 def check(params: Mapping[str, Any], known: Mapping[str, Any]) -> dict[str, Any]:
@@ -42,11 +44,13 @@ def check(params: Mapping[str, Any], known: Mapping[str, Any]) -> dict[str, Any]
         raise ValueError("a sample is either a loop (loop_bars) or a voice (warp)")
     if not isinstance(raw, (list, tuple)) or len(raw) < 2 or any(
             not isinstance(pair, (list, tuple)) or len(pair) != 2
-            or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pair) for pair in raw):
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in pair) for pair in raw):
         raise ValueError(f"warp must be a list of at least two [step, seconds], got {raw!r:.80}")
     pairs = [[float(step), float(second)] for step, second in raw]
     if pairs[0][0] != 0.0 or any(b[0] <= a[0] or b[1] <= a[1] for a, b in zip(pairs, pairs[1:], strict=False)) or pairs[0][1] < 0.0:
         raise ValueError("warp must start at step 0, and its steps and seconds must rise")
+    if pairs[-1][0] > _MAX_STEPS:
+        raise ValueError(f"warp is too long ({pairs[-1][0]:g} steps; limit is {_MAX_STEPS})")
     return {**known, "warp": pairs}
 
 
@@ -61,7 +65,7 @@ def render(file: str, params: Mapping[str, Any], bpm: float) -> Any:
         first = max(0.0, pairs[0][1] - _AROUND_S)
         x = dsp.read_audio(file, first, pairs[-1][1] + _AROUND_S - first)
         steps, seconds = np.array(pairs).T
-        when = np.interp(np.arange(round(steps[-1] * 15.0 / bpm * SR)) * bpm / (15.0 * SR), steps, seconds - first)
+        when = np.interp(np.arange(max(1, round(steps[-1] * 15.0 / bpm * SR))) * bpm / (15.0 * SR), steps, seconds - first)
         # Nobody can be understood faster than that; the rest of the phrase is late instead.
         when = np.minimum(when, when[0] + np.arange(len(when)) * _FASTEST / SR)
     else:
@@ -97,7 +101,12 @@ def _corrections(x: Any, scale: str, transpose: float) -> tuple[Any, Any]:
 
 def revoice(x: Any, when: Any, semis: Any) -> Any:
     """`x` heard at second `when[i]` for every output sample `i`, `semis[i]` semitones higher."""
+    x, when = np.asarray(x), np.asarray(when, dtype=float)
     count = len(when)
+    if not count:
+        return np.zeros((0, x.shape[1]), dtype=float)
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(when)) and np.all(np.isfinite(semis))):
+        raise ValueError("audio and timing inputs must be finite")
     ratio = 2.0 ** (np.broadcast_to(semis, (count,)) / 12.0)
     hop = _WINDOW // 2
     if np.all(ratio == 1.0):
@@ -134,7 +143,7 @@ def _laid_out(x: Any, at: Any) -> Any:
             alike = alike / np.sqrt(np.maximum(around, 0.0) + 1e-6)
             alike = alike - away * np.abs(alike).max()
             first, end = max(0, early[i] - start + reach), late[i] - start + reach + 1
-            if 0 < end and first < len(alike):
+            if first < min(end, len(alike)):
                 start += first + int(alike[first:end].argmax()) - reach
         out[i * hop:i * hop + size] += x[start:start + size] * window
         last = start
@@ -207,6 +216,11 @@ def _read(x: Any, at: Any) -> Any:
 
 def evened(x: Any, amount: float) -> Any:
     """Ride the fader word by word, then hold the peaks of the syllables down."""
+    x = np.asarray(x)
+    if not len(x):
+        return x
+    if not np.all(np.isfinite(x)):
+        raise ValueError("audio contains non-finite samples")
     hop, size = SR // 100, SR // 20
     heard = dsp.low_cut(x, 150.0).mean(axis=1)
     frames = np.lib.stride_tricks.sliding_window_view(np.pad(heard, (size // 2, size)), size)[::hop][:1 + len(x) // hop]

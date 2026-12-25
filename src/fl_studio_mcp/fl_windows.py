@@ -508,6 +508,8 @@ def close_message_boxes(pid: int) -> list[str]:
     Meant for a command-line FL, where nobody is there to answer. Closing a box
     is the same as pressing Esc on it.
     """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return []
     user32 = _user32()
     if user32 is None:
         return []
@@ -1854,7 +1856,7 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
             return {"ok": False, "triggered": False, "path": str(p), "error": err,
                     "hint": f"Reopen {p.name} via FL Studio's File > Recent files menu."}
     elif sys.platform == "win32":
-        if fl_render.fl_instance_count() > 0:
+        if fl_render._check_fl_instance_count(fresh=True) > 0:
             return _open_in_running_fl(p, max(wait, confirm))
         exe = fl_render.executable()
         if exe is None:
@@ -1926,6 +1928,35 @@ def _fl_title_project_stem(title: str | None) -> str | None:
     if basename.casefold().endswith(".flp") and len(basename) > 4:
         return basename[:-4].strip()
     return basename.strip()
+
+
+def _read_flp_song_title(flp_path: Path) -> str | None:
+    try:
+        from . import flp_parser
+
+        return flp_parser.song_title(flp_path)
+    except (OSError, ValueError):
+        log.debug("could not read song title from %s", flp_path, exc_info=True)
+        return None
+
+
+def _fl_title_matches_project(
+    title: str | None,
+    flp_path: Path,
+    *,
+    song_title: str | None = None,
+    read_song_title: bool = True,
+) -> bool:
+    """Return True when FL's window caption (or heartbeat project_title) names `flp_path`."""
+    active_stem = _fl_title_project_stem(title)
+    if not active_stem:
+        return False
+    if active_stem.casefold() == flp_path.stem.casefold():
+        return True
+    if ".flp" in str(title).casefold():
+        return False
+    song = song_title if song_title is not None else (_read_flp_song_title(flp_path) if read_song_title else None)
+    return bool(song) and (_fl_title_project_stem(song) or "").casefold() == active_stem.casefold()
 
 
 def _title_indicates_unsaved_changes(title: str | None) -> bool:
@@ -2069,16 +2100,15 @@ def _wait_process_exit(pid: int, timeout_sec: float, *, sync_handle: tuple[Any, 
 
 
 def _confirm_relaunch_open(flp_path: Path, confirm_sec: float, launched_at: float) -> tuple[bool, str | None]:
-    """Poll FL's window title (and fresh heartbeat telemetry) until `flp_path.stem` is open."""
+    """Poll FL's window title (and fresh heartbeat telemetry) until `flp_path` is open."""
     deadline = time.monotonic() + max(0.0, confirm_sec)
-    target_stem = flp_path.stem.casefold()
+    song_title = _read_flp_song_title(flp_path)
     last_title: str | None = None
     while True:
         title = fl_main_window_title()
         if title:
             last_title = title
-            stem = _fl_title_project_stem(title)
-            if stem and stem.casefold() == target_stem:
+            if _fl_title_matches_project(title, flp_path, song_title=song_title, read_song_title=False):
                 return True, title
         try:
             from .bridge_client import BridgeClient
@@ -2095,8 +2125,7 @@ def _confirm_relaunch_open(flp_path: Path, confirm_sec: float, launched_at: floa
                 and isinstance(hb_title, str)
                 and hb_title.strip()
             ):
-                hb_stem = _fl_title_project_stem(hb_title)
-                if hb_stem and hb_stem.casefold() == target_stem:
+                if _fl_title_matches_project(hb_title, flp_path, song_title=song_title, read_song_title=False):
                     return True, hb_title
         except Exception:
             log.debug("relaunch heartbeat poll failed", exc_info=True)
@@ -2198,7 +2227,7 @@ def relaunch_fl_project_safely(
 
     fl_pids = {pid for _hwnd, _t, pid in main_windows}
     try:
-        instance_count = int(fl_render.fl_instance_count())
+        instance_count = int(fl_render._check_fl_instance_count(fresh=True))
     except Exception:
         instance_count = 0
     was_running = bool(main_windows) or instance_count > 0
@@ -2233,7 +2262,7 @@ def relaunch_fl_project_safely(
         if not title and main_windows and main_windows[0][1]:
             title = main_windows[0][1]
         active_stem = _fl_title_project_stem(title)
-        if active_stem and active_stem.casefold() != p.stem.casefold():
+        if active_stem and not _fl_title_matches_project(title, p):
             return {
                 "ok": False,
                 "error": "different_project_open",
@@ -2329,7 +2358,7 @@ def relaunch_fl_project_safely(
                     )
                 except Exception:
                     log.debug("could not check FL windows during close wait", exc_info=True)
-                if not still_has_window and fl_render.fl_instance_count() == 0:
+                if not still_has_window and fl_render._check_fl_instance_count(fresh=True) == 0:
                     exited = True
                     break
                 remaining = deadline - time.monotonic()

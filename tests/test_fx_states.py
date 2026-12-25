@@ -101,3 +101,51 @@ def test_describe_covers_every_parameter():
     assert set(described) == set(EFFECTS)
     assert described["Fruity Delay 3"]["type"]["choices"][2] == "ping pong"
     assert described["Fruity Parametric EQ 2"]["bands"]["max"] == 7
+
+
+@pytest.mark.parametrize(("plugin", "params"), [
+    ("Fruity Balance", {"volume_db": 5.6}),
+    ("Fruity Balance", {"volume_db": 5.62}),
+    ("Fruity Stereo Enhancer", {"volume_db": 5.6}),
+    ("Fruity Stereo Enhancer", {"volume_db": 5.62}),
+    ("Fruity Delay 3", {"time_steps": 0.02}),
+    ("Fruity Delay 3", {"time_steps": 0.03}),
+])
+def test_boundary_values_round_trip_through_encode_decode_encode(plugin, params):
+    first = encode(plugin, params)
+    decoded = decode(plugin, first)
+    assert encode(plugin, decoded) == first
+
+
+@pytest.mark.parametrize("name", EFFECTS)
+@pytest.mark.parametrize("extreme", [0x7FFFFFFF, -0x80000000])
+def test_decode_handles_extreme_raw_int32_without_overflow_error(name, extreme):
+    import math
+
+    effect = EFFECTS[name]
+    corrupt = bytearray(effect.size)
+    for field in effect.fields.values():
+        struct.pack_into("<i", corrupt, field.word * 4, extreme)
+    try:
+        decoded = decode(name, bytes(corrupt))
+    except ValueError:
+        return
+    for val in decoded.values():
+        if isinstance(val, (int, float)):
+            assert math.isfinite(val)
+
+
+def test_encode_rejects_non_mapping_params():
+    with pytest.raises(ValueError, match="must be an object"):
+        encode("eq", 42)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_track", [-1, 501, True, "1", 1.5])
+def test_build_chain_validates_track(bad_track):
+    with pytest.raises(ValueError, match="track must be an int"):
+        build_chain(bad_track, [{"plugin": "eq"}])  # type: ignore[arg-type]
+
+
+def test_build_chain_treats_none_slot_as_next_free_slot():
+    chain = build_chain(2, [{"plugin": "eq", "slot": None}, {"plugin": "limiter", "slot": None}])
+    assert [s["slot"] for s in chain["slots"]] == [0, 1]

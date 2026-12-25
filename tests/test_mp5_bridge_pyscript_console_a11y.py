@@ -457,7 +457,7 @@ def test_bridge_client_exchange_acquires_process_lock_before_require_heartbeat(
     monkeypatch.setattr(
         client,
         "_wait_for_response",
-        lambda _a, req_id, _d, fl_pid=None: {"id": req_id, "ok": True, "result": {"ok": True}},
+        lambda _a, req_id, _d, fl_pid=None, cancel_body=None: {"id": req_id, "ok": True, "result": {"ok": True}},
     )
 
     out = client._exchange("meta.ping", {"action": "meta.ping", "params": {}})

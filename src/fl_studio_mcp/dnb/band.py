@@ -146,9 +146,9 @@ def basses(tonic: Chord, root: int) -> Sounds:
 
 def lead(sound: str | Mapping[str, Any]) -> dict[str, Any]:
     """The sound a tune is played on: one of `LEADS` or a definition of its own."""
-    if not isinstance(sound, str):
+    if isinstance(sound, Mapping):
         return dict(sound)
-    if sound not in LEADS:
+    if not isinstance(sound, str) or sound not in LEADS:
         raise ValueError(f"theme.sound must be one of {', '.join(LEADS)} or a sound such as {{'voice': 'lead', 'bright': 0.5}}, got {sound!r}")
     return dict(LEADS[sound])
 
@@ -168,7 +168,7 @@ def effects(tonic: Chord, bar_s: float) -> Sounds:
     """An eight-bar riser, a downlifter for the end of a drop and a dub siren."""
     note = near(tonic.root, 67)
     return {
-        "rise": {"voice": "riser", "length_s": round(8 * bar_s, 2), "tone": 0.3, "db": -8},
+        "rise": {"voice": "riser", "length_s": min(24.0, round(8 * bar_s, 2)), "tone": 0.3, "db": -8},
         "fall": {"voice": "downlifter", "length_s": round(2 * bar_s, 2), "db": -12},
         "siren": {"notes": names([note, note + 7]), "length_s": round(bar_s, 2), "rate_hz": round(4 / bar_s, 2), "db": -15},
     }

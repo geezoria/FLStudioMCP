@@ -771,3 +771,24 @@ def test_doctor_warns_on_legacy_heartbeat_and_welcome_wizard(tmp_path, monkeypat
     out = capsys.readouterr().out
     assert "found a bridge heartbeat in" in out
     assert "Welcome to FL Studio" in out
+
+
+def test_ensure_audio_deps_deduplicates_and_accepts_string(monkeypatch):
+    import builtins
+    from fl_studio_mcp import voice_to_midi
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *a, **kw):
+        if name in ("sounddevice", "_flmcp_missing_test_pkg_"):
+            raise ImportError(name)
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    msg = voice_to_midi.ensure_audio_deps(need_mic=True, required=("sounddevice", "_flmcp_missing_test_pkg_"))
+    assert msg is not None
+    assert msg.count("sounddevice") == 1
+    assert "_flmcp_missing_test_pkg_" in msg
+
+    msg_str = voice_to_midi.ensure_audio_deps(need_mic=False, required="_flmcp_missing_test_pkg_")  # type: ignore[arg-type]
+    assert msg_str is not None and "_flmcp_missing_test_pkg_" in msg_str

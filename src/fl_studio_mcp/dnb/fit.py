@@ -142,15 +142,21 @@ _WOBBLE, _FOREIGN, _DRIFT, _FLAT = 0.35, 2.6, 6.0, 0.8
 
 def scale_of(key: str) -> frozenset[int]:
     """The pitch classes of 'E minor' or 'C major'."""
-    root = midi_of(key.split()[0][:2].strip().capitalize() + "4", "key") % 12
+    parts = str(key).split()
+    if not parts:
+        raise ValueError(f"key must be like 'E minor', got {key!r}")
+    root = midi_of(parts[0][:2].strip().capitalize() + "4", "key") % 12
     return frozenset((root + (0 if "maj" in key.lower() else 3) + n) % 12 for n in _MAJOR_STEPS)
 
 
 def relative(key: str) -> str:
     """The minor key with the same notes: 'C major' is 'A minor'."""
+    parts = str(key).split()
+    if not parts:
+        raise ValueError(f"key must be like 'C major', got {key!r}")
     if "maj" not in key.lower():
         return key
-    return f"{LETTERS[(midi_of(key.split()[0] + '4', 'key') - 3) % 12]} minor"
+    return f"{LETTERS[(midi_of(parts[0][:2].strip().capitalize() + '4', 'key') - 3) % 12]} minor"
 
 
 @dataclass(frozen=True)
@@ -167,6 +173,8 @@ def tuned(pitches: Sequence[float], lengths: Sequence[float], key: str | None = 
     With `key` the singer heard the track, so the tuning is taken as given.
     """
     midi, size = np.asarray(pitches, dtype=float), np.asarray(lengths, dtype=float)
+    if not len(midi):
+        return Tuned((), 0, key or "C minor", 0.0)
     weight = np.clip(size / max(1e-6, float(np.median(size))), 0.3, 2.0)
     offsets = np.arange(-0.6, 0.61, 0.05) if key is None else np.arange(-0.35, 0.36, 0.05)
     drift = np.abs(offsets[:, None] - offsets) * _DRIFT
@@ -196,6 +204,8 @@ def tuned(pitches: Sequence[float], lengths: Sequence[float], key: str | None = 
 
 def key_of(notes: Sequence[int], lengths: Sequence[float]) -> tuple[str, float]:
     """The key of a melody: which notes it holds, where it starts and, above all, where it ends."""
+    if not notes:
+        return "C minor", 0.0
     held = np.zeros(12)
     for note, size in zip(notes, lengths, strict=True):
         held[note % 12] += size
@@ -206,6 +216,9 @@ def key_of(notes: Sequence[int], lengths: Sequence[float]) -> tuple[str, float]:
 
 
 def key_of_chroma(held: Any) -> tuple[str, float]:
-    scores = sorted(((float(np.corrcoef(np.roll(profile, tonic), held)[0, 1]), f"{LETTERS[tonic]} {mode}")
+    arr = np.asarray(held, dtype=float)
+    if arr.shape != (12,) or not np.all(np.isfinite(arr)) or float(np.std(arr)) < 1e-12:
+        return "C minor", 0.0
+    scores = sorted(((float(np.corrcoef(np.roll(profile, tonic), arr)[0, 1]), f"{LETTERS[tonic]} {mode}")
                      for mode, profile in _PROFILES.items() for tonic in range(12)), reverse=True)
     return scores[0][1], round(scores[0][0] - scores[1][0], 3)

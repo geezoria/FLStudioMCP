@@ -1373,6 +1373,35 @@ def test_load_status_reads_no_channel_or_plugin(monkeypatch):
     assert bridge._execute("project.loadStatus", {})["busy"] is False
 
 
+def test_load_status_degrades_when_apis_missing_or_raising(monkeypatch):
+    monkeypatch.setattr(bridge, "general", SimpleNamespace())
+    monkeypatch.setattr(bridge, "channels", SimpleNamespace())
+    status = bridge._execute("project.loadStatus", {})
+    assert status["ok"] is True
+    assert status["busy"] is False
+    assert status["changed"] is None
+    assert status["undo"] == [None, None, None]
+    assert status["channel_count"] is None
+
+    def boom(*_a):
+        raise RuntimeError("Operation unsafe at current time")
+
+    monkeypatch.setattr(bridge, "general", SimpleNamespace(
+        safeToEdit=lambda: 0,
+        getChangedFlag=boom,
+        getUndoHistoryCount=boom,
+        getUndoHistoryPos=boom,
+        getUndoHistoryLast=boom,
+    ))
+    monkeypatch.setattr(bridge, "channels", SimpleNamespace(channelCount=boom))
+    status = bridge._execute("project.loadStatus", {})
+    assert status["ok"] is True
+    assert status["busy"] is True
+    assert status["changed"] is None
+    assert status["undo"] == [None, None, None]
+    assert status["channel_count"] is None
+
+
 def test_project_changed_flag_and_version_gate(monkeypatch):
     monkeypatch.setattr(bridge.general, "getChangedFlag", lambda: 2)
     assert bridge._execute("project.changedFlag", {}) == {"ok": True, "changed": True, "flag": 2}

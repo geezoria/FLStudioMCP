@@ -31,6 +31,7 @@ _TRACES_DB = 26.0  # this much under its song is no voice, it is what a separato
 _SHOUT = (2, 16)  # 16ths
 _CHOP_S = (0.1, 0.36)
 _LOUD_DB = -13.0  # what a phrase measures while somebody sings
+_LONGEST_S = 600.0  # matches song.LONGEST_S, bounds RAM on long recordings
 
 
 @dataclass(frozen=True)
@@ -51,9 +52,14 @@ class Clock:
 
         `short` are bars the song cuts off and which share of them it plays; the track rests for the rest.
         """
+        if not bar_s:
+            raise ValueError("bar_s must not be empty")
         long = statistics.median(b - a for a, b in zip(bar_s, bar_s[1:], strict=False)) if len(bar_s) > 1 else 2.0
-        starts = [*bar_s, bar_s[-1] + long]
-        cut = [(bar + share, starts[bar + 1]) for bar, share in short]
+        if long <= 0.0:
+            long = 2.0
+        # Add two trailing bars so a cut on the last bar still extrapolates cleanly after its rest.
+        starts = [*bar_s, bar_s[-1] + long, bar_s[-1] + 2.0 * long]
+        cut = [(bar + share, starts[bar + 1]) for bar, share in short if 0 <= bar < len(bar_s) and 0.0 < share < 1.0]
         pins = sorted([*enumerate(starts), *cut])
         return Clock(tuple((bar - first) * wide * STEPS for bar, _ in pins), tuple(second for _, second in pins), tuple(second for _, second in cut))
 
@@ -69,12 +75,22 @@ class Clock:
         for a, b in runs:
             edges = [a, *(rest for rest in self.rests if a < rest < b), b]
             # Just after a rest is the next bar, the moment itself is the end of this one.
-            out += [(start + 1e-6 * (start in self.rests), end) for start, end in zip(edges, edges[1:], strict=False)]
+            for start, end in zip(edges, edges[1:], strict=False):
+                start = start + 1e-6 * (start in self.rests)
+                if end - start > 1e-4:
+                    out.append((start, end))
         return out
 
 
 def _along(at: float, xs: Sequence[float], ys: Sequence[float]) -> float:
     i = min(max(1, bisect.bisect_left(xs, at)), len(xs) - 1)
+    if xs[i] == xs[i - 1]:
+        if at <= xs[i] and i > 1 and xs[i - 1] != xs[i - 2]:
+            i -= 1
+        elif i + 1 < len(xs) and xs[i + 1] != xs[i]:
+            i += 1
+        else:
+            return ys[i]
     return ys[i - 1] + (at - xs[i - 1]) * (ys[i] - ys[i - 1]) / (xs[i] - xs[i - 1])
 
 
@@ -83,8 +99,8 @@ def pick(file: str | Path, clock: Clock, bars: int) -> dict[str, Any]:
 
     The shout may come from anywhere in the recording. Chops say which note they are, `midi`.
     """
-    x = listen.mono(file)
-    if not len(x) or np.abs(x).max() < 1e-3:
+    x = listen.mono(file, 0.0, _LONGEST_S)
+    if not len(x) or not np.all(np.isfinite(x)) or float(np.abs(x).max()) < 1e-3:
         return {}
     level = _levels(x)
     words = clock.cut(_runs(level, _WORD_S))
@@ -93,25 +109,41 @@ def pick(file: str | Path, clock: Clock, bars: int) -> dict[str, Any]:
     phrases = clock.cut(_joined(words, _BREATH_S))
     size = bars * STEPS
     hook = [part for phrase in phrases if (part := _inside(phrase, words, clock, size))]
-    out: dict[str, Any] = {"lines": [_piece(file, clock, a, b) for a, b in hook]}
-    for (a, _), line in zip(hook, out["lines"], strict=True):
-        line["at"] = _first(clock, a)
-    if shout := _shout(level, words, clock, hook):
-        out["shout"] = _piece(file, clock, *shout)
+    placed: list[tuple[int, float, float]] = []
+    for a, b in hook:
+        at = _first(clock, a)
+        if not -STEPS <= at < size:
+            continue
+        if placed and at <= placed[-1][0]:
+            placed[-1] = (placed[-1][0], placed[-1][1], max(placed[-1][2], b))
+        else:
+            placed.append((at, a, b))
+    lines = []
+    for i, (at, a, b) in enumerate(placed):
+        limit = placed[i + 1][0] if i + 1 < len(placed) else size + _PICKUP
+        if line := _piece(file, clock, a, b, max_end=limit):
+            line["at"] = at
+            lines.append(line)
+    out: dict[str, Any] = {"lines": lines}
+    if (shout := _shout(level, words, clock, hook)) and (piece := _piece(file, clock, *shout)):
+        out["shout"] = piece
     # Syllables come from the hook, or from where the voice is strongest when the part has no words.
-    around = hook or [max(phrases, key=lambda p: float(level[_frame(p[0]):_frame(p[1])].mean()) * 0.1 + min(4.0, p[1] - p[0]))]
-    out["chops"] = [_syllable(file, clock, *note) for note in _syllables(x, around)]
+    around = hook or [max(phrases, key=lambda p: _slice_mean(level, p[0], p[1]) * 0.1 + min(4.0, p[1] - p[0]))]
+    out["chops"] = [chop for note in _syllables(x, around) if (chop := _syllable(file, clock, *note))]
     return {name: found for name, found in out.items() if found}
 
 
 def sings(voice: str | Path, song: str | Path) -> bool:
     """Whether there is a voice in what was separated from `song`; an instrumental leaves some traces too."""
-    loud = [float(np.percentile(_power(listen.mono(file)), 99)) for file in (voice, song)]
-    return loud[0] > loud[1] - _TRACES_DB
+    loud = [float(np.percentile(_power(listen.mono(file, 0.0, _LONGEST_S)), 99)) for file in (voice, song)]
+    return loud[0] > -60.0 and loud[0] > loud[1] - _TRACES_DB
 
 
 def words(x: Any) -> list[tuple[float, float]]:
     """Where words start and end, in seconds of a mono signal at `listen.RATE`."""
+    x = np.asarray(x)
+    if not len(x) or not np.all(np.isfinite(x)) or float(np.abs(x).max()) < 1e-4:
+        return []
     return _runs(_levels(x), _WORD_S)
 
 
@@ -122,12 +154,17 @@ def _frame(second: float) -> int:
     return round(second / _FRAME_S)
 
 
+def _slice_mean(level: Any, a: float, b: float) -> float:
+    part = level[_frame(a):max(_frame(a) + 1, _frame(b))]
+    return float(part.mean()) if len(part) else -90.0
+
+
 def _power(x: Any) -> Any:
     """Level every 10 ms in dB."""
     hop, size = round(_FRAME_S * listen.RATE), round(0.03 * listen.RATE)
-    power = np.cumsum(np.pad(x, (1, 0)) ** 2)
+    power = np.cumsum(np.pad(np.asarray(x, np.float64), (1, 0)) ** 2)
     starts = np.clip(np.arange(0, len(x), hop)[:, None] + np.array([-size // 2, size // 2]), 0, len(x))
-    return 10.0 * np.log10((power[starts[:, 1]] - power[starts[:, 0]]) / size + 1e-10)
+    return 10.0 * np.log10(np.maximum(0.0, power[starts[:, 1]] - power[starts[:, 0]]) / size + 1e-10)
 
 
 def _levels(x: Any) -> Any:
@@ -189,7 +226,10 @@ def _shout(level: Any, words: Sequence[tuple[float, float]], clock: Clock, hook:
         length = clock.step(b) - clock.step(a)
         if not _SHOUT[0] <= length <= _SHOUT[1]:
             continue
-        score = float(np.percentile(level[_frame(a):_frame(b)], 75)) + 3.0 * min(1.0, before) + 1.5 * min(1.0, after) \
+        window = level[_frame(a):_frame(b)]
+        if not len(window):
+            continue
+        score = float(np.percentile(window, 75)) + 3.0 * min(1.0, before) + 1.5 * min(1.0, after) \
             - 1.5 * abs(math.log2(length / 6.0)) + 1.5 * any(start - 0.01 <= a < end for start, end in hook)
         if score > best:
             best, found = score, (a, b)
@@ -213,6 +253,8 @@ def _syllables(x: Any, around: Sequence[tuple[float, float]]) -> list[tuple[floa
     """Up to `CHOPS` notes that start clearly and stand still, `(start, end, midi)`, each at another pitch."""
     start, end = around[0][0], around[-1][1]
     mine = x[int(start * listen.RATE):int(end * listen.RATE) + 1]
+    if len(mine) < listen.RATE // 5 or float(np.abs(mine).max()) < 1e-4:
+        return []
     track = listen.follow(mine)
     rows = []
     for note in listen.notes_of(track):
@@ -220,7 +262,7 @@ def _syllables(x: Any, around: Sequence[tuple[float, float]]) -> list[tuple[floa
         if note.end - note.start < _CHOP_S[0]:
             continue
         still = float(np.std(track.pitch[a + (b - a) // 4:b - (b - a) // 8 + 1]))
-        score = note.sure + 0.06 * max(-12.0, note.level) + 0.08 * min(8.0, float(track.attack[max(0, a - 2):a + 5].max())) \
+        score = note.sure + 0.06 * max(-12.0, note.level) + 0.08 * min(8.0, float(track.attack[max(0, a - 2):a + 5].max(initial=0.0))) \
             + min(0.4, note.end - note.start) - 0.4 * min(1.0, still)
         rows.append((score, float(start + note.start), float(start + min(note.end, note.start + _CHOP_S[1])), float(note.midi)))
     out: list[tuple[float, float, float]] = []
@@ -238,29 +280,55 @@ def _first(clock: Clock, second: float) -> int:
     return math.floor(clock.step(second + 1.5 * _EARLY_S) + 0.1)
 
 
-def _piece(file: str | Path, clock: Clock, a: float, b: float) -> dict[str, Any]:
+def _piece(file: str | Path, clock: Clock, a: float, b: float, *, max_end: int | None = None) -> dict[str, Any] | None:
     """A stretch of the recording from the 16th it starts in, in time with every beat."""
     at, end = _first(clock, a), math.ceil(clock.step(b) - 0.2)
+    if max_end is not None:
+        end = min(end, max_end)
+    if end <= at:
+        return None
     start, stop = max(clock.second(at), 0.0), clock.second(end)
-    pins = [[step - at, second] for step, second in zip(clock.steps, clock.seconds, strict=True) if at < step < end and start < second < stop]
-    warp = [[0, start], *pins, [end - at, stop]]
-    return {"length": end - at, "warp": [[round(step, 3), round(second, 4)] for step, second in warp], "db": _db(file, a, b)}
+    first_pin, last_pin = [0, round(start, 4)], [end - at, round(stop, 4)]
+    if last_pin[0] <= 0 or last_pin[1] <= first_pin[1]:
+        return None
+    warp: list[list[float]] = [first_pin]
+    for step, second in zip(clock.steps, clock.seconds, strict=True):
+        if at < step < end and start < second < stop:
+            pin = [round(step - at, 3), round(second, 4)]
+            if warp[-1][0] < pin[0] < last_pin[0] and warp[-1][1] < pin[1] < last_pin[1]:
+                warp.append(pin)
+    warp.append(last_pin)
+    return {"length": end - at, "warp": warp, "db": _db(file, max(0.0, a), min(b, stop))}
 
 
-def _syllable(file: str | Path, clock: Clock, a: float, b: float, midi: float) -> dict[str, Any]:
+def _syllable(file: str | Path, clock: Clock, a: float, b: float, midi: float) -> dict[str, Any] | None:
     """A note cut out as it was sung."""
-    a, b = max(clock.cut([(a, b)]), key=lambda run: run[1] - run[0])
-    a = max(0.0, a - 0.015)
+    pieces = clock.cut([(a, b)])
+    if not pieces:
+        return None
+    a, b = max(pieces, key=lambda run: run[1] - run[0])
+    floor_a = max((0.0, *(rest + 1e-6 for rest in clock.rests if rest < a)))
+    a = max(floor_a, a - 0.015)
     length = round(float(clock.step(b) - clock.step(a)), 3)
-    return {"length": max(1, round(length)), "warp": [[0, round(a, 4)], [length, round(b, 4)]], "db": _db(file, a, b), "midi": round(midi, 2)}
+    ra, rb = round(a, 4), round(b, 4)
+    if length <= 0.0 or rb <= ra:
+        return None
+    return {"length": max(1, round(length)), "warp": [[0, ra], [length, rb]], "db": _db(file, a, b), "midi": round(midi, 2)}
 
 
 def _db(file: str | Path, a: float, b: float) -> float:
     """What makes a stretch as loud as all others once it is evened out and its peak is where every sample's is."""
+    if b <= a:
+        return 0.0
     x = singing.evened(read_audio(file, a, b - a), EVEN)
+    peak = float(np.abs(x).max()) if len(x) else 0.0
+    if peak < 1e-9:
+        return 0.0
     size = SR // 20
     count = max(1, len(x) // size)
     power = (x[:count * size] ** 2).mean(axis=1).reshape(count, -1).mean(axis=1) if len(x) >= size else (x ** 2).mean(keepdims=True)
     said = power[power > power.max() * 0.03]
-    loud = 10.0 * math.log10(float(said.mean()) + 1e-10) - 20.0 * math.log10(float(np.abs(x).max()) + 1e-9) + PEAK_DB
+    if not len(said):
+        return 0.0
+    loud = 10.0 * math.log10(float(said.mean()) + 1e-10) - 20.0 * math.log10(peak + 1e-9) + PEAK_DB
     return round(min(12.0, max(-12.0, _LOUD_DB - loud)), 1)

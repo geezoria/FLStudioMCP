@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import Counter
 from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..audio_synth import _write_wav
+from ..state_store import atomic_write_text, state_lock
 from . import dsp, formants, samples, voices
 from .library import FACTORY, locate
 from .spec import LAYERS, Hit, Song, Sound, read_sound
@@ -24,6 +26,7 @@ _SAMPLE_RELEASE_MS = {"sub": 5.0, "growl": 5.0, "echo": 5.0, "music": 120.0}
 _LIKE_KEYS = ("file", "start_s", "length_s", "semitones")
 # A recording brings its own resonance and its own gap.
 LIKE_DEFAULTS = {"ring": 0.0, "gate": 0.95}
+WAIT_S = 900.0  # how long to wait for somebody else who renders the same kit; a slow PC takes minutes for a whole track
 
 
 @dataclass(frozen=True)
@@ -46,8 +49,9 @@ def read_index(folder: Path) -> dict[str, str]:
 
 
 def update_index(folder: Path, marks: Mapping[str, str]) -> None:
-    text = json.dumps({**read_index(folder), **marks}, indent=1)
-    (folder / "kit.json").write_text(text, encoding="utf-8")
+    with state_lock("kit", base_dir=folder, always_lock=True, timeout=60.0):
+        text = json.dumps({**read_index(folder), **marks}, indent=1)
+        atomic_write_text(folder / "kit.json", text)
 
 
 def _engine_id() -> str:
@@ -87,7 +91,22 @@ def _bent_hits(song: Song) -> list[Hit]:
 
 def _ranged(voice: str, name: str, value: float) -> float:
     param = voices.VOICES[voice].params[name]
-    return min(param.hi or value, max(param.lo or value, value))
+    if param.lo is not None:
+        value = max(param.lo, value)
+    if param.hi is not None:
+        value = min(param.hi, value)
+    return value
+
+
+def _check_like_num(value: Any, name: str, lo: float | None = None, hi: float | None = None, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    out = float(value)
+    if positive and out <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if lo is not None and out < lo or hi is not None and out > hi:
+        raise ValueError(f"{name} must be in {lo}..{hi}, got {value!r}")
+    return out
 
 
 def sound_params(sound: Sound, longest_s: float, usual_s: float) -> dict[str, Any]:
@@ -115,10 +134,27 @@ def sound_params(sound: Sound, longest_s: float, usual_s: float) -> dict[str, An
     except ValueError as exc:
         raise ValueError(f"sounds.{sound.name}: {exc}") from None
     if "like" in params:
-        file = Path(str(params["like"]["file"])).expanduser()
-        if not file.is_file():
-            raise ValueError(f"sounds.{sound.name}.like: there is no file {file}")
-        checked["like"] = {**params["like"], "file": str(file), "changed": file.stat().st_mtime_ns}
+        raw_like = params["like"]
+        raw_file = raw_like["file"]
+        where = f"sounds.{sound.name}.like"
+        if not isinstance(raw_file, str) or not raw_file.strip() or "\x00" in raw_file:
+            raise ValueError(f"{where}: invalid file {raw_file!r}")
+        try:
+            file = Path(raw_file).expanduser()
+            exists = file.is_file()
+            st = file.stat() if exists else None
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{where}: cannot access {raw_file}: {exc}") from None
+        if not exists or st is None:
+            raise ValueError(f"{where}: there is no file {file}")
+        clean_like: dict[str, Any] = {"file": str(file), "changed": st.st_mtime_ns, "size": st.st_size}
+        if "start_s" in raw_like and raw_like["start_s"] is not None:
+            clean_like["start_s"] = _check_like_num(raw_like["start_s"], f"{where}.start_s", lo=0.0)
+        if "length_s" in raw_like and raw_like["length_s"] is not None:
+            clean_like["length_s"] = _check_like_num(raw_like["length_s"], f"{where}.length_s", positive=True)
+        if "semitones" in raw_like and raw_like["semitones"] is not None:
+            clean_like["semitones"] = _check_like_num(raw_like["semitones"], f"{where}.semitones", lo=-24.0, hi=24.0)
+        checked["like"] = clean_like
     return checked
 
 
@@ -134,7 +170,8 @@ def _sample_params(sound: Sound, bpm: float) -> dict[str, Any] | None:
     if not params and not sound.sample.startswith(FACTORY):
         return None
     shape = samples.check(params, where, loop=True)
-    return {"file": str(file), "changed": file.stat().st_mtime_ns, "params": shape,
+    st = file.stat()
+    return {"file": str(file), "changed": st.st_mtime_ns, "size": st.st_size, "params": shape,
             "bpm": bpm if shape["loop_bars"] or "warp" in shape else 0.0}
 
 
@@ -162,7 +199,6 @@ def build_kit(song: Song, folder: Path, *, only: Collection[str] | None = None, 
     versions of a song can share the folder.
     """
     folder.mkdir(parents=True, exist_ok=True)
-    known = read_index(folder)
     engine = _engine_id()
     lengths = _lengths(song)
     # Everything is checked before the first sound is rendered.
@@ -175,25 +211,43 @@ def build_kit(song: Song, folder: Path, *, only: Collection[str] | None = None, 
         if params is None:
             jobs.append((sound, locate(str(sound.sample)), None, ""))
             continue
-        mark = hashlib.sha1(json.dumps([engine, sound.voice, params], sort_keys=True, default=str).encode(),
+        mark = hashlib.sha1(json.dumps([engine, sound.voice, sound.midi, params], sort_keys=True, default=str).encode(),
                             usedforsecurity=False).hexdigest()
         jobs.append((sound, folder / (f"{name}-{mark[:12]}.wav" if side_by_side else f"{name}.wav"), params, mark))
 
-    def make(job: tuple[Sound, Path, dict[str, Any] | None, str]) -> KitSound:
-        sound, path, params, mark = job
-        release = _RELEASE_MS.get(sound.voice) if sound.voice else _SAMPLE_RELEASE_MS.get(sound.bus)
-        if params is None:
-            return KitSound(sound, path, release, False)
-        fresh = path.is_file() and (side_by_side or known.get(path.name) == mark)
-        if not fresh:
-            _write_wav(path, _render(sound.voice, params), dsp.SR, True, midi_unity_note=float(sound.midi))
-        return KitSound(sound, path, release, not fresh)
+    def run(known: Mapping[str, str]) -> list[KitSound]:
+        def make(job: tuple[Sound, Path, dict[str, Any] | None, str]) -> KitSound:
+            sound, path, params, mark = job
+            release = _RELEASE_MS.get(sound.voice) if sound.voice else _SAMPLE_RELEASE_MS.get(sound.bus)
+            if params is None:
+                return KitSound(sound, path, release, False)
+            fresh = path.is_file() and (side_by_side or known.get(path.name) == mark)
+            if not fresh:
+                audio = _render(sound.voice, params)
+                if side_by_side:
+                    try:
+                        _write_wav(path, audio, dsp.SR, False, midi_unity_note=float(sound.midi))
+                    except FileExistsError:
+                        return KitSound(sound, path, release, False)
+                    except OSError:
+                        if path.is_file():
+                            return KitSound(sound, path, release, False)
+                        with state_lock("kit", base_dir=folder, always_lock=True, timeout=60.0):
+                            if not path.is_file():
+                                _write_wav(path, audio, dsp.SR, True, midi_unity_note=float(sound.midi))
+                else:
+                    _write_wav(path, audio, dsp.SR, True, midi_unity_note=float(sound.midi))
+            return KitSound(sound, path, release, not fresh)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        out = list(pool.map(make, jobs))
-    if not side_by_side:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            return list(pool.map(make, jobs))
+
+    if side_by_side:
+        return run({})
+    with state_lock("kit", base_dir=folder, always_lock=True, timeout=WAIT_S):
+        out = run(read_index(folder))
         update_index(folder, {path.name: mark for _, path, params, mark in jobs if params is not None})
-    return out
+        return out
 
 
 def render_sound(name: str, definition: Mapping[str, Any], path: Path, *, length_s: float = 0.5, bpm: float = 174.0) -> Sound:

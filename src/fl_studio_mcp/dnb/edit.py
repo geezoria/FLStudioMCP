@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import random
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -16,7 +17,7 @@ from typing import Any
 
 from . import band, compose, tones
 from . import theme as themes
-from .spec import _LAYER_VOICE, LAYERS, VOICE_BUS, load, tidy
+from .spec import _LAYER_VOICE, LAYERS, load, tidy
 
 _ARGUMENTS = ("style", "seed", "form", "second", "reroll", "words", "sounds", "theme")
 _NAME = re.compile(r"(?<![\w#:@.])[a-z][a-z0-9_]*")
@@ -35,7 +36,7 @@ _ROLLS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
 
 
 def names(spec: Mapping[str, Any]) -> list[str]:
-    return [str(section.get("name") or f"Section {i}") for i, section in enumerate(spec["sections"], 1)]
+    return [str(section.get("name") or "").strip() or f"Section {i}" for i, section in enumerate(spec["sections"], 1)]
 
 
 def pick(spec: Mapping[str, Any], wanted: Sequence[str] | None) -> list[int]:
@@ -78,12 +79,12 @@ def _layer(layer: str) -> str:
 
 def _clean(spec: dict[str, Any]) -> dict[str, Any]:
     """`tidy`, but what is only switched off stays."""
-    off = [entry | {"name": name} for name, entry in (spec.get("notes") or {}).get("off", {}).items()]
+    notes = spec.get("notes") if isinstance(spec.get("notes"), Mapping) else {}
+    raw_off = notes.get("off") if isinstance(notes.get("off"), Mapping) else {}
+    off = [entry | {"name": name} for name, entry in raw_off.items() if isinstance(entry, Mapping)]
     kept = {**spec, "sounds": spec.get("sounds") or {}, "patterns": spec.get("patterns") or {}}
     out = tidy({**kept, "sections": [*spec["sections"], *({k: v for k, v in lanes.items() if isinstance(v, str)} for lanes in off)]})
     out["sections"] = out["sections"][:len(spec["sections"])]
-    if out.get("duck"):
-        out["duck"] = {name: value for name, value in out["duck"].items() if name in out["sounds"] or name in VOICE_BUS}
     return out
 
 
@@ -93,9 +94,11 @@ class _Mover:
     def __init__(self, spec: dict[str, Any], other: Mapping[str, Any]) -> None:
         self.spec, self.other = spec, other
         self.moved: dict[tuple[str, str], str] = {}
-        # Names a pattern uses count too: `kick` needs no entry to be a sound.
-        self.taken = set(spec["sounds"]) | {name for patterns in spec["patterns"].values() for raw in patterns.values()
-                                            for name in _sounds_in(raw)}
+        # Names a pattern uses count too: `kick` or a bare note's layer voice needs no entry to be a sound.
+        self.taken = set(spec.get("sounds") or ()) | {
+            name for layer, patterns in (spec.get("patterns") or {}).items()
+            for raw in patterns.values() for name in _sounds_in(raw, layer)
+        }
 
     def lane(self, layer: str, text: str) -> str:
         out = []
@@ -106,8 +109,8 @@ class _Mover:
 
     def pattern(self, layer: str, name: str) -> str:
         if (layer, name) not in self.moved:
-            raw = self._with_my_sounds(layer, self.other["patterns"][layer][name])
-            mine = self.spec["patterns"].setdefault(layer, {})
+            raw = self._with_my_sounds(layer, (self.other.get("patterns") or {})[layer][name])
+            mine = self.spec.setdefault("patterns", {}).setdefault(layer, {})
             self.moved[layer, name] = new = _free(name, lambda n: n in mine and mine[n] != raw)
             mine[new] = raw
         return self.moved[layer, name]
@@ -126,10 +129,10 @@ class _Mover:
 
     def sound(self, name: str) -> str:
         if ("sound", name) not in self.moved:
-            raw = self.other["sounds"].get(name)
+            raw = (self.other.get("sounds") or {}).get(name)
             if isinstance(raw, Mapping) and "base" in raw:
                 raw = {**raw, "base": self.sound(raw["base"])}
-            mine = self.spec["sounds"]
+            mine = self.spec.setdefault("sounds", {})
             self.moved["sound", name] = new = _free(name, lambda n: n in self.taken and mine.get(n) != raw)
             if raw is not None or new != name:
                 mine[new] = copy.deepcopy(raw) if raw is not None else {"voice": name}
@@ -139,9 +142,17 @@ class _Mover:
         return self.moved["sound", name]
 
 
-def _sounds_in(raw: Any) -> set[str]:
-    lines = [raw] if isinstance(raw, str) else [*raw, *(raw.values() if any(" " in str(v).strip() for v in raw.values()) else ())]
-    return {name for line in lines for name in _NAME.findall(line)}
+def _sounds_in(raw: Any, layer: str = "") -> set[str]:
+    if isinstance(raw, str):
+        found = set(_NAME.findall(raw))
+        if layer in _LAYER_VOICE and _BARE.search(raw):
+            found.add(_LAYER_VOICE[layer])
+        return found
+    if not isinstance(raw, Mapping):
+        return set()
+    if layer == "drums":
+        return {str(name) for name in raw}
+    return {str(name) for name in raw} | {name for line in raw.values() for name in _NAME.findall(str(line))}
 
 
 def _free(name: str, taken: Any) -> str:
@@ -164,7 +175,11 @@ def graft(spec: Mapping[str, Any], other: Mapping[str, Any], picks: Iterable[tup
     for i, layer in wanted:
         # They leave first, so the new ones can have their names.
         out["sections"][i].pop(layer, None)
-        (out.get("notes") or {}).get("off", {}).get(names(spec)[i], {}).pop(layer, None)
+        notes = out.get("notes")
+        if isinstance(notes, Mapping) and isinstance(notes.get("off"), Mapping):
+            off_lane = notes["off"].get(names(spec)[i])
+            if isinstance(off_lane, dict):
+                off_lane.pop(layer, None)
     out = _clean(out)
     mover = _Mover(out, other)
     for i, layer in wanted:
@@ -220,7 +235,12 @@ def _changed(args: Mapping[str, Any], change: Mapping[str, Any]) -> dict[str, An
     if change.get("reroll"):
         out["reroll"] = {**(args.get("reroll") or {}), **change["reroll"]}
     if "theme" in change:
-        theme = {**(args.get("theme") or {}), **(change["theme"] or {})}
+        given = change["theme"] or {}
+        base = args.get("theme") or {}
+        if given.get("key") and base:
+            # The parts it had come along into the key of the new one.
+            base = themes.moved(base, given["key"])
+        theme = {**base, **given}
         out["theme"] = {name: value for name, value in theme.items() if value is not None} or None
         if not set(out["theme"] or ()) & set(themes.PARTS):
             out["theme"] = None
@@ -234,11 +254,11 @@ def rewrite(spec: Mapping[str, Any], change: Mapping[str, Any], sections: Sequen
     `reroll` and `theme` add to what the track has. Only what the change makes different is replaced,
     in `sections` and `layers` if given.
     """
+    if layers is not None:
+        for layer in layers:
+            _layer(layer)
     args = arguments(spec)
     into = _changed(args, change)
-    if (theme := change.get("theme")) and theme.get("key") and args.get("theme"):
-        # The parts it had come along into the key of the new one.
-        into["theme"] = {**themes.moved(args["theme"], theme["key"]), **theme}
     own = isinstance(spec.get("notes"), Mapping) and "style" in spec["notes"]
     origin = compose.idea(**args) if own else None
     other = compose.idea(**into)
@@ -277,15 +297,17 @@ def _meaning(spec: Mapping[str, Any], i: int, layer: str) -> str:
     """What a lane plays, names spelled out, so two lanes can be compared."""
     section = spec["sections"][i]
     lane = str(section.get(layer) or "")
-    patterns = {name: spec["patterns"].get(layer, {}).get(name) for name in re.findall(r"[a-z]\w*", lane)}
-    used = {name for raw in patterns.values() if raw is not None for name in _sounds_in(raw)}
+    patterns = {name: (spec.get("patterns") or {}).get(layer, {}).get(name) for name in re.findall(r"[a-z]\w*", lane)}
+    used = {name for raw in patterns.values() if raw is not None for name in _sounds_in(raw, layer)}
     used |= {_LAYER_VOICE.get(layer, "")} if patterns else set()
+    raw_sounds = spec.get("sounds") or {}
     sounds = {}
     while used:
         name = used.pop()
-        if name in spec["sounds"] and name not in sounds:
-            sounds[name] = spec["sounds"][name]
-            used |= {sounds[name]["base"]} if "base" in sounds[name] else set()
+        if name in raw_sounds and name not in sounds:
+            sounds[name] = raw_sounds[name]
+            if isinstance(sounds[name], Mapping) and "base" in sounds[name]:
+                used.add(sounds[name]["base"])
     return json.dumps([lane, patterns, sounds, (section.get("level") or {}).get(layer), (section.get("filter") or {}).get(layer)], sort_keys=True)
 
 
@@ -294,8 +316,9 @@ def differing(spec: Mapping[str, Any], other: Mapping[str, Any]) -> list[str]:
     known, places = names(other), _same_place(other, spec)
     if any(spec.get(part) != other.get(part) for part in set(spec) | set(other) if part not in ("title", "notes", "sounds", "patterns", "sections")):
         return known
-    return [name for i, name in enumerate(known) if places[i] is None or any(
-        _meaning(spec, places[i], layer) != _meaning(other, i, layer) for layer in LAYERS)]
+    return [name for i, name in enumerate(known) if places[i] is None
+            or spec["sections"][places[i]].get("bars", 16) != other["sections"][i].get("bars", 16)
+            or any(_meaning(spec, places[i], layer) != _meaning(other, i, layer) for layer in LAYERS)]
 
 
 def takes(spec: Mapping[str, Any], layer: str, sections: Sequence[str] | None = None, *, turn: int = 0, count: int = 3) -> list[dict[str, Any]]:
@@ -377,6 +400,20 @@ def only(spec: Mapping[str, Any], sections: Iterable[int], times: int = 1) -> di
     return _clean(copy.deepcopy({**spec, "sections": rounds}))
 
 
+def _carry_part(cur: Any, old: Any, new: Any) -> Any:
+    """Apply only the keys that changed from `old` to `new` on top of `cur`."""
+    if isinstance(cur, Mapping) and isinstance(old, Mapping) and isinstance(new, Mapping):
+        out = copy.deepcopy(dict(cur))
+        for key in set(old) | set(new):
+            if old.get(key) != new.get(key):
+                if key not in new:
+                    out.pop(key, None)
+                else:
+                    out[key] = _carry_part(out.get(key), old.get(key), new[key])
+        return out
+    return copy.deepcopy(new)
+
+
 def carry(spec: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
     """Do to `spec` what was done to `before` to get `after`; whatever else `spec` has by now stays."""
     was, then = _same_place(spec, before), _same_place(spec, after)
@@ -385,7 +422,10 @@ def carry(spec: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str
     out = graft(spec, after, picks, before)
     for part in set(before) | set(after):
         if part not in ("sections", "patterns", "sounds", "title") and before.get(part) != after.get(part):
-            _keep(out, part, copy.deepcopy(after.get(part)))
+            if part not in after:
+                out.pop(part, None)
+            else:
+                _keep(out, part, _carry_part(out.get(part), before.get(part), after.get(part)))
     return out
 
 
@@ -412,36 +452,45 @@ def tone(spec: Mapping[str, Any], layer: str, steps: Mapping[str, float], sectio
     chosen, everywhere = pick(spec, sections), range(len(spec["sections"]))
     elsewhere = {name for other in LAYERS for name in _played(spec, other, [i for i in everywhere if other != layer or i not in chosen])}
     # A sound that is played elsewhere too stays what it is there.
-    return graft(spec, out, [(i, layer) for i in chosen]) if elsewhere & set(mine) else out
+    return graft(spec, out, [(i, layer) for i in chosen], origin=spec) if elsewhere & set(mine) else out
 
 
 def louder(spec: Mapping[str, Any], layer: str, db: float, sections: Sequence[str] | None = None) -> dict[str, Any]:
     """`db` more (or less) of a layer, in some sections or in the whole mix."""
+    _layer(layer)
+    if isinstance(db, bool) or not isinstance(db, (int, float)) or not math.isfinite(db):
+        raise ValueError(f"db must be a finite number, got {db!r}")
     out = copy.deepcopy(dict(spec))
     if not sections:
-        mix = out.setdefault("mix", {})
-        mix[_layer(layer)] = round(max(-60.0, min(12.0, mix.get(layer, 0.0) + db)), 2)
+        mix = dict(out.get("mix") or {})
+        out["mix"] = mix
+        mix[layer] = round(max(-60.0, min(12.0, mix.get(layer, 0.0) + db)), 2)
         return out
     for i in pick(spec, sections):
-        level = out["sections"][i].setdefault("level", {})
-        first, last = (round(max(-60.0, min(12.0, value + db)), 2) for value in _pair(level.get(_layer(layer))))
+        level = dict(out["sections"][i].get("level") or {})
+        out["sections"][i]["level"] = level
+        first, last = (round(max(-60.0, min(12.0, value + db)), 2) for value in _pair(level.get(layer)))
         level[layer] = first if first == last else [first, last]
     return out
 
 
 def switch(spec: Mapping[str, Any], layer: str, on: bool, sections: Sequence[str] | None = None) -> dict[str, Any]:
     """Switch a layer off or on again in some sections. What is off waits in `notes`."""
+    _layer(layer)
     out = copy.deepcopy(dict(spec))
-    off = out.setdefault("notes", {}).setdefault("off", {})
+    notes = out.get("notes") if isinstance(out.get("notes"), dict) else {}
+    out["notes"] = notes
+    off = notes.get("off") if isinstance(notes.get("off"), dict) else {}
+    notes["off"] = off
     for i in pick(spec, sections):
         section, name = out["sections"][i], names(spec)[i]
-        if on and _layer(layer) in off.get(name, {}):
+        if on and layer in off.get(name, {}):
             section[layer] = off[name].pop(layer)
-        elif not on and section.get(_layer(layer)):
+        elif not on and section.get(layer):
             off.setdefault(name, {})[layer] = section.pop(layer)
-    out["notes"]["off"] = {name: lanes for name, lanes in off.items() if lanes}
-    if not out["notes"]["off"]:
-        del out["notes"]["off"]
+    notes["off"] = {name: lanes for name, lanes in off.items() if lanes}
+    if not notes["off"]:
+        del notes["off"]
     return out
 
 

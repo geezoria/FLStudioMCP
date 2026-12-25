@@ -47,18 +47,27 @@ export class Lost extends Error {}
 export async function api(verb, said, { query = {}, body = null, raw = false, signal } = {}) {
   const asked = Object.fromEntries(Object.entries(query).filter(([, value]) => value != null));
   const send = body ?? (said === undefined ? null : JSON.stringify(said));
+  const headers = { "X-FLMCP-Token": token, ...(body === null && send !== null ? { "Content-Type": "application/json" } : {}) };
   let answer;
   try {
-    answer = await fetch(`/api/${verb}?${new URLSearchParams(asked)}`, { method: send === null ? "GET" : "POST", body: send, signal, headers: { "X-FLMCP-Token": token } });
+    answer = await fetch(`/api/${verb}?${new URLSearchParams(asked)}`, { method: send === null ? "GET" : "POST", body: send, signal, headers });
   } catch (error) {
     if (error.name === "AbortError") throw error;
     throw new Lost("The server is gone");
   }
   // Another server took over with a token of its own: its page knows it.
-  if (answer.status === 403) location.reload();
+  if (answer.status === 403) {
+    location.reload();
+    throw new Lost("Reloading…");
+  }
   if (raw && answer.ok) return answer.arrayBuffer();
-  const found = await answer.json();
-  if (!found.ok) throw new Error(found.error);
+  let found;
+  try {
+    found = await answer.json();
+  } catch {
+    throw new Error(answer.statusText || `Request failed (${answer.status})`);
+  }
+  if (!found.ok) throw new Error(found.error || `Request failed (${answer.status})`);
   return found;
 }
 
@@ -87,7 +96,7 @@ export const sharp = (key) => key.replace(/^([A-G])b/, (_, root) => ROOTS[(ROOTS
 /** Keys with the same notes, such as C major and A minor, give the same number. */
 export const notesOf = (key) => { const [root, mode] = sharp(key).split(" "); return (ROOTS.indexOf(root) + (mode === "major" ? 9 : 0)) % 12; };
 
-export const sentence = (text) => text[0].toUpperCase() + text.slice(1);
+export const sentence = (text) => (text ? text[0].toUpperCase() + text.slice(1) : "");
 export const listed = (names) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", "));
 
 export function ago(at, now) {

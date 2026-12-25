@@ -5,7 +5,7 @@ import "/map.js";
 import { about, offerCard, partKey } from "/part.js";
 import { addSong, bring, clear, hum, pickSong, record } from "/desk.js";
 import { hearReference } from "/reference.js";
-import { openRelease } from "/release.js";
+import { closeRelease, openRelease } from "/release.js";
 import { act, attempt, choose, follow, isBusy, jam, on, player, playPause, saveWav, working } from "/store.js";
 
 const $ = (id) => document.getElementById(id);
@@ -14,19 +14,24 @@ const ai = () => jam.state.agent.name ?? "Your AI";
 
 // --- the bar on top -------------------------------------------------------------------------------
 
+let building = false;
+
 function bar() {
   if (!jam.map || !jam.state) return;
   const { state, map } = jam;
+  const barEl = $("bar");
+  const active = barEl.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = active ? (active.dataset.focus ?? active.getAttribute("aria-label") ?? active.textContent) : null;
   const now = state.versions.find((one) => one.id === state.at);
   const later = state.versions.some((one) => one.after === state.at);
   const before = jam.trying?.version;
-  $("bar").replaceChildren(
+  barEl.replaceChildren(
     quiet("Tracks", () => (location.hash = "")),
     h("h1", {}, map.title),
     select("Key", KEYS.map((key) => [key, key]), sharp(map.key), (key) => tell(() => working(() => act("tune", { what: "key", value: key })))),
     h("span", { className: "bpm" }, `${map.bpm} BPM`),
     h("div", { className: "transport" },
-      h("button", { type: "button", className: `play${isBusy() ? " busy" : ""}`, "aria-label": player.playing ? "Pause" : "Play", title: "Space", onclick: playPause }, h("i", { className: player.playing ? "pause" : "" })),
+      h("button", { type: "button", className: `play${isBusy() ? " busy" : ""}`, "data-focus": "play", "aria-label": player.playing ? "Pause" : "Play", title: "Space", onclick: playPause }, h("i", { className: player.playing ? "pause" : "" })),
       h("div", { className: "choice", role: "group", "aria-label": "What plays" },
         [[false, "Loop"], [true, "Whole track"]].map(([whole, text]) => h("button", { type: "button", "aria-pressed": String(jam.whole === whole), onclick: () => choose({ whole }) }, text)))),
     h("div", { className: "tools" },
@@ -37,9 +42,13 @@ function bar() {
       versions()),
     h("div", { className: "tools end" },
       plain("Save WAV", () => tell(saveWav), { title: "A mix of the whole track" }),
-      plain(state.release?.is === "working" ? "Finishing…" : "Finish…", openRelease, { title: "Masters for clubs and streaming, an MP3, an instrumental and stems" }),
-      main("Open in FL Studio", (event) => tell(() => build(event.target)))));
-  $("bar").append(state.broken ? h("p", { className: "bad" }, `Somebody's edit of the track file can't be read, so the last good version goes on: ${state.broken}`) : "");
+      plain(state.release?.is === "working" ? "Finishing…" : "Finish…", openRelease, { "data-focus": "release", title: "Masters for clubs and streaming, an MP3, an instrumental and stems" }),
+      main(building ? "Building the project…" : "Open in FL Studio", () => tell(build), { "data-focus": "build", disabled: building })));
+  barEl.append(state.broken ? h("p", { className: "bad" }, `Somebody's edit of the track file can't be read, so the last good version goes on: ${state.broken}`) : "");
+  if (focusKey) {
+    const again = [...barEl.querySelectorAll("button, select")].find((el) => !el.disabled && (el.dataset.focus ?? el.getAttribute("aria-label") ?? el.textContent) === focusKey);
+    again?.focus();
+  }
 }
 
 const go = (where) => tell(() => act("go", { where }));
@@ -53,16 +62,20 @@ function versions() {
 function hearBefore() {
   if (jam.trying?.version !== undefined) return tell(() => attempt(null));
   const now = jam.state.versions.find((one) => one.id === jam.state.at);
-  if (now.after) tell(() => attempt({ version: now.after }));
+  if (now?.after) tell(() => attempt({ version: now.after }));
 }
 
-async function build(el) {
-  el.disabled = true;
-  el.textContent = "Building the project…";
+async function build() {
+  if (building) return;
+  building = true;
+  bar();
   try {
     const made = await act("build");
     toast(made.opened?.ok === false ? `The project is saved, but FL Studio didn't open it: ${made.opened.error ?? made.opened.reason ?? ""} ${made.flp_path}` : `Opened in FL Studio: ${made.flp_path}`, made.opened?.ok === false);
-  } finally { bar(); }
+  } finally {
+    building = false;
+    bar();
+  }
 }
 
 on("state map chosen heard", bar);
@@ -83,7 +96,13 @@ function feed() {
   const { state } = jam;
   const by = (one) => (one.by === "agent" ? ai() : "You");
   const items = [
-    ...state.talk.map((one) => ({ at: one.at, el: h("article", { className: one.by }, h("small", {}, by(one), one.layer || one.sections.length ? quiet(` ${[one.layer, one.sections.join(", ")].filter(Boolean).join(" in ")}`, () => choose({ ...(one.layer ? { layer: one.layer } : {}), ...(one.sections.length ? { sections: one.sections.filter((name) => jam.map.sections.some((each) => each.name === name)) } : {}) })) : null), h("p", {}, one.text)) })),
+    ...state.talk.map((one) => ({
+      at: one.at,
+      el: h("article", { className: one.by }, h("small", {}, by(one), one.layer || one.sections.length ? quiet(` ${[one.layer, one.sections.join(", ")].filter(Boolean).join(" in ")}`, () => {
+        const valid = one.sections.filter((name) => jam.map.sections.some((each) => each.name === name));
+        choose({ ...(one.layer ? { layer: one.layer } : {}), ...(valid.length ? { sections: valid } : {}) });
+      }) : null), h("p", {}, one.text)),
+    })),
     ...state.offers.filter((one) => one.by === "agent").map((one) => ({ at: one.at, el: h("article", { className: "agent" }, h("small", {}, ai()), one.text ? h("p", {}, one.text) : null, offerCard(one)) })),
     ...state.versions.filter((one) => one.by === "agent" && one.after).map((one) => ({ at: one.at, el: h("p", { className: "did" }, `${ai()}: ${one.what}`) })),
   ].sort((a, b) => a.at - b.at).slice(-60);
@@ -101,14 +120,23 @@ function pin() {
 }
 $("words").placeholder = "Say what you hear: “less sharp”, “like a siren”, “more space before the snare”";
 $("words").addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); $("say").requestSubmit(); } });
+let sending = false;
 $("say").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = $("words").value.trim();
-  if (!text) return;
+  if (!text || sending) return;
   const whole = general || jam.scope === "all";
+  const submit = $("say").querySelector("button[type=submit]");
+  sending = true;
+  if (submit) submit.disabled = true;
   tell(async () => {
-    await act("say", { text, layer: general ? null : jam.layer, sections: whole ? [] : jam.sections });
-    $("words").value = "";
+    try {
+      await act("say", { text, layer: general ? null : jam.layer, sections: whole ? [] : jam.sections });
+      $("words").value = "";
+    } finally {
+      sending = false;
+      if (submit) submit.disabled = false;
+    }
   });
 });
 
@@ -123,27 +151,41 @@ async function start() {
   const said = { style: "roller", form: "short", title: "", key: "" };
   const first = (text) => text.split(/[:(]/)[0].trim();
   const about = h("p", { className: "hint" }, styles[said.style]);
-  const begin = (after, title) => tell(async () => {
-    const { track } = await api("new", { ...said, title: said.title || title });
-    open(track);
-    after?.(track);
-  });
-  const lift = (file) => begin(() => tell(() => addSong(file)), file.name.replace(/\.[^.]*$/, ""));
+  let starting = false;
+  const actions = [];
+  const begin = (after, title) => {
+    if (starting) return;
+    starting = true;
+    actions.forEach((btn) => (btn.disabled = true));
+    tell(async () => {
+      try {
+        const { track } = await api("new", { ...said, title: said.title || title });
+        open(track);
+        after?.(track);
+      } finally {
+        starting = false;
+        actions.forEach((btn) => (btn.disabled = false));
+      }
+    });
+  };
+  const lift = (file) => begin((track) => tell(() => addSong(file, track)), file.name.replace(/\.[^.]*$/, ""));
+  actions.push(
+    main("Give me an idea", () => begin()),
+    plain("I'll hum it", () => begin(() => setTimeout(() => hum("melody"), 400))),
+    plain("Build it on a song", () => pickSong(lift)),
+  );
   $("start").replaceChildren(
     h("h1", {}, "Jam"),
     h("p", {}, "Make a drum & bass track piece by piece: hum it, bring a song, choose by ear, or tell your AI what you hear."),
     h("section", { className: "fresh" },
       h("h2", {}, "New track"),
       h("div", { className: "tools" },
-        h("label", {}, "Style", select("Style", Object.keys(styles).map((name) => [name, name.replace("_", "-")]), said.style, (style) => { said.style = style; about.textContent = styles[style]; })),
+        h("label", {}, "Style", select("Style", Object.keys(styles).map((name) => [name, name.replaceAll("_", "-")]), said.style, (style) => { said.style = style; about.textContent = styles[style]; })),
         h("label", {}, "Form", select("Form", Object.entries(forms).map(([name, doc]) => [name, `${name}: ${first(doc)}`]), said.form, (form) => (said.form = form))),
         h("label", {}, "Key", select("Key", [["", "any"], ...KEYS.map((key) => [key, key])], "", (key) => (said.key = key))),
         h("label", {}, "Title", h("input", { type: "text", maxLength: 60, placeholder: "optional", oninput: (event) => (said.title = event.target.value) }))),
       about,
-      h("div", { className: "tools" },
-        main("Give me an idea", () => begin()),
-        plain("I'll hum it", () => begin(() => setTimeout(() => hum("melody"), 400))),
-        plain("Build it on a song", () => pickSong(lift)))),
+      h("div", { className: "tools" }, ...actions)),
     tracks.length ? h("section", {}, h("h2", {}, "Go on with"),
       h("div", { className: "tracks" }, tracks.map((one) => h("button", { type: "button", onclick: () => open(one.name) }, h("b", {}, one.name), h("small", {}, `${one.key}, ${one.bpm} BPM, ${ago(one.at, Date.now() / 1000)}`))))) : "", taste);
 }
@@ -169,10 +211,12 @@ async function liking() {
 const open = (track) => (location.hash = encodeURIComponent(track));
 
 function route() {
-  const track = decodeURIComponent(location.hash.slice(1));
+  let track = "";
+  try { track = decodeURIComponent(location.hash.slice(1)); } catch { location.hash = ""; return; }
   $("start").hidden = Boolean(track);
   $("jam").hidden = !track;
   document.title = track ? `${track} · Jam` : "Jam";
+  closeRelease();
   clear();
   follow(track || null, (lost) => ($("offline").hidden = !lost));
   if (!track) tell(start);
@@ -195,7 +239,7 @@ addEventListener("keydown", (event) => {
   else if (key === "r") tell(record);
   else if (key === "b") hearBefore();
   else if (key === "x") hearReference();
-  else if (key === "enter" && event.target.matches("button") && event.target !== clicked) return;
+  else if (key === "enter" && event.target.matches("button, summary") && event.target !== clicked) return;
   else if (!partKey(event.key === "Enter" ? "Enter" : key)) return;
   event.preventDefault();
 });

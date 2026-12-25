@@ -7,8 +7,12 @@ knows what plays.
 
 from __future__ import annotations
 
+import contextlib
+import os
+import shutil
+import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,52 +36,102 @@ _STEM_PEAK_DB = -3.0
 Say = Callable[[str], None]
 
 
+def _check_cancel(cancel: Any) -> None:
+    if cancel is not None and cancel.is_set():
+        if hasattr(cancel, "raise_if_cancelled"):
+            cancel.raise_if_cancelled()
+        raise RuntimeError("release cancelled")
+
+
+def _publish(staging: Path, folder: Path, files: list[dict[str, Any]], stale: Sequence[str] = ()) -> None:
+    """Move finished `files` into `folder`. `stale` are ours from last time, gone unless made again; all others stay."""
+    for entry in files:
+        made = Path(entry["path"])
+        to = folder / made.relative_to(staging)
+        to.parent.mkdir(parents=True, exist_ok=True)
+        entry["path"] = str(_replace(made, to))
+    for name in stale:
+        if str(folder / name) not in {entry["path"] for entry in files}:
+            with contextlib.suppress(OSError):
+                (folder / name).unlink()
+
+
+def _replace(made: Path, to: Path) -> Path:
+    """Put `made` where `to` is, or beside it while a player has `to` open: minutes of rendering are not lost to that."""
+    for path in (to, *(to.with_name(f"{to.stem} {i}{to.suffix}") for i in range(2, 10))):
+        try:
+            os.replace(made, path)
+            return path
+        except PermissionError as exc:
+            error = exc
+    raise error
+
+
 def release(spec: Mapping[str, Any], home: Path, *, mix: Path | None = None, stems: bool = True, artist: str = "",
             use_fl: bool | None = None, say: Say = lambda text: None, cancel: Any = None) -> dict[str, Any]:
     """Write `<home>/release/` for the track in `home`; `home/<title>.flp` is its project, if there is one.
 
     `mix` is a finished mix of it, exported from FL. `use_fl` False never starts FL, True insists on it.
+    The files are made aside and appear there together at the end, so a run that fails changes nothing.
     `say` hears what is being done; `cancel` is an event that stops a render.
     """
     song = load(spec)
+    _check_cancel(cancel)
     title, folder = song.title, home / "release"
     name = folder_name(title)
-    maker = _Maker(song, spec, home, folder, use_fl, say, cancel)
     own = home / f"{name}.flp"
     changed = mix is None and project.edited(own)
     tags = {"title": title, "artist": artist.strip(), "genre": "Drum & Bass", "comment": f"{song.bpm:g} BPM, {song.key}"}
     files: list[dict[str, Any]] = []
+    home.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=home, prefix=".release-staging-"))
+    maker = _Maker(song, spec, home, staging, use_fl, say, cancel)
 
     def out(label: str, what: str, audio: Any, ceiling_db: float, by: str) -> Any:
+        _check_cancel(cancel)
         say(f"mastering: {label}")
         done = master.limit(master.trim(audio), ceiling_db)
-        path = master.write(folder / f"{name} ({label}).wav", done, tags)
+        path = master.write(staging / f"{name} ({label}).wav", done, tags)
         files.append({"path": str(path), "what": what, "mixed_by": by, **master.check(path, ceiling_db)})
         return done
 
-    if mix or changed:
-        given = (read_audio(mix), "your export") if mix else (maker.changed(own), "FL Studio, with your changes")
-        for version, (_, ceiling, doc) in VERSIONS.items():
-            out(version, doc, given[0], ceiling, given[1])
-        missing = ["instrumental", "stems"] if stems else ["instrumental"]
-        note = f"no {' and '.join(missing)}: the mix was changed outside the spec"
-        return {"ok": True, "folder": str(folder), "files": files, "note": note}
+    try:
+        if mix or changed:
+            given = (read_audio(mix), "your export") if mix else (maker.changed(own), "FL Studio, with your changes")
+            for version, (_, ceiling, doc) in VERSIONS.items():
+                out(version, doc, given[0], ceiling, given[1])
+            _check_cancel(cancel)
+            _publish(staging, folder, files)
+            missing = ["instrumental", "stems"] if stems else ["instrumental"]
+            note = f"no {' and '.join(missing)}: the mix was changed outside the spec"
+            return {"ok": True, "folder": str(folder), "files": files, "note": note}
 
-    for version, (drive, ceiling, doc) in VERSIONS.items():
-        audio, by = maker.mix({"master": {"drive_db": song.master["drive_db"] + drive}}, version)
-        done = out(version, doc, audio, ceiling, by)
-        if version == "club":
-            _mp3(folder / f"{name}.mp3", done, tags, files)
-    used = {song.sounds[sound].bus for sound in song.used_sounds()}
-    if "vocal" in used:
-        silent = [{**section, "vocal": "-"} for section in spec["sections"]]
-        audio, by = maker.mix({"sections": silent}, "instrumental")
-        out("instrumental", "the club version without voices", audio, VERSIONS["club"][1], by)
-    if stems:
-        say("writing the stems")
-        files += maker.stems(name)
-    note = None if maker.by_fl else f"mixed by fLMCP, not by FL Studio: {maker.why}"
-    return {"ok": True, "folder": str(folder), "files": files, **({"note": note} if note else {})}
+        for version, (drive, ceiling, doc) in VERSIONS.items():
+            _check_cancel(cancel)
+            drive_db = max(-24.0, min(24.0, song.master["drive_db"] + drive))
+            audio, by = maker.mix({"master": {"drive_db": drive_db}}, version)
+            done = out(version, doc, audio, ceiling, by)
+            if version == "club":
+                _mp3(staging / f"{name}.mp3", done, tags, files)
+        used = {song.sounds[sound].bus for sound in song.used_sounds()}
+        if "vocal" in used:
+            _check_cancel(cancel)
+            silent = [{**section, "vocal": "-"} for section in spec["sections"]]
+            if load(merge(spec, {"sections": silent})).used_sounds():
+                audio, by = maker.mix({"sections": silent}, "instrumental")
+                out("instrumental", "the club version without voices", audio, VERSIONS["club"][1], by)
+        if stems:
+            _check_cancel(cancel)
+            say("writing the stems")
+            files += maker.stems(name)
+        _check_cancel(cancel)
+        parts = [f"stems/{name} - {stem}.wav" for stem in STEMS] if stems else []
+        _publish(staging, folder, files, [f"{name} (instrumental).wav", *parts])
+        note = None if maker.by_fl else f"mixed by fLMCP, not by FL Studio: {maker.why}"
+        return {"ok": True, "folder": str(folder), "files": files, **({"note": note} if note else {})}
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _mp3(path: Path, audio: Any, tags: Mapping[str, str], files: list[dict[str, Any]]) -> None:
@@ -102,7 +156,7 @@ class _Maker:
             flp = self.folder / f"{folder_name(self.song.title)} ({label}).flp"
             self.folder.mkdir(parents=True, exist_ok=True)
             try:
-                project.build(song, self.home.parent, to=flp)
+                project.build(song, self.home.parent, to=flp, kit_dir=self.home / "kit")
                 return self.fl(flp), "FL Studio"
             except _NoRender as exc:
                 if self.insist:
@@ -128,6 +182,9 @@ class _Maker:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             found = fl_render.render(flp, path, timeout_sec=900.0, cancel_event=self.cancel)
+            if found.get("cancelled"):
+                _check_cancel(self.cancel)
+                raise RuntimeError("release cancelled")
             if not found.get("ok"):
                 raise _NoRender(str(found.get("error") or "FL Studio wrote no audio"))
             return read_audio(path)
@@ -141,9 +198,11 @@ class _Maker:
             # An effect on the whole group can't be taken apart.
             where = {bus: stem for bus, stem in where.items() if stem != "Bass" and bus != "music"} | {"bass": "Bass"}
         made = mixdown(self.song, build_kit(self.song, self.home / "kit"), keep=where, master=False)
-        gain = db(_STEM_PEAK_DB) / max(1e-6, float(np.abs(made.audio).max()))
+        peak = max([float(np.abs(made.audio).max()), *(float(np.abs(audio).max()) for audio in made.buses.values())], default=0.0)
+        gain = db(_STEM_PEAK_DB) / max(1e-6, peak)
         out = []
         for stem, audio in made.buses.items():
+            _check_cancel(self.cancel)
             if float(np.abs(audio).max()) * gain < db(-60.0):
                 continue
             path = master.write(self.folder / "stems" / f"{name} - {stem}.wav", np.clip(audio * gain, -1.0, 1.0))

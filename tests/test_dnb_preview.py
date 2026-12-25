@@ -103,6 +103,61 @@ def test_part_of_a_song_uses_the_sounds_of_the_whole_one(tmp_path):
 def test_a_song_without_notes_cannot_be_heard(tmp_path):
     with pytest.raises(ValueError, match="nothing plays"):
         preview.preview(load({**SPEC, "sections": [{"name": "Empty", "bars": 2}]}), tmp_path)
+    assert not (tmp_path / "Mix").exists()
+
+
+def test_mix_bass_and_drums_faders_apply_and_stems_sum(mix):
+    _, base = mix({"mix": {"bass": 0, "drums": 3}}, keep={"kick": "Drums", "snare": "Drums", "tops": "Drums", "sub": "Bass", "reverb": "Effects"}, master=False)
+    _, quiet_bass = mix({"mix": {"bass": -6, "drums": 3}}, keep={"kick": "Drums", "snare": "Drums", "tops": "Drums", "sub": "Bass", "reverb": "Effects"}, master=False)
+    assert level(base.buses["Bass"]) - level(quiet_bass.buses["Bass"]) == pytest.approx(6.0, abs=0.2)
+    assert np.allclose(sum(base.buses.values()), base.audio, atol=1e-4)
+    assert np.allclose(sum(quiet_bass.buses.values()), quiet_bass.audio, atol=1e-4)
+    # Also works without ducking.
+    _, unducked_hi = mix({"duck": {"kick": 0, "snare": 0}, "mix": {"bass": 0}}, keep=("sub",), master=False)
+    _, unducked_lo = mix({"duck": {"kick": 0, "snare": 0}, "mix": {"bass": -6}}, keep=("sub",), master=False)
+    assert level(unducked_hi.buses["sub"]) - level(unducked_lo.buses["sub"]) == pytest.approx(6.0, abs=0.05)
+
+
+def test_drums_filter_does_not_filter_growl_echo_bus(folder):
+    spec = {
+        "title": "Echo", "bpm": 174, "key": "F minor",
+        "sounds": {"e": {"voice": "growl", "say": "yo", "bus": "echo"}},
+        "patterns": {"drums": {"a": {"kick": "x.........x....."}}, "growl": {"a": "e . e ."}},
+        "sections": [{"name": "Intro", "bars": 2, "drums": "a", "growl": "a", "filter": {"drums": [200, 300]}}],
+    }
+    plain = {**spec, "sections": [{"name": "Intro", "bars": 2, "drums": "a", "growl": "a"}]}
+    song_f, song_p = load(spec), load(plain)
+    k = kit.build_kit(song_f, folder / "echo_kit")
+    filtered = mixdown(song_f, k, keep=("echo",), master=False)
+    unfiltered = mixdown(song_p, k, keep=("echo",), master=False)
+    assert np.allclose(filtered.buses["echo"], unfiltered.buses["echo"], atol=1e-5)
+
+
+def test_mixdown_handles_effect_aliases_and_underscore_choices(mix):
+    _, made = mix({
+        "effects": {
+            "sub": [{"plugin": "eq", "params": {"bands": [{"type": "high_pass", "freq_hz": 30, "order": "steep_4"}]}}],
+            "drums": [{"plugin": "compressor", "params": {"threshold_db": -6, "ratio": 2}},
+                      {"plugin": "stereo enhancer", "params": {"phase_invert": "left"}}],
+            "delay": [{"plugin": "delay", "params": {"type": "off"}}],
+        },
+    })
+    assert made.skipped == [] and np.isfinite(made.audio).all()
+
+
+def test_stomp_only_preview_is_classified_as_stomp(tmp_path):
+    stomp = {**SPEC, "sections": [{"name": "Stomp", "bars": 4, "drums": "a"}]}
+    heard = preview.preview(load(stomp), tmp_path)
+    assert heard["sections"][0]["kind"] == "stomp"
+
+
+def test_remarks_clamp_suggested_mix_and_drive_to_valid_spec_bounds():
+    extreme = {**SPEC, "mix": {"sub": 11.5, "tops": -59.5}, "master": {"drive_db": -23.0}}
+    drop = rows(("Drop", "drop", -5.0, {"sub": -20.0, "treble": 5.0}))
+    drop[0]["crest_db"] = 3.0
+    _, changes = remarks(drop, extreme)
+    song = load(merge(extreme, changes))
+    assert song.mix["sub"] <= 12.0 and song.mix["tops"] >= -60.0 and song.master["drive_db"] >= -24.0
 
 
 def rows(*sections):

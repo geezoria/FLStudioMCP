@@ -1124,3 +1124,109 @@ def test_fresh_build_uses_default_target_version_and_forwards_graft_warnings(tmp
     # Both auto-graft warnings and explicit patch_graft warnings were forwarded.
     assert any("definitely_missing_sample.wav" in w for w in res["warnings"])
     assert "Explicit graft warning" in res["warnings"]
+
+
+def test_sampler_volume_envelope_and_channel_volume_db_curve(tmp_path):
+    from fl_studio_mcp import flp_preview
+
+    out = tmp_path / "env_and_vol.flp"
+    res = flp_builder.build_flp(
+        out,
+        channels=[
+            {
+                "name": "GatedSub",
+                "kind": "sampler",
+                "volume_db": -6.0,
+                "envelope": {"attack_ms": 5.0, "hold_ms": 20.0, "decay_ms": 50.0, "sustain": 0.5, "release_ms": 30.0},
+            },
+            {"name": "HotChan", "kind": "sampler", "volume_db": 7000.0},
+        ],
+        mixer_tracks={1: {"name": "HotMix", "volume_db": 7000.0}},
+        dry_run=False,
+    )
+    assert res["ok"] is True
+
+    # Verify ev 10 (FL_ShowInfo) is 0 on fresh builds so FL doesn't pop Song info.
+    raw = out.read_bytes()
+    dt = memoryview(raw)[22:]
+    ev_list = list(flp_parser._events(dt))
+    ev10 = [int.from_bytes(v, "little") for k, v in ev_list if k == 10]
+    assert ev10 == [0]
+
+    # Verify ev 218 volume envelope (2nd ev 218 of channel 0) has enabled=1 and sustain=64.
+    ev218s = [v for k, v in ev_list if k == 218]
+    vol_env_words = struct.unpack("<17i", ev218s[1])
+    assert vol_env_words[1] == 1
+    assert vol_env_words[6] == 64
+    assert vol_env_words[3] == flp_builder._envelope_time(5.0)
+    assert vol_env_words[7] == flp_builder._envelope_time(30.0)
+
+    # Verify measured channel volume curve and clamping without OverflowError.
+    assert flp_builder._db_to_channel_volume(0.0) == pytest.approx(1.0, abs=1e-6)
+    assert flp_builder._db_to_channel_volume(7000.0) == 1.28
+    assert flp_builder._db_to_fader_pos(7000.0) == 1.0
+    v_minus6 = flp_builder._db_to_channel_volume(-6.0)
+    assert flp_preview._fl_channel_gain(v_minus6) == pytest.approx(10.0 ** (-6.0 / 20.0), rel=1e-5)
+    assert flp_preview._fl_channel_gain(float("nan")) == 0.0
+    assert flp_preview._fl_channel_gain(1e9) == flp_preview._fl_channel_gain(1.3)
+
+    # Invalid envelopes fail loudly.
+    for bad_env in (
+        {"unknown_key": 1.0},
+        {"attack_ms": -1.0},
+        {"sustain": 1.5},
+        {"release_ms": float("nan")},
+        {"attack_ms": True},
+        "on",
+    ):
+        with pytest.raises(ValueError, match="envelope"):
+            flp_builder._encode_volume_envelope(bad_env, "Sub")
+
+
+def test_mixer_chains_real_units_round_trip_and_extra_keys_rejected(tmp_path):
+    from fl_studio_mcp import fx_states
+
+    fresh = tmp_path / "fx_fresh.flp"
+    chain = [
+        {"plugin": "Fruity Parametric EQ 2", "params": {"bands": [{"type": "high pass", "freq_hz": 40}], "main_level_db": -1.5}},
+        {"plugin": "Fruity Limiter", "params": {"gain_db": 3.0, "ceiling_db": -0.3}},
+    ]
+    res = flp_builder.build_flp(
+        fresh,
+        channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
+        mixer_chains={0: {"effects": chain}},
+        dry_run=False,
+    )
+    assert res["ok"] is True
+
+    # Read back the ev 213 states on Master and decode them in real units.
+    blobs = _ev213_blobs(fresh)
+    assert len(blobs) == 2
+    eq_back = fx_states.decode("Fruity Parametric EQ 2", blobs[0])
+    lim_back = fx_states.decode("Fruity Limiter", blobs[1])
+    assert eq_back["band1_type"] == "high pass"
+    assert eq_back["band1_freq_hz"] == pytest.approx(40.0, rel=0.01)
+    assert eq_back["main_level_db"] == -1.5
+    assert lim_back["gain_db"] == pytest.approx(3.0, abs=0.05)
+    assert lim_back["ceiling_db"] == pytest.approx(-0.3, abs=0.05)
+
+    # Enriching an existing project with a real-unit mixer chain replaces the slots cleanly.
+    enriched = tmp_path / "fx_enriched.flp"
+    res2 = flp_builder.build_flp(
+        enriched,
+        source_path=fresh,
+        mixer_chains={0: [{"plugin": "Fruity Balance", "params": {"volume_db": -3.0}}]},
+        dry_run=False,
+    )
+    assert res2["ok"] is True
+    blobs2 = _ev213_blobs(enriched)
+    assert len(blobs2) == 1
+    assert fx_states.decode("Fruity Balance", blobs2[0])["volume_db"] == pytest.approx(-3.0, abs=0.1)
+
+    # Dict with "effects" must not silently ignore extra keys.
+    with pytest.raises(ValueError, match="extra key"):
+        flp_builder.build_flp(
+            tmp_path / "bad_chain.flp",
+            mixer_chains={0: {"effects": [{"plugin": "eq"}], "patch_path": "ignored.fst"}},
+            dry_run=True,
+        )

@@ -6,6 +6,10 @@ import asyncio
 import http.client
 import io
 import json
+import os
+import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -20,8 +24,8 @@ pytest.importorskip("scipy")
 from mcp import Client  # noqa: E402
 from mcp.types import Implementation  # noqa: E402
 
-from fl_studio_mcp import cli  # noqa: E402
-from fl_studio_mcp.dnb import beside, compose, edit, jam_server, release, shelf  # noqa: E402
+from fl_studio_mcp import cli, state_store  # noqa: E402
+from fl_studio_mcp.dnb import beside, compose, edit, jam_server, release, shelf, unmix  # noqa: E402
 from fl_studio_mcp.dnb.jam import Jam, arrangement  # noqa: E402
 from fl_studio_mcp.dnb.spec import load  # noqa: E402
 from fl_studio_mcp.server import build_app  # noqa: E402
@@ -229,6 +233,7 @@ def test_news_come_once_and_only_from_the_other_side(jam):
         jam.say("  ")
 
 
+@pytest.mark.timing
 def test_waiting_ends_with_the_note_and_shows_that_somebody_listens(jam):
     def person():
         page = Jam(jam.home)
@@ -270,6 +275,13 @@ def test_what_the_page_draws_covers_every_section_and_layer(jam):
     where = [s["name"] for s in drawn["sections"]].index("Drop 1A")
     assert growl["cells"][where]["off"] and growl["cells"][where]["hits"] == [] and growl["cells"][where + 1]["hits"]
     assert all(0 <= hit[2] <= 1 for layer in drawn["layers"] for cell in layer["cells"] for hit in cell["hits"])
+    for style, expected in (("jump_up", "pluck"), ("ragga", "whistle"), ("roller", "hollow"), ("foghorn", "saw")):
+        spec = compose.idea(style, form="drop", sounds="synth", theme={"key": "F minor", "melody": "F5 - G5 -"})
+        assert arrangement(spec)["theme"]["sound"] == expected
+    explicit = compose.idea("jump_up", form="drop", sounds="synth", theme={"key": "F minor", "melody": "F5 - G5 -", "sound": "hollow"})
+    assert arrangement(explicit)["theme"]["sound"] == "hollow"
+    explicit["notes"]["theme"]["sound"] = {"type": "synth"}
+    assert arrangement(explicit)["theme"]["sound"] is None
 
 
 # --- the reference ---------------------------------------------------------------------------------
@@ -437,6 +449,7 @@ def test_a_session_through_the_page(served, small, folder):
     assert name == "Brand new" and (folder / name / f"{name}.json").is_file()
 
 
+@pytest.mark.timing
 def test_the_page_hears_of_a_change_at_once(served, small):
     threading.Timer(0.5, lambda: small.say("now", by="agent")).start()
     began = time.monotonic()
@@ -469,10 +482,11 @@ def test_a_song_nobody_can_read_says_so_and_its_name_stays_in_the_folder(served,
 def test_what_was_heard_wrong_in_a_song_is_corrected(served, small, tmp_path, monkeypatch):
     from fl_studio_mcp.dnb import song
 
-    said = []
+    said, given = [], []
 
     def read(file, parts=None, right=None):
         said.append(dict(right or {}))
+        given.append(sorted(parts or {}))
         return {"bpm": 120.0, "beats": 4, "key": said[-1].get("key") or "C major", "key_sure": 0.5, "cents_off": 0, "bars": 8, "short": [],
                 "bar_s": [2.0 * i for i in range(8)], "level_db": [-12.0] * 8, "chords": ["C"] * 32, "notes": []}
 
@@ -491,8 +505,25 @@ def test_what_was_heard_wrong_in_a_song_is_corrected(served, small, tmp_path, mo
     # Reading it again keeps what somebody said about it.
     small.read_song("s1")
     assert said[-1] == {"shift": 2, "key": None, "tempo": 0} and small.state()["songs"][0]["stage"] is None
+    # What the separator left is read with the voice, not lost to it.
+    (small.dir / "songs" / "s1").mkdir()
+    for name in ("bass", "music"):
+        (small.dir / "songs" / "s1" / f"{name}.flac").touch()
+    small.read_song("s1", small.home / "voice.wav")
+    correct(shift=1)
+    assert given[0] == [] and given[-2:] == [["bass", "music", "vocals"]] * 2
     monkeypatch.setattr(song, "read", lambda *_: (_ for _ in ()).throw(ValueError("no such key")))
     assert correct(key="H")[::1][0] == 400 and small.state()["songs"][0]["is"] == "ready"
+
+
+def test_a_part_without_a_snare_is_measured_without_one():
+    from fl_studio_mcp.tools import dnb_jam
+
+    class Measured:
+        def measure(self, sections, spec=None):
+            return {"sections": [{"name": "Break", "lufs": -20.0, "crest_db": 9.0, "gaps_db": None}], "remarks": [], "changes": {}}
+
+    assert dnb_jam._heard(Measured(), ["Break"]) == {"sections": [{"name": "Break", "lufs": -20.0, "crest_db": 9.0, "gaps_db": None}], "remarks": []}
 
 
 def test_the_page_brings_a_reference_and_hears_it_in_place_of_the_track(served, small, tmp_path):
@@ -717,3 +748,378 @@ def test_an_agent_reads_and_corrects_the_taste(no_page, jam):
     assert "changed" not in said and [one["text"] for one in seen["taste"]["said"]] == ["hates risers"]
     assert off["taste"]["on"] is False and told["taste"] == "The user switched it off"
     assert len(jam.state()["versions"]) == 1
+
+
+# --- security, concurrency and lifecycle regressions ----------------------------------------------
+
+
+def test_server_headers_csp_token_and_fetch_site_hardening(served, small, folder, tmp_path):
+    status, html, reply = ask(served, "/", token=False)
+    csp = reply.getheader("Content-Security-Policy")
+    assert status == 200 and served.token.encode() in html
+    assert "'unsafe-inline'" not in csp and "style-src 'self'" in csp
+    assert reply.getheader("X-Content-Type-Options") == "nosniff"
+    assert reply.getheader("Cache-Control") == "no-store"
+    assert reply.getheader("X-Frame-Options") == "DENY"
+    # Cross-site and same-site requests are refused even with a valid token.
+    for site in ("cross-site", "same-site"):
+        assert ask(served, "tracks", headers={"Sec-Fetch-Site": site})[0] == 403
+        assert ask(served, "go", {"track": "Small", "where": "undo"}, headers={"Sec-Fetch-Site": site})[0] == 403
+    assert ask(served, "split_song", {"track": "Small", "song": "s1", "install": True}, headers={"Origin": "null"})[0] == 403
+    assert ask(served, "split_song", {"track": "Small", "song": "s1", "install": True}, headers={"Origin": "http://localhost:3000"})[0] == 403
+    # Bad token or invalid port is rejected; a server for another folder gets its own token.
+    with pytest.raises(ValueError, match="token"):
+        jam_server.JamServer(folder, port=0, token='bad"><script>')
+    with pytest.raises(ValueError, match="port"):
+        jam_server.JamServer(folder, port=-1)
+    other_folder = tmp_path / "other_tracks"
+    other_folder.mkdir()
+    other = jam_server._start(other_folder, 0)
+    try:
+        assert other.token != served.token
+    finally:
+        other._httpd.server_close()
+    state_store.save_state(jam_server._STATE, {"port": served.port, "token": 'bad"><x>', "folder": str(folder)})
+    fresh = jam_server._start(folder, 0)
+    try:
+        assert fresh.token != 'bad"><x>'
+    finally:
+        fresh._httpd.server_close()
+
+
+def test_server_rejects_request_smuggling_and_truncated_json(served, small):
+    # Duplicate Content-Length and Transfer-Encoding must be refused.
+    raw_reqs = [
+        (f"POST /api/go HTTP/1.1\r\nHost: 127.0.0.1:{served.port}\r\n{jam_server.TOKEN_HEADER}: {served.token}\r\n"
+         "Content-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").encode(),
+        (f"POST /api/go HTTP/1.1\r\nHost: 127.0.0.1:{served.port}\r\n{jam_server.TOKEN_HEADER}: {served.token}\r\n"
+         "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n").encode(),
+    ]
+    for req in raw_reqs:
+        with socket.create_connection(("127.0.0.1", served.port), timeout=5) as sock:
+            sock.sendall(req)
+            resp = sock.recv(4096)
+        assert b" 411 " in resp.splitlines()[0], resp
+    # Truncated body where EOF arrives early must return 400, never treat body as {}.
+    trunc = (f"POST /api/go HTTP/1.1\r\nHost: 127.0.0.1:{served.port}\r\n{jam_server.TOKEN_HEADER}: {served.token}\r\n"
+             "Content-Length: 40\r\nConnection: close\r\n\r\n").encode()
+    with socket.create_connection(("127.0.0.1", served.port), timeout=5) as sock:
+        sock.sendall(trunc)
+        sock.shutdown(socket.SHUT_WR)
+        resp = b"".join(iter(lambda: sock.recv(4096), b""))
+    assert b" 400 " in resp.splitlines()[0] and b"cut off" in resp
+
+
+def test_sound_endpoint_supports_range_requests_and_blocks_traversal(served, small, tmp_path):
+    made = small.loop(["Drop"])
+    name = f"loop:{made['id']}"
+    status, full, reply = ask(served, "sound", query={"track": "Small", "name": name})
+    assert status == 200 and reply.getheader("Accept-Ranges") == "bytes" and len(full) > 64
+
+    status, part, reply = ask(served, "sound", query={"track": "Small", "name": name}, headers={"Range": "bytes=0-15"})
+    assert status == 206 and part == full[:16] and reply.getheader("Content-Range") == f"bytes 0-15/{len(full)}"
+
+    status, tail, reply = ask(served, "sound", query={"track": "Small", "name": name}, headers={"Range": "bytes=-16"})
+    assert status == 206 and tail == full[-16:] and reply.getheader("Content-Range") == f"bytes {len(full) - 16}-{len(full) - 1}/{len(full)}"
+
+    for bad_range in (f"bytes={len(full) + 10}-", "bytes=20-10", "bytes=-0", "bytes=0-1, 2-3"):
+        status, _, reply = ask(served, "sound", query={"track": "Small", "name": name}, headers={"Range": bad_range})
+        assert status == 416 and reply.getheader("Content-Range") == f"bytes */{len(full)}"
+
+    # A song with an unknown suffix must never read a literal file named "no file".
+    (small.home / "no file").write_bytes(b"secret")
+    small.add_song(whistle(tmp_path / "song.wav"), "Song")
+    assert ask(served, "sound", query={"track": "Small", "name": "s1:other"})[0] == 404
+
+    # A tampered relative path escaping the track folder is refused.
+    escape = tmp_path / "escape.wav"
+    escape.write_bytes(b"secret")
+    rel_escape = os.path.relpath(escape, small.home)
+    with small.change() as state:
+        state["takes"].append({"id": "t99", "name": "Evil", "by": "you", "at": 0, "file": rel_escape, "take": HUMMED})
+    with pytest.raises(ValueError, match="no sound"):
+        small.sound("t99")
+    assert ask(served, "sound", query={"track": "Small", "name": "t99"})[0] == 404
+
+
+def test_symlinks_outside_folder_are_refused(served, small, folder, tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_track"
+    outside_dir.mkdir()
+    (outside_dir / "Outside.json").write_text(json.dumps(SMALL), encoding="utf-8")
+    outside_wav = tmp_path / "secret.wav"
+    outside_wav.write_bytes(b"RIFFsecret")
+    link_dir = folder / "Outside"
+    link_loop = small.dir / "loops" / "deadbeef12345678.wav"
+    link_loop.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(outside_dir, link_dir, target_is_directory=True)
+        os.symlink(outside_wav, link_loop)
+    except OSError:
+        # Unprivileged Windows cannot create OS symlinks; simulate them so the guards still execute.
+        (folder / "Outside").mkdir()
+        (folder / "Outside" / "Outside.json").write_text(json.dumps(SMALL), encoding="utf-8")
+        link_loop.write_bytes(b"RIFFsecret")
+        real_is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: self in (link_dir, link_loop) or real_is_symlink(self))
+    assert ask(served, "state", query={"track": "Outside"})[0] == 400
+    assert ask(served, "sound", query={"track": "Small", "name": "loop:deadbeef12345678"})[0] == 404
+
+
+def test_edit_take_cannot_inject_or_replace_voice_file(served, small, tmp_path):
+    one = small.add_take(HUMMED)
+    secret = tmp_path / "secret.wav"
+    secret.write_bytes(b"secret")
+    # Adding a voice object to a non-voice take is refused.
+    assert ask(served, "edit_take", {"track": "Small", "take": one["id"], "change": {"voice": {"file": str(secret), "lines": []}}})[0] == 400
+    # On a voice take, voice.file cannot be overridden even when valid edits (tune) succeed.
+    orig = whistle(small.dir / "takes" / "v.wav")
+    vtake = small.add_take({"kind": "voice", "bars": 1, "key": "F minor", "heard": {},
+                            "voice": {"file": "jam/takes/v.wav", "lines": [{"at": 0, "length": 4, "warp": [[0, 0.0], [4, 0.5]]}], "tune": 0.0}}, orig)
+    status, reply, _ = ask(served, "edit_take", {"track": "Small", "take": vtake["id"],
+                                                 "change": {"voice": {"file": str(secret), "lines": vtake["take"]["voice"]["lines"], "tune": 0.5}}})
+    assert status == 200, reply
+    saved = next(t for t in small.state()["takes"] if t["id"] == vtake["id"])
+    assert saved["take"]["voice"]["file"] == "jam/takes/v.wav" and saved["take"]["voice"]["tune"] == 0.5
+
+
+def test_upload_sanitizes_unsafe_extensions_and_names(served, small):
+    status, one, _ = ask(served, "song", query={"track": "Small", "name": "evil\x00\nname.exe"}, body=b"not audio")
+    assert status == 200
+    saved_path = small.home / one["file"]
+    assert saved_path.suffix == "" and "\x00" not in one["name"] and "\n" not in one["name"]
+    until = time.monotonic() + 20
+    while small.state()["songs"][0]["is"] == "reading" and time.monotonic() < until:
+        time.sleep(0.05)
+    # Unreadable song cannot be split (never starts separator).
+    assert ask(served, "split_song", {"track": "Small", "song": one["id"], "install": False})[0] == 400
+
+
+@pytest.mark.parametrize(("verb", "said"), [
+    ("louder", {"track": "Small", "layer": "sub", "db": True}),
+    ("louder", {"track": "Small", "layer": "sub", "db": "nan"}),
+    ("louder", {"track": "Small", "layer": "sub", "db": "inf"}),
+    ("louder", {"track": "Small", "layer": "sub", "db": 1, "sections": "Drop"}),
+    ("switch", {"track": "Small", "layer": "sub", "on": "false"}),
+    ("go", {"track": "Small", "where": True}),
+    ("tune", {"track": "Small", "what": "bogus"}),
+    ("follow", {"track": "Small", "which": [True]}),
+])
+def test_server_validates_types_and_non_finite_numbers(served, small, verb, said):
+    assert ask(served, verb, said)[0] == 400
+
+
+def test_take_upload_validates_click_bounds(served, small):
+    for bad in ({"bpm": "0"}, {"bpm": "nan"}, {"bpm": "174", "bars": "999"}, {"bpm": "174", "at_s": "inf"}):
+        assert ask(served, "take", query={"track": "Small", "kind": "melody", **bad}, body=b"x")[0] == 400
+
+
+def test_concurrent_begin_with_same_title_never_clobbers(folder):
+    results, errors = [], []
+
+    def create(seed):
+        try:
+            results.append(Jam.begin(compose.idea("roller", seed=seed, form="drop", sounds="synth", title="Race"), folder).home.name)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=create, args=(seed,)) for seed in (1, 2, 3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors and len(set(results)) == 3
+
+
+def test_split_song_allows_only_one_concurrent_run_and_blocks_correct_song(small, tmp_path, monkeypatch):
+    from fl_studio_mcp.dnb import song as song_mod
+
+    def fake_read(*_):
+        return {"bpm": 120.0, "beats": 4, "key": "C major", "key_sure": 0.5, "cents_off": 0, "bars": 8, "short": [],
+                "bar_s": [2.0 * i for i in range(8)], "level_db": [-12.0] * 8, "chords": ["C"] * 32, "notes": []}
+
+    monkeypatch.setattr(song_mod, "read", fake_read)
+    monkeypatch.setattr(song_mod, "ready", lambda *_: None)
+    monkeypatch.setattr(unmix, "status", lambda: {"ready": True, "installable": False})
+
+    entered, release_job = threading.Event(), threading.Event()
+
+    def slow_unmix(file, out_dir, *, say):
+        entered.set()
+        assert release_job.wait(20)
+        raise RuntimeError("stopped for test")
+
+    monkeypatch.setattr(unmix, "unmix", slow_unmix)
+    p1 = whistle(tmp_path / "a.wav")
+    p2 = whistle(tmp_path / "b.wav")
+    small.add_song(p1, "One")
+    small.read_song("s1")
+    small.add_song(p2, "Two")
+    small.read_song("s2")
+
+    outcomes = []
+
+    def start(sid):
+        try:
+            small.split_song(sid, wait=False)
+            outcomes.append(("ok", sid))
+        except ValueError as exc:
+            outcomes.append(("err", str(exc)))
+
+    t1, t2 = threading.Thread(target=start, args=("s1",)), threading.Thread(target=start, args=("s2",))
+    t1.start()
+    t2.start()
+    t1.join(15)
+    t2.join(15)
+    assert entered.wait(15)
+    assert sum(tag == "ok" for tag, _ in outcomes) == 1 and sum(tag == "err" and "one song at a time" in msg for tag, msg in outcomes) == 1
+    running_id = next(sid for tag, sid in outcomes if tag == "ok")
+    with pytest.raises(ValueError, match="taken apart"):
+        small.correct_song(running_id, {"shift": 1})
+    release_job.set()
+    until = time.monotonic() + 15
+    while (small.state()["songs"][int(running_id[1:]) - 1].get("parts") or {}).get("is") == "working" and time.monotonic() < until:
+        time.sleep(0.05)
+
+
+def test_orphaned_reading_song_and_interrupted_job_recover(small, tmp_path):
+    small.add_song(whistle(tmp_path / "orphan.wav"), "Orphan")
+    with small.change() as state:
+        state["songs"][0]["pid"] = 2**22 + 1
+    recovered = small.state()["songs"][0]
+    assert recovered["is"] == "unreadable" and "closed" in recovered["why"] and recovered["pid"] is None
+
+    # A BaseException (e.g. KeyboardInterrupt) inside _job clears the working state.
+    with pytest.raises(KeyboardInterrupt):
+        small._job(lambda s: s.setdefault("release", {}), lambda _say: (_ for _ in ()).throw(KeyboardInterrupt()), wait=True)
+    assert small.state()["release"]["is"] == "failed" and small.state()["release"]["why"] == "cancelled"
+    # Subsequent job is not locked out.
+    done = small._job(lambda s: s.setdefault("release", {}), lambda _say: {"ok": True}, wait=True)
+    assert done["is"] == "ready"
+
+
+def test_others_preserves_concurrent_edits_when_picked(jam, monkeypatch):
+    real_takes = edit.takes
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def slow_takes(*args, **kwargs):
+        entered.set()
+        assert proceed.wait(15)
+        return real_takes(*args, **kwargs)
+
+    monkeypatch.setattr(edit, "takes", slow_takes)
+    holder = {}
+
+    def ask_others():
+        holder["offer"] = jam.others("growl", ["Drop 1A"])
+
+    t = threading.Thread(target=ask_others)
+    t.start()
+    assert entered.wait(15)
+    jam.louder("sub", -3)
+    want_sub = jam.spec()["mix"]["sub"]
+    proceed.set()
+    t.join(20)
+    assert holder["offer"]["base"] == 1
+    jam.pick(holder["offer"]["id"], 0)
+    assert jam.spec()["mix"]["sub"] == want_sub
+
+
+def test_news_validates_seconds_clears_listening_and_is_atomic(jam):
+    for bad in (-1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            jam.news(seconds=bad)
+        with pytest.raises(ValueError):
+            jam.wait(0, bad)
+    # mark=False must still clear agent.until when it finishes waiting.
+    jam.news(mark=False, seconds=0.4)
+    assert jam.state()["agent"].get("until", 0) == 0
+
+    # Concurrent mark=True readers must not both receive the same note.
+    jam.say("only once")
+    got = []
+    barrier = threading.Barrier(2)
+
+    def reader():
+        barrier.wait()
+        got.append(Jam(jam.home).news(mark=True, seconds=0.0)["notes"])
+
+    t1, t2 = threading.Thread(target=reader), threading.Thread(target=reader)
+    t1.start()
+    t2.start()
+    t1.join(15)
+    t2.join(15)
+    assert sum(len(notes) for notes in got) == 1
+
+
+@pytest.mark.timing
+def test_server_shutdown_unblocks_long_poll_promptly(small, folder):
+    done = threading.Event()
+    with jam_server.JamServer(folder, port=0) as server:
+        rev = small.state()["rev"]
+
+        def poll():
+            try:
+                ask(server, "state", query={"track": "Small", "since": rev})
+            except OSError:
+                pass
+            finally:
+                done.set()
+
+        t = threading.Thread(target=poll, daemon=True)
+        t.start()
+        time.sleep(0.2)
+        began = time.monotonic()
+    assert done.wait(5.0) and time.monotonic() - began < 5.0
+
+
+def test_agent_tools_handle_empty_options_null_key_and_unguarded_idea_theme(no_page, jam, tmp_path, monkeypatch):
+    from fl_studio_mcp.dnb import song as song_mod
+
+    outside = tmp_path.parent / "outside.wav"
+    empty_opt, empty_ref, bad_opt, bad_idea = call(
+        ("dnb_jam_change", {"track": "Mine", "options": []}),
+        ("dnb_jam_change", {"track": "Mine", "like_reference": []}),
+        ("dnb_jam_change", {"track": "Mine", "options": [{"name": "a", "rewrite": "drums"}]}),
+        ("dnb_jam", {"idea": {"style": "roller", "form": "drop", "sounds": "synth", "theme": {"growl": {"file": str(outside)}}}}),
+    )
+    assert "offer 1 to 6" in empty_opt
+    assert isinstance(empty_ref, str) and "finished track" in empty_ref
+    assert "rewrite must be an object" in bad_opt
+    assert isinstance(bad_idea, str)
+
+    # dnb_listen accepts correct={"key": None} to reset to the heard key and rejects bars=0.
+    monkeypatch.setattr(song_mod, "read", lambda *_a, **_kw: {
+        "bpm": 120.0, "beats": 4, "key": "C major", "key_sure": 0.8, "cents_off": 0, "bars": 8, "short": [],
+        "bar_s": [2.0 * i for i in range(8)], "level_db": [-12.0] * 8, "chords": ["C"] * 32, "notes": []})
+    wav = whistle(tmp_path / "song.wav")
+    ok_reset, bad_bars = call(
+        ("dnb_listen", {"audio_path": str(wav), "kind": "song", "correct": {"key": None}}),
+        ("dnb_listen", {"audio_path": str(wav), "kind": "song", "bars": 0}),
+    )
+    assert ok_reset["ok"] is True and ok_reset["key"] == "C major"
+    assert isinstance(bad_bars, str)
+
+
+def test_jam_server_starts_without_importing_tools_or_mcp():
+    code = (
+        "import sys; "
+        "from fl_studio_mcp.dnb import jam, jam_server, shelf; "
+        "bad = [m for m in sys.modules if m == 'mcp' or m.startswith('mcp.') "
+        "or m.startswith('fl_studio_mcp.tools') or m in ('numpy', 'scipy', 'soundfile')]; "
+        "assert not bad, bad; print('OK')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=True)
+    assert res.stdout.strip() == "OK"
+
+
+def test_jam_release_propagates_job_cancelled_error(small):
+    from fl_studio_mcp.job_manager import JobCancelledError
+    from fl_studio_mcp.tools.dnb import _CancelFlag
+
+    def stop():
+        raise JobCancelledError("stopped")
+
+    with pytest.raises(JobCancelledError, match="stopped"):
+        small.release(stems=False, use_fl=False, cancel=_CancelFlag(stop))
+    assert small.state()["release"]["is"] == "failed" and small.state()["release"]["why"] == "cancelled"

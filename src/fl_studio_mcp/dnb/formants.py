@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .dsp import GRID, SR, Contour, envelope_db, np, signal
@@ -46,6 +47,10 @@ def say(word: str, length: float, *, sharpness: float = 1.0, throat: float = 0.0
     Letters: a e i o u r (held) and y w (quick glides); repeat a letter to stay on it longer.
     `throat` moves all formants in semitones, `sharpness` 0..1.5 is how clearly it speaks.
     """
+    if not isinstance(word, str):
+        raise ValueError(f"a growl word uses the letters {' '.join(LETTERS)} (e.g. 'yo', 'yaow', 'wai'), got {word!r}")
+    if isinstance(length, bool) or not isinstance(length, (int, float)) or not math.isfinite(length) or length <= 0.0:
+        raise ValueError(f"word length must be a positive finite number, got {length!r}")
     letters = word.strip().lower()
     if not letters or set(letters) - set(LETTERS):
         near = _respelled(letters)
@@ -68,6 +73,8 @@ def say(word: str, length: float, *, sharpness: float = 1.0, throat: float = 0.0
 def voice_hz(mouth: Contour, t: Any) -> Any:
     """Frequency of the strongest resonance of the mouth (its first formant) at the times `t`."""
     span = (mouth.freqs >= 250.0) & (mouth.freqs <= 1500.0)
+    if not np.any(span):
+        span = np.ones(len(mouth.freqs), dtype=bool)
     level = mouth.level_db[:, span]
     weight = 10.0 ** ((level - level.max(axis=1, keepdims=True)) / 4.0)
     centre = (weight * np.log(mouth.freqs[span])).sum(axis=1) / weight.sum(axis=1)
@@ -80,8 +87,12 @@ def listen(audio: Any, length: float | None = None, *, frames: int = 24, semiton
     Pitch is discarded: each frame is smoothed over about a third of an octave, so what remains
     is the mouth or filter movement. `length` stretches the movement to that many seconds.
     """
-    mono = np.asarray(audio, dtype=float)
-    mono = mono.mean(axis=1) if mono.ndim == 2 else mono
+    if frames < 1:
+        raise ValueError(f"frames must be >= 1, got {frames!r}")
+    raw = np.asarray(audio, dtype=float)
+    if not np.all(np.isfinite(raw)):
+        raise ValueError("the recording contains non-finite values")
+    mono = raw.mean(axis=1) if raw.ndim == 2 else raw
     size = 2048
     if len(mono) < size // 2 or float(np.max(np.abs(mono))) < 1e-5:
         raise ValueError("the recording is too short or silent (needs at least 25 ms of sound)")

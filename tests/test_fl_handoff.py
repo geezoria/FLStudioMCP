@@ -103,7 +103,7 @@ class FakeFL:
 @pytest.fixture
 def fl(monkeypatch):
     fake = FakeFL()
-    user32 = SimpleNamespace(PostMessageW=lambda *args: fake.posted.append(args))
+    user32 = SimpleNamespace(PostMessageW=lambda *args: fake.posted.append(args) or 1)
     monkeypatch.setattr(fl_handoff, "time", SimpleNamespace(monotonic=lambda: fake.now, sleep=fake.sleep))
     monkeypatch.setattr(fl_handoff, "find_running_fl", lambda: fl_handoff.RunningFL(FL_PID, Path("FL64.exe")))
     monkeypatch.setattr(fl_handoff, "_spawn_helper", fake.spawn)
@@ -176,6 +176,13 @@ def test_end_helper_kills_only_a_helper_that_hangs():
     done, stuck = Proc(False), Proc(True)
     assert real_end_helper(done, 1) is True and not done.killed
     assert real_end_helper(stuck, 1) is False and stuck.killed
+
+    class AccessDeniedProc(Proc):
+        def kill(self):
+            raise PermissionError("access denied")
+
+    denied = AccessDeniedProc(True)
+    assert real_end_helper(denied, 1) is False
 
 
 # --- load_instrument -------------------------------------------------------------------------
@@ -378,6 +385,58 @@ def test_open_project_cancels_only_the_save_prompt(fl, title, buttons, cancelled
         assert fl.posted == []
 
 
+def test_cancel_save_prompt_verifies_live_window_and_pid(fl, monkeypatch):
+    # Closed window (no longer present in live enumeration) must not receive WM_CLOSE.
+    fl.children[5] = [(50 + i, BUTTON, "", FL_PID) for i in range(3)]
+    assert fl_handoff._cancel_save_prompt([(5, "Confirm")], FL_PID) is False
+    assert fl.posted == []
+
+    # Same HWND owned by a different process must not receive WM_CLOSE.
+    fl.windows.append((5, DIALOG, "Confirm", 999))
+    assert fl_handoff._cancel_save_prompt([(5, "Confirm")], FL_PID) is False
+    assert fl.posted == []
+
+    # PostMessageW returning 0 (failure) reports False.
+    fl.windows[-1] = (5, DIALOG, "Confirm", FL_PID)
+    monkeypatch.setattr(fl_windows, "_user32", lambda: SimpleNamespace(PostMessageW=lambda *a: 0))
+    assert fl_handoff._cancel_save_prompt([(5, "Confirm")], FL_PID) is False
+
+
+def test_open_project_refuses_if_dirty_after_save_undo(fl, monkeypatch):
+    fl.undo = [1, 1, 0]
+    real_call = fl.call
+
+    def call(action, **params):
+        res = real_call(action, **params)
+        if action == "project.saveUndo":
+            fl.changed = True
+        return res
+
+    monkeypatch.setattr(fl, "call", call)
+    assert _refused(lambda: fl_handoff.open_project(FLP, fl)).code == "unsaved_changes"
+    assert fl.handed == []
+
+
+def test_load_state_ignores_missing_or_non_int_counts(fl, monkeypatch):
+    monkeypatch.setattr(fl, "call", lambda action, **p: {
+        "ok": True, "busy": False, "changed": None, "undo": [None, None, None], "channel_count": None,
+    })
+    running = fl_handoff.RunningFL(FL_PID, Path("FL64.exe"))
+    assert fl_handoff._load_state(fl, running, FST) is None
+
+
+def test_undo_skips_polling_when_step_returns_ok_false(undo_clock):
+    calls = []
+
+    class FailClient:
+        def call(self, action, **_params):
+            calls.append(action)
+            return {"ok": False, "error": "nope", "history_before": {"count": 3, "position": 1, "last": "Edit"}}
+
+    reply = undo_history.step_undo_history(FailClient(), "project.undo")
+    assert reply["ok"] is False and calls == ["project.undo"] and undo_clock[0] == 0.0
+
+
 # --- the undo history ------------------------------------------------------------------------
 
 
@@ -483,9 +542,39 @@ def test_tool_warns_about_a_plugin_that_is_still_loading(fl, load, monkeypatch):
     monkeypatch.setattr(fl_handoff, "load_instrument", lambda path, client: {
         "ok": True, "index": 2, "name": "Generator", "channel_count": 3, "load_sec": 25.0,
         "still_loading": True, "open_dialogs": ["Authorize"]})
-    result = load("Sytrus")
+    result = load("Sytrus", name="Pad", mixer_track=4)
     assert any("still loading" in w for w in result["warnings"])
     assert any("Authorize" in w for w in result["warnings"])
+    assert any("Skipped renaming" in w and "routing" in w for w in result["warnings"])
+    assert result["undo_steps"] == 1
+    assert "channels.setName" not in fl.actions()
+    assert "channels.routeToMixer" not in fl.actions()
+    assert "channels.select" not in fl.actions()
+
+
+def test_tool_checks_ok_false_and_routes_to_master_when_preset_uses_insert(fl, load, monkeypatch):
+    fl.loads_instrument()
+    real_call = fl.call
+
+    def call(action, **params):
+        if action == "channels.all":
+            return {"channels": [
+                {"index": 0, "name": "Kick", "fx_track": 0},
+                {"index": 1, "name": "Snare", "fx_track": 0},
+                {"index": 2, "name": "Sytrus", "fx_track": 5},
+            ]}
+        if action == "channels.setName":
+            return {"ok": False, "error": "rename refused"}
+        return real_call(action, **params)
+
+    monkeypatch.setattr(fl, "call", call)
+    result = load("Sytrus", name="Pad", mixer_track=0)
+    assert result["ok"] is True
+    assert result["name"] == "Sytrus"  # rename failed cleanly
+    assert result["mixer_track"] == 0  # routed from insert 5 back to Master (0)
+    assert result["undo_steps"] == 2   # load + routeToMixer, not failed setName
+    assert any("channels.setName failed: rename refused" in w for w in result["warnings"])
+    assert ("channels.routeToMixer", {"index": 2, "mixer_track": 0}) in fl.calls
 
 
 def test_tool_refuses_without_touching_fl(fl, load, monkeypatch):

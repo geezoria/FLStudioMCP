@@ -45,7 +45,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 - **Undo works while a plugin window has the focus.** A plugin with its own undo history, such as Sytrus, took the undo meant for the project. The bridge now moves the focus out of the plugin first.
 - **Rolling back an action undoes all of its steps (`action_journal.py`).** Tools that make several FL undo steps report `undo_steps`, and the rollback undoes that many. It reports a failure when FL's history didn't move, where it used to claim success.
 - **Sync status recognizes projects that have a song title (`project_sync.py`).** FL's window title shows the title from Project info instead of the file name, so such a project was reported as `different_project`.
-- **Channel `volume_db` in built projects and the preview's channel levels match FL.** Both used the mixer fader's curve. Measured against FL's own render, channels follow another one.
+- **Channel `volume_db` in built projects and the preview's channel levels match FL.** Both treated channel volume as linear gain. Measured against FL's own render, channels follow an exponential curve.
 - **Built projects no longer open FL's Song info window.**
 - **`project_render` starts FL again when it crashes during a render.** FL 26.2.3 now and then crashes in its own audio engine on a project it renders fine the next time. The result's `note` says that it happened.
 - **`project_render` no longer hangs on a message box.** The command-line FL waits for a click when it shows one, for example about a trial plugin. fLMCP now closes it and reports its text in `note`.

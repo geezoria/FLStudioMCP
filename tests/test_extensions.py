@@ -95,8 +95,9 @@ def test_a_plain_server_loads_nothing_heavy_and_starts_nothing():
     code = ("import sys, threading; from fl_studio_mcp.server import build_app; build_app(); "
             "print([m for m in sys.modules if m in ('numpy', 'scipy', 'soundfile', 'fl_studio_mcp.dnb.jam_server')], "
             "[t.name for t in threading.enumerate() if 'jam' in t.name])")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=True).stdout
-    assert out.split() == ["[]", "[]"]
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["[]", "[]"]
 
 
 # --- `flmcp install --with dnb` ----------------------------------------------------------------
@@ -155,3 +156,77 @@ def test_install_for_no_client_prints_what_to_add(home, capsys):
 def test_install_knows_no_other_extension(home):
     with pytest.raises(SystemExit):
         cli.main(["install", "--with", "house"])
+
+
+def test_install_codex_preserves_audio_extra_and_handles_case_insensitive_toolsets(tmp_path):
+    toml_path = tmp_path / "config.toml"
+    toml_path.write_text(
+        '[mcp_servers.flmcp]\n'
+        'command = "uvx"\n'
+        'args = ["--from", "flmcp-studio[audio]", "flmcp-studio"]\n\n'
+        '[mcp_servers.flmcp.env]\n'
+        'FLMCP_TOOLSETS = "compact,DNB"\n',
+        encoding="utf-8",
+    )
+    codex = cli.Client("codex", "Codex", toml_path, "mcp_servers")
+    msg = cli.write_client_config(codex, "uvx", ["flmcp-studio"])
+    assert "registered" in msg
+    assert '"--from", "flmcp-studio[audio]", "flmcp-studio"' in toml_path.read_text(encoding="utf-8")
+
+    # Case-insensitive merge avoids duplicating DNB/dnb and preserves [audio] extra.
+    cursor_path = tmp_path / "mcp.json"
+    cursor_path.write_text(
+        json.dumps({"mcpServers": {"flmcp": {"command": "uvx", "env": {"FLMCP_TOOLSETS": "compact,DNB"}}}}),
+        encoding="utf-8",
+    )
+    cursor = cli.Client("cursor", "Cursor", cursor_path, "mcpServers")
+    cli.write_client_config(cursor, "uvx", ["flmcp-studio"], None, ["dnb"])
+    entry = json.loads(cursor_path.read_text(encoding="utf-8"))["mcpServers"]["flmcp"]
+    assert entry["env"]["FLMCP_TOOLSETS"] == "compact,DNB"
+    assert entry["args"] == ["--from", "flmcp-studio[audio]", "flmcp-studio"]
+
+
+def test_enable_disable_same_extension_omits_guide_and_search_cache_stays_isolated():
+    async def look(client, names, call):
+        res = await call("fl_enable_toolsets", enable=["dnb"], disable=["dnb"])
+        scoped = await call("fl_search_tools", query="growl bass", group="dnb")
+        general = await call("fl_search_tools", query="growl bass")
+        return res, scoped, general, await names()
+
+    res, scoped, general, active = talk(look)
+    assert "how_to_use" not in res
+    assert not any(name in active for name in DNB)
+    assert any(t["name"] in DNB for t in scoped["tools"])
+    assert not any(t["name"] in DNB for t in general["tools"])
+
+
+def test_jam_cli_startup_isolation_and_argument_validation(tmp_path, capsys):
+    # `flmcp jam` startup path must not import `tools/` or `mcp` or audio libs.
+    code = (
+        "import sys; from fl_studio_mcp import cli; from fl_studio_mcp.dnb import shelf, jam, jam_server; "
+        "bad = [m for m in sys.modules if m == 'mcp' or m.startswith('mcp.') "
+        "or m.startswith('fl_studio_mcp.tools') "
+        "or m in ('numpy', 'scipy', 'soundfile', 'librosa', 'sounddevice')]; "
+        "print(bad)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=True).stdout
+    assert out.strip() == "[]"
+
+    # Invalid port / wait / missing track return exit code 2 cleanly (no unhandled OverflowError or FileNotFoundError).
+    assert cli.main(["jam", "--folder", str(tmp_path), "--port", "-1"]) == 2
+    assert "port must be 0..65535" in capsys.readouterr().err
+    assert cli.main(["jam", "--folder", str(tmp_path), "--port", "70000"]) == 2
+    assert "port must be 0..65535" in capsys.readouterr().err
+    assert cli.main(["jam", "--folder", str(tmp_path), "--wait", "-1"]) == 2
+    assert "--wait" in capsys.readouterr().err
+    assert cli.main(["jam", "--folder", str(tmp_path), "--wait", "nan"]) == 2
+    assert "--wait" in capsys.readouterr().err
+    assert cli.main(["jam", "Nonexistent", "--folder", str(tmp_path), "--wait", "0"]) == 2
+    assert "no track" in capsys.readouterr().err
+
+    # Traversal track name must not match an unrelated Untitled track.
+    untitled = tmp_path / "Untitled"
+    untitled.mkdir()
+    (untitled / "Untitled.json").write_text(json.dumps({"title": "Untitled", "sections": []}), encoding="utf-8")
+    assert cli.main(["jam", "..", "--folder", str(tmp_path), "--wait", "0"]) == 2
+    assert "no track" in capsys.readouterr().err

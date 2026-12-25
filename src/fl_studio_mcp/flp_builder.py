@@ -881,6 +881,8 @@ def _db_to_channel_volume(db: float) -> float:
     """Channel rack volume (1.0 = FL's default 100%, 1.28 = the top) that is `db` away from 1.0."""
     if db <= -120.0:
         return 0.0
+    if db >= 6.0:
+        return 1.28
     volume = math.log1p((10.0 ** (db / 20.0)) * math.expm1(_CHANNEL_CURVE)) / _CHANNEL_CURVE
     return max(0.0, min(1.28, volume))
 
@@ -888,6 +890,8 @@ def _db_to_channel_volume(db: float) -> float:
 def _db_to_fader_pos(db: float) -> float:
     if db <= -120.0:
         return 0.0
+    if db >= 6.0:
+        return 1.0
     pos = math.log(1.0 + (10.0 ** (db / 20.0)) * _FADER_UNITY_DENOM) / _FADER_CURVE
     return max(0.0, min(1.0, pos))
 
@@ -1616,7 +1620,16 @@ def _resolve_mixer_chains(
         elif isinstance(value, list) or (isinstance(value, dict) and "effects" in value):
             from . import fx_states  # lazy
 
-            graft = fx_states.build_chain(track, value if isinstance(value, list) else value["effects"])
+            if isinstance(value, dict):
+                extra = set(value) - {"effects"}
+                if extra:
+                    raise ValueError(
+                        f"mixer_chains[{key!r}] with 'effects' does not accept extra key(s): {sorted(extra)}"
+                    )
+                effects_list = value["effects"]
+            else:
+                effects_list = value
+            graft = fx_states.build_chain(track, effects_list)
         elif isinstance(value, dict) and value.get("patch_id") is not None:
             raw_pid = value["patch_id"]
             if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:

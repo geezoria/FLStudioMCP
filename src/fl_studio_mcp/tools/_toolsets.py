@@ -2102,15 +2102,19 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             ),
         }
 
-    search_index_cache: dict[int, _SearchIndex] = {}
+    search_index_cache: dict[tuple[int, frozenset[str]], _SearchIndex] = {}
 
     def _get_search_index(left_out: set[str]) -> _SearchIndex:
         # Without the extensions nobody asked for, so they don't weigh on the other results.
-        docs = {name: spec for name, spec in catalog.items() if spec.group not in left_out}
-        if len(docs) not in search_index_cache:
-            search_index_cache.clear()
-            search_index_cache[len(docs)] = _SearchIndex(docs)
-        return search_index_cache[len(docs)]
+        key = (len(catalog), frozenset(left_out))
+        cached = search_index_cache.get(key)
+        if cached is None:
+            if len(search_index_cache) >= 4:
+                search_index_cache.clear()
+            docs = {name: spec for name, spec in catalog.items() if spec.group not in left_out}
+            cached = _SearchIndex(docs)
+            search_index_cache[key] = cached
+        return cached
 
     def search_tools(
         query: str = "",
@@ -2352,7 +2356,11 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     active_routers=lambda: compact_routers,
                 )
 
-        guides = [module.GUIDE for name, _, module in EXTENSIONS if any(catalog[t].group == name for t in added if t in catalog)]
+        guides = [
+            module.GUIDE
+            for name, _, module in EXTENSIONS
+            if any(catalog[t].group == name for t in added if t in catalog and t in enabled_set)
+        ]
         return {
             "ok": True,
             "added": added,

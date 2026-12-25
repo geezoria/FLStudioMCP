@@ -244,3 +244,56 @@ def test_a_track_nobody_composed_can_be_rewritten_too():
     made = edit.rewrite(plain, {"reroll": {"sub": 3}}, layers=["sub"])
     assert played(made, "drums", "Drop") == played(plain, "drums", "Drop") and played(made, "sub", "Drop") != played(plain, "sub", "Drop")
     assert plain == kept
+
+
+def test_midi_range_stays_valid_when_moving_extreme_notes():
+    moved = theme.moved({"key": "E minor", "melody": "C-1 - G9 -"}, "A minor")
+    parsed = theme.read(moved)
+    assert all(0 <= n.midi <= 127 for n in parsed.melody.notes)
+    moved_down = theme.moved({"key": "E minor", "melody": "C-1 - G9 -"}, "B minor")
+    parsed_down = theme.read(moved_down)
+    assert all(0 <= n.midi <= 127 for n in parsed_down.melody.notes)
+    assert theme.in_lead(theme.Line(1, ())) == theme.Line(1, ())
+    assert theme.in_bass(theme.Line(1, ())) == theme.Line(1, ())
+    with pytest.raises(ValueError, match="midi"):
+        theme.of_take({"kind": "melody", "bars": 1, "key": "E minor", "notes": [{"step": 0, "length": 4, "midi": 140}]})
+
+
+def test_thirty_two_chords_without_melody_span_two_pages():
+    t = theme.read({"key": "E minor", "chords": " ".join(["Em", "C"] * 16)})
+    assert t.pages == 2
+    pages = theme.pages(t)
+    assert len(pages) == 2 and all(len(page) == 16 for page in pages)
+
+
+def test_speaking_finds_notes_when_bar_zero_is_silent():
+    line = theme.read_line(". | . | E5 - - - | G5 - - -", "melody")
+    a, b = theme.riffs(line, 28)
+    assert a.strip(". ") and b.strip(". ")
+
+
+@pytest.mark.parametrize("raw", [
+    {"drums": {"kick": 1234}},
+    {"melody": MELODY, "sound": 42},
+    {"growl": {"file": ""}},
+    {"growl": {"file": "a.wav", "step": True}},
+    {"growl": {"file": "a.wav", "length_s": 0}},
+    {"voice": {"file": "", "bars": 4, "lines": [{"at": 0, "length": 4, "warp": [[0, 0], [4, 1]]}]}},
+    {"voice": {"file": "a.wav", "bars": True, "lines": [{"at": 0, "length": 4, "warp": [[0, 0], [4, 1]]}]}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": "not a list"}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": [{"at": 0, "length": True, "warp": [[0, 0], [4, 1]]}]}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": [{"at": 0, "length": 4, "warp": [[0, 0.0], [float("nan"), 1.0]]}]}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": [{"at": 0, "length": 4, "warp": [[1, 0.0], [4, 1.0]]}]}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": [{"at": 62, "length": 40, "warp": [[0, 0.0], [40, 1.0]]}]}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": [
+        {"at": 0, "length": 12, "warp": [[0, 0.0], [12, 1.0]]},
+        {"at": 0, "length": 8, "warp": [[0, 1.0], [8, 2.0]]},
+    ]}},
+    {"voice": {"file": "a.wav", "bars": 4, "chops": [{"length": 2, "warp": [[0, 0.0], [2, 0.2]]}]}},
+    {"voice": {"file": "a.wav", "bars": 4, "chops": [{"length": 2, "warp": [[0, 0.0], [2, 0.2]], "midi": 200}]}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": [{"at": 0, "length": 4, "warp": [[0, 0], [4, 1]]}], "semitones": 20}},
+    {"voice": {"file": "a.wav", "bars": 4, "lines": [{"at": 0, "length": 4, "warp": [[0, 0], [4, 1]]}], "tune": 2.0}},
+])
+def test_model_supplied_bad_theme_values_are_rejected(raw):
+    with pytest.raises(ValueError):
+        theme.read(raw)

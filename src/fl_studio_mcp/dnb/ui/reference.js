@@ -2,7 +2,7 @@
 
 import { h, main, plain, quiet, sentence, tell } from "/lib.js";
 import { bring, pickSong } from "/desk.js";
-import { act, attempt, jam, on } from "/store.js";
+import { act, attempt, jam, on, working } from "/store.js";
 
 const box = document.getElementById("reference");
 let drawn = "";
@@ -23,12 +23,12 @@ function hearFrom(part) {
 /** The versions that led to this one. What was taken over in another branch isn't in it. */
 function ancestry() {
   const { versions, at } = jam.state, found = new Set();
-  for (let one = versions.find((each) => each.id === at); one; one = versions.find((each) => each.id === one.after)) found.add(one.id);
+  for (let one = versions.find((each) => each.id === at); one && !found.has(one.id); one = versions.find((each) => each.id === one.after)) found.add(one.id);
   return found;
 }
 
 function draw() {
-  if (!jam.map || !jam.state) return;
+  if (!jam.map || !jam.state) { drawn = ""; return; }
   const one = jam.state.reference, heard = jam.trying?.reference ? jam.plays : null;
   const is = JSON.stringify([jam.track, jam.state.at, one, heard]);
   if (is === drawn) return;
@@ -66,7 +66,7 @@ function piece(part, heard) {
 function differences(advice, busy) {
   if (!advice.length) return h("p", {}, "Nothing stands out: levels, drums and space are close to it.");
   const line = ancestry(), done = (item) => line.has(item.taken), open = advice.filter((item) => item.can && !done(item));
-  const follow = (said) => () => tell(() => act("follow", said));
+  const follow = (said) => () => tell(() => working(() => act("follow", said)));
   return [
     h("ul", { className: "advice" }, advice.map((item, i) => h("li", { className: done(item) ? "done" : "" },
       h("div", {}, h("b", {}, sentence(item.do)), h("p", { className: "hint" }, sentence(item.why))),

@@ -54,11 +54,13 @@ DRUMS = {"kick": ("kick",), "snare": ("snare",), "hats": ("tops", "perc")}
 LEAST = 0.12  # A smaller step isn't worth a word.
 
 
-def described(spec: Mapping[str, Any], name: str) -> dict[str, Any]:
+def described(spec: Mapping[str, Any], name: str, _seen: frozenset[str] = frozenset()) -> dict[str, Any]:
     """A sound with everything it takes from the one it is based on, `voice` filled in."""
+    if name in _seen:
+        raise ValueError(f"sounds.{name}.base forms a cycle")
     raw = dict((spec.get("sounds") or {}).get(name) or {})
     base = raw.pop("base", None)
-    out = merge(described(spec, base), raw) if base else raw
+    out = merge(described(spec, base, _seen | {name}), raw) if base else raw
     if not any(source in out for source in ("voice", "sample", "instrument", "layers")) and name in VOICE_BUS:
         out["voice"] = name
     return out
@@ -84,7 +86,7 @@ def _limits(sound: Mapping[str, Any], param: str) -> tuple[float, float]:
     from .voices import VOICES
 
     limits = (VOICES[sound["voice"]].params if sound.get("voice") else SHAPE)[param]
-    return float(limits.lo or 0.0), float(limits.hi or 0.0)
+    return (0.0 if limits.lo is None else float(limits.lo)), (0.0 if limits.hi is None else float(limits.hi))
 
 
 def _place(value: float, control: _Control) -> float:
@@ -97,7 +99,9 @@ def _place(value: float, control: _Control) -> float:
 def _at(place: float, control: _Control) -> float:
     param, lo, hi = control
     share = (place + 1.0) / 2.0
-    return lo * (hi / lo) ** share if param.endswith(_BY_RATIO) else lo + (hi - lo) * share
+    if param.endswith(_BY_RATIO):
+        return lo * math.exp(max(-700.0, min(700.0, share * math.log(hi / lo))))
+    return lo + (hi - lo) * share
 
 
 def positions(spec: Mapping[str, Any], names: Iterable[str], *, pitched: bool = True) -> dict[str, float]:
@@ -127,15 +131,19 @@ def moved(spec: Mapping[str, Any], names: Iterable[str], steps: Mapping[str, flo
     """The track with its sounds moved along the axes, by 1 from the usual to the far end. An axis a sound hasn't is ignored."""
     if unknown := sorted(set(steps) - set(AXES)):
         raise ValueError(f"there is no {unknown[0]!r}; a sound can be {', '.join(f'{axis} ({less} / {more})' for axis, (less, more) in AXES.items())}")
+    for axis, amount in steps.items():
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount):
+            raise ValueError(f"{axis} step must be a finite number, got {amount!r}")
     out = copy.deepcopy(dict(spec))
     sounds = out.setdefault("sounds", {})
-    chosen = set(names)
+    chosen = list(dict.fromkeys(names))
+    chosen_set = set(chosen)
     after: dict[str, dict[str, Any]] = {}
 
     def new(name: str) -> dict[str, Any]:
         if name not in after:
             sound = described(spec, name)
-            if name in chosen:
+            if name in chosen_set:
                 wanted: dict[str, float] = {}
                 for axis, controls in _axes(sound, pitched=pitched).items():
                     for control in controls if steps.get(axis) else ():

@@ -34,13 +34,13 @@ def preview(song: Song, folder: str | Path, *, part: Song | None = None) -> dict
     `part` is the same song with fewer sections: only that is mixed, with the sounds of the whole
     song, so a later build finds them finished.
     """
-    name = folder_name(song.title)
-    home = Path(folder).expanduser().resolve() / name
-    kit = build_kit(song, home / "kit")
     heard = part or song
     used = set(heard.used_sounds())
     if not used:
         raise ValueError("nothing plays: no section uses a pattern with notes")
+    name = folder_name(song.title)
+    home = Path(folder).expanduser().resolve() / name
+    kit = build_kit(song, home / "kit")
     mix = mixdown(heard, [item for item in kit if item.sound.name in used])
     path = home / f"{name} preview.wav"
     _write_wav(path, np.clip(mix.audio, -1.0, 1.0), SR, True)
@@ -53,15 +53,21 @@ def preview(song: Song, folder: str | Path, *, part: Song | None = None) -> dict
     }
 
 
-def _parts_of_drops(song: Song) -> dict[str, str]:
-    """Sections that could be a drop: with a snare and a sub under them most of the time, or, as a `stomp`, without the sub."""
+def _section_kinds(song: Song) -> list[str | None]:
+    """Per-section drop candidate (`'drop'`, `'stomp'`, or `None`), indexed by section position."""
     beats = {bus: {hit.step // STEPS for layer in ("drums", "sub") for hit in song.hits(layer) if song.sounds[hit.sound].bus == bus}
              for bus in ("snare", "sub")}
 
     def most(section: Section, bars: set[int]) -> bool:
         return sum(bar in bars for bar in range(section.start, section.start + section.bars)) >= 0.6 * section.bars
 
-    return {s.name: "drop" if most(s, beats["snare"] & beats["sub"]) else "stomp" for s in song.sections if most(s, beats["snare"])}
+    return [("drop" if most(s, beats["snare"] & beats["sub"]) else "stomp") if most(s, beats["snare"]) else None
+            for s in song.sections]
+
+
+def _parts_of_drops(song: Song) -> dict[str, str]:
+    """Sections that could be a drop: with a snare and a sub under them most of the time, or, as a `stomp`, without the sub."""
+    return {s.name: kind for s, kind in zip(song.sections, _section_kinds(song), strict=True) if kind is not None}
 
 
 def measure(song: Song, audio: Any, path: Path) -> dict[str, Any]:
@@ -71,24 +77,28 @@ def measure(song: Song, audio: Any, path: Path) -> dict[str, Any]:
     whole = loudness.measure(str(path))
     power = ear_power(audio)
     struck = {bus: _strikes(song, power, bus) for bus in ("kick", "snare")}
-    parts = _parts_of_drops(song)
+    kinds = _section_kinds(song)
     rows = []
     for section in song.sections:
         start, stop = section.start * song.bar_s, (section.start + section.bars) * song.bar_s
-        inside = slice(round(start * SR), round(stop * SR))
+        inside = slice(min(len(audio), round(start * SR)), min(len(audio), round(stop * SR)))
         bands, rms, side = balance(audio, start, stop)
-        lufs = float(to_db(power[inside].mean() ** 0.5)) - 0.691
+        p_slice, a_slice = power[inside], audio[inside]
+        lufs = float(to_db(p_slice.mean() ** 0.5)) - 0.691 if len(p_slice) else -180.7
+        peak_db = float(to_db(np.abs(a_slice).max())) if len(a_slice) else -180.0
         rows.append({
             "name": section.name, "from_bar": section.start + 1, "bars": section.bars, "kind": "other",
             "lufs": round(lufs, 1), **{name: round(value - lufs, 1) for name, value in _punch(struck, start, stop).items()},
-            "crest_db": round(float(to_db(np.abs(audio[inside]).max())) - rms, 1), "side_db": round(side, 1),
+            "crest_db": round(peak_db - rms, 1), "side_db": round(side, 1),
             "gaps_db": round(float(np.median(beat_gaps(audio, start + np.arange(section.bars * 4) * song.bar_s / 4, song.bar_s / 4))), 1),
             "bands_db": {band: round(level - rms, 1) for band, level in bands.items()}})
     # A stripped-back intro can have drums and sub too, but a drop is as loud as the track gets.
-    top = max((row["lufs"] for row in rows if parts.get(row["name"]) == "drop"), default=0.0)
-    for row in rows:
-        if row["name"] in parts and row["lufs"] >= top - _DROP_RANGE_LU:
-            row["kind"] = parts[row["name"]]
+    top = max((row["lufs"] for row, kind in zip(rows, kinds, strict=True) if kind == "drop"), default=None)
+    if top is None:
+        top = max((row["lufs"] for row, kind in zip(rows, kinds, strict=True) if kind is not None), default=0.0)
+    for row, kind in zip(rows, kinds, strict=True):
+        if kind is not None and row["lufs"] >= top - _DROP_RANGE_LU:
+            row["kind"] = kind
     words, changes = _remarks(song, audio, rows)
     return {
         "loudness": {k: round(whole[k], 1) for k in ("integrated_lufs", "lra_lu", "true_peak_dbtp") if whole.get(k) is not None},
@@ -127,10 +137,12 @@ def _remarks(song: Song, audio: Any, rows: Sequence[Mapping[str, Any]]) -> tuple
             off.append(max(0.0, level - high) + min(0.0, level - low))
         most = max(off, key=abs)
         if abs(most) >= 0.5:
-            to = round(song.mix.get(bus, 0.0) + step_against(most, 1.0), 1)
-            changes.setdefault("mix", {})[bus] = to
-            words.append(f"mix.{bus} to {to:g}: in the drops the {' and '.join(bands)} is {abs(most):.1f} dB "
-                         f"{'above' if most > 0 else 'below'} what loud drum & bass usually has")
+            now = song.mix.get(bus, 0.0)
+            to = round(max(-60.0, min(12.0, now + step_against(most, 1.0))), 1)
+            if to != round(now, 1):
+                changes.setdefault("mix", {})[bus] = to
+                words.append(f"mix.{bus} to {to:g}: in the drops the {' and '.join(bands)} is {abs(most):.1f} dB "
+                             f"{'above' if most > 0 else 'below'} what loud drum & bass usually has")
     for row in rows:
         if row["kind"] in ("drop", "stomp") and row["gaps_db"] < _LEAST_GAPS_DB:
             words.append(f"section {row['name']!r}: the mids fall only {row['gaps_db']:.0f} dB between the hits, 16 to 25 is usual in a finished drop. "
@@ -146,18 +158,22 @@ def _remarks(song: Song, audio: Any, rows: Sequence[Mapping[str, Any]]) -> tuple
         changes.setdefault("mix", {})["drums"] = to = min(_MOST_DRUMS_DB, now + 3.0)
         words.append(f"mix.drums to {to:g}: the snares are only {snare:.1f} LU louder than the drop around them, 4 to 5 is usual")
     if crest < _LEAST_CREST_DB and snare < _LEAST_PUNCH_LU + 0.8:
-        drive = round(song.master["drive_db"] - (_GOOD_CREST_DB - crest), 1)
-        changes["master"] = {"drive_db": drive}
-        words.append(f"master.drive_db to {drive:g}: the drops are pressed flat, their drums lose punch")
+        now_drive = song.master["drive_db"]
+        drive = round(max(-24.0, min(24.0, now_drive - (_GOOD_CREST_DB - crest))), 1)
+        if drive != round(now_drive, 1):
+            changes["master"] = {"drive_db": drive}
+            words.append(f"master.drive_db to {drive:g}: the drops are pressed flat, their drums lose punch")
     for before, row in zip(rows, rows[1:], strict=False):
         lift = row["lufs"] - before["lufs"]
         if row["kind"] == "drop" and before["kind"] == "other" and lift < _LEAST_LIFT_LU:
             words.append(f"section {row['name']!r} is only {lift:.1f} LU louder than {before['name']!r} before it; "
                          "pull that one down with `level` or a `filter` so that the drop hits")
-    size = round(song.bar_s * SR)
     for section in song.sections:
-        quiet = [bar - section.start + 1 for bar in range(section.start, section.start + section.bars)
-                 if to_db((audio[bar * size:(bar + 1) * size] ** 2).mean() ** 0.5) < _SILENT_DB]
+        quiet = []
+        for bar in range(section.start, section.start + section.bars):
+            chunk = audio[round(bar * song.bar_s * SR):round((bar + 1) * song.bar_s * SR)]
+            if not len(chunk) or to_db((chunk ** 2).mean() ** 0.5) < _SILENT_DB:
+                quiet.append(bar - section.start + 1)
         if quiet:
             words.append(f"section {section.name!r} is silent in its bar{'s' if len(quiet) > 1 else ''} {', '.join(map(str, quiet))}")
     return words, changes

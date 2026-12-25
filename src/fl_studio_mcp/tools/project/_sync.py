@@ -86,10 +86,9 @@ def register(tools: Any) -> None:
             has_unsaved: bool | None = None
             try:
                 client = _pkg().get_client()
-                if callable(getattr(client, "is_connected", None)) and client.is_connected():
-                    changed_resp = client.call("project.changedFlag")
-                    if isinstance(changed_resp, dict) and isinstance(changed_resp.get("changed"), bool):
-                        has_unsaved = changed_resp["changed"]
+                changed_resp = client.call("project.changedFlag")
+                if isinstance(changed_resp, dict) and isinstance(changed_resp.get("changed"), bool):
+                    has_unsaved = changed_resp["changed"]
             except Exception:  # noqa: BLE001 - best-effort live dirty probe
                 has_unsaved = None
 

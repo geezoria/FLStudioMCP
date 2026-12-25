@@ -225,6 +225,56 @@ def test_a_rebuild_renders_only_what_changed_and_keeps_an_edited_project(tmp_pat
 def test_a_song_without_notes_is_refused(tmp_path):
     with pytest.raises(ValueError, match="nothing plays"):
         project.build(load(track(sections=[{"name": "Empty", "bars": 4}])), tmp_path)
+    assert not (tmp_path / "Test Track").exists()
+
+
+def test_failed_build_restores_edited_project(tmp_path, monkeypatch):
+    first = project.build(load(track()), tmp_path)
+    flp = project.Path(first["flp_path"])
+    edited_bytes = flp.read_bytes() + b"user edit"
+    flp.write_bytes(edited_bytes)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("simulated build failure")
+
+    monkeypatch.setattr(flp_builder, "build_flp", boom)
+    with pytest.raises(RuntimeError, match="simulated build failure"):
+        project.build(load(track(mix={"growl": -2})), tmp_path)
+    assert flp.read_bytes() == edited_bytes
+    assert not flp.with_name("Test Track (edited).flp").exists()
+
+
+def test_bar_crossing_duck_returns_fader_to_unity_for_breakdown_and_end():
+    spec = track(
+        duck={"snare": 1.0},
+        patterns={"drums": {"fill": {"snare": "." * 15 + "x"}}, "sub": {"a": "F1 - - -"}, "music": {"p": "pad - - -"}},
+        sections=[{"name": "Drop", "bars": 1, "drums": "fill", "sub": "a"},
+                  {"name": "Break", "bars": 2, "music": "p"}],
+    )
+    ducks = dict((bar, pts) for pts, bar in project._duck_clips(load(spec), unity=0.8))
+    # Bar 0 ends at 0.0 during the snare hold, so Bar 1 MUST get a release clip back to unity.
+    assert 1 in ducks
+    assert volume_at(ducks[1], 0.0) == 0.0 and volume_at(ducks[1], 1.0) == pytest.approx(0.8)
+    assert volume_at(ducks[1], 16.0) == pytest.approx(0.8)
+    # On the last bar of the song, the fader must also end at unity instead of staying muted.
+    end_spec = track(duck={"snare": 1.5}, patterns={"drums": {"fill": {"snare": "." * 15 + "x"}}, "sub": {"a": "F1 - - -"}},
+                     sections=[{"name": "Drop", "bars": 1, "drums": "fill", "sub": "a"}])
+    last_pts = project._duck_clips(load(end_spec), unity=0.8)[-1][0]
+    assert last_pts[-1] == (1.0, 0.8)
+
+
+def test_odd_length_sections_with_multibar_patterns_and_sweeps_build(tmp_path):
+    spec = track(
+        patterns={"drums": {"a": {"kick": "x.........x.....", "snare": "....x.......x..."}},
+                  "sub": {"a": "F1 - | G1 -"}},
+        sections=[{"name": "Intro", "bars": 1, "drums": "a", "filter": {"drums": [300, 12000]}},
+                  {"name": "OddDrop", "bars": 5, "drums": "a", "sub": "a", "level": {"sub": [-6, 0]}},
+                  {"name": "Outro", "bars": 3, "drums": "a"}],
+    )
+    res = project.build(load(spec), tmp_path)
+    info = flp_parser.inspect_flp(res["flp_path"])
+    assert res["bars"] == 9 and info["warnings"] == []
+    assert [m["position_ticks"] // BAR for m in info["arrangements"][0]["markers"]] == [0, 1, 6]
 
 
 def test_own_samples_are_used_in_place(tmp_path):

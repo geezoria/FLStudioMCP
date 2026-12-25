@@ -27,7 +27,7 @@ label > * { color: var(--text); font-size: 13px; }
 .hint { color: var(--muted); }
 .bad { color: var(--bad); }
 .tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.choice { display: inline-flex; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel2); overflow: hidden; }
+.choice { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel2); overflow: hidden; }
 .choice button { border: 0; border-radius: 0; background: none; color: var(--muted); }
 .choice button[aria-pressed=true] { background: #3a3f47; color: var(--text); }
 .choice button:focus-visible { outline-offset: -2px; }
@@ -56,6 +56,7 @@ aside { grid-area: side; display: grid; grid-template-rows: auto minmax(0, 1fr);
 .head b { font-weight: 600; }
 .head.drop { background: #33291b; }
 .head.on { background: #4a525d; }
+.head.on small { color: var(--text); }
 .row { background: none; text-align: left; padding: 0 6px; display: flex; justify-content: space-between; align-items: center; color: var(--c); position: sticky; left: 0; background: var(--bg); z-index: 1; }
 .corner { position: sticky; left: 0; background: var(--bg); z-index: 1; }
 .cell { position: relative; background: #181b1f; min-height: 0; color: var(--c); }

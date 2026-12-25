@@ -266,3 +266,24 @@ def test_searches_lead_to_the_dnb_tools():
                         ("listen to a drum and bass track without fl studio", "dnb_preview"),
                         ("finish my dnb track, master and stems", "dnb_release")):
         assert tool in found[query], query
+
+
+def test_tool_input_hardening_and_unnamed_sections(tmp_path):
+    wav = tmp_path / "ref.wav"
+    wav.write_bytes(b"RIFF")
+    unnamed = SPEC | {"sections": [{"bars": 1, "drums": "a", "sub": "a"}]}
+    bad_bpm, bad_start, bad_name, empty_sec, named_ok, null_words = call(
+        ("dnb_analyze", {"path": str(wav), "bpm": 0}),
+        ("dnb_compare", {"render_path": str(wav), "reference_path": str(wav), "first_bar_s": -1}),
+        ("dnb_sound", {"sound": {"voice": "kick"}, "name": "con", "output_dir": str(tmp_path)}),
+        ("dnb_preview", {"spec": unnamed, "sections": [""], "output_dir": str(tmp_path)}),
+        ("dnb_preview", {"spec": unnamed, "sections": ["Section 1"], "output_dir": str(tmp_path)}),
+        ("dnb_build", {"idea": {"style": "jump_up", "seed": 1, "form": "drop", "words": None},
+                       "output_dir": str(tmp_path / "nullwords"), "open_in_fl": False}),
+    )
+    assert "60..240" in bad_bpm
+    assert "non-negative" in bad_start
+    assert "reserved Windows" in bad_name
+    assert "no section ''" in empty_sec
+    assert named_ok["ok"] and [s["name"] for s in named_ok["sections"]] == ["Section 1"]
+    assert null_words["ok"] and Path(null_words["flp_path"]).is_file()

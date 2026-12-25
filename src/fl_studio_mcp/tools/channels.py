@@ -86,20 +86,38 @@ def register(tools: ToolRegistrar) -> None:
 
         def adjust(action: str, **params: Any) -> bool:
             try:
-                client.call(action, index=index, **params)
+                reply = client.call(action, index=index, **params)
             except Exception as exc:  # noqa: BLE001 - reported to the caller as a warning
                 warnings.append(f"{action} failed: {exc}")
                 return False
+            if isinstance(reply, dict) and reply.get("ok") is False:
+                warnings.append(f"{action} failed: {reply.get('error') or 'ok=False'}")
+                return False
             return True
 
-        if name and name != result["name"] and adjust("channels.setName", name=name):
-            result["name"] = name
-            undo_steps += 1
-        result["mixer_track"] = 0
-        if mixer_track and adjust("channels.routeToMixer", mixer_track=mixer_track):
-            result["mixer_track"] = mixer_track
-            undo_steps += 1
-        adjust("channels.select")
+        current_track = result.get("mixer_track", 0)
+        result["mixer_track"] = current_track
+        blocked = bool(result.get("still_loading") or result.get("open_dialogs"))
+        if blocked:
+            skipped: list[str] = []
+            if name is not None:
+                skipped.append(f"renaming to {name!r}")
+            if mixer_track is not None:
+                skipped.append(f"routing to mixer track {mixer_track}")
+            if skipped:
+                warnings.append(
+                    f"Skipped {' and '.join(skipped)} because FL Studio was not ready for follow-up edits."
+                )
+        else:
+            if name and name != result["name"] and adjust("channels.setName", name=name):
+                result["name"] = name
+                undo_steps += 1
+            if mixer_track is not None and mixer_track != current_track and adjust(
+                "channels.routeToMixer", mixer_track=mixer_track
+            ):
+                result["mixer_track"] = mixer_track
+                undo_steps += 1
+            adjust("channels.select")
         if result.get("still_loading"):
             warnings.append("FL Studio was still loading the plugin, so the channel's name can still change. "
                             "Check channel_all.")

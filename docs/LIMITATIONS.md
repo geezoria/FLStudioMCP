@@ -325,9 +325,10 @@ Older FL versions that call `OnIdle` answer without it, at FL's idle rate.
 
 ### Modal dialogs
 Some FL functions open a modal dialog (arming Record asks what to record, and
-`pattern_clear` has been seen to ask for confirmation). While it is open FL's UI
-thread, and with it the bridge, waits. Calls time out until the user answers it
-in FL.
+`pattern_clear` has been seen to ask for confirmation). While one is open
+`general.safeToEdit()` is 0, so the bridge holds commands back instead of
+running them against a busy UI thread; calls that wait too long fail with
+`not run, because …` naming the open dialog until the user answers it in FL.
 
 ### Automation recording follows FL's recording filter
 The `automation_record_*` tools arm Record and play the song, then send the

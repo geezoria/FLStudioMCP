@@ -15,14 +15,22 @@ def _keep_platform_off_wmi() -> None:
     """
     if _sys.platform != "win32" or not (3, 12) <= _sys.version_info[:3] < (3, 13, 4):
         return
-    if "platform" not in _sys.modules:
-        _sys.modules.setdefault("_wmi", None)  # type: ignore[arg-type]  # `import _wmi` now raises ImportError
-        return
 
     def _wmi_query(*_keys: object) -> None:
         raise OSError("not supported")
 
-    _sys.modules["platform"]._wmi_query = _wmi_query  # type: ignore[attr-defined]
+    if "platform" in _sys.modules:
+        plat = _sys.modules["platform"]
+        if plat is not None:
+            plat._wmi_query = _wmi_query  # type: ignore[attr-defined]
+        return
+    if "_wmi" not in _sys.modules:
+        _sys.modules["_wmi"] = None  # type: ignore[arg-type]  # `import _wmi` now raises ImportError
+        return
+    if _sys.modules["_wmi"] is not None:
+        import platform as _platform
+
+        _platform._wmi_query = _wmi_query  # type: ignore[attr-defined]
 
 
 _keep_platform_off_wmi()

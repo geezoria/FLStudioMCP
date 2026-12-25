@@ -448,8 +448,11 @@ def _poll_command():
             _waiting_id = request_id  # tells the server that the command hasn't run
             _write_heartbeat(force=True)
         return
+    was_waiting = _waiting_id is not None
     _waiting_id = None
     _last_id = request_id  # Record before dispatch, even if writing the response fails.
+    if was_waiting:
+        _write_heartbeat(force=True)
     start = time.monotonic()
     if request.get("protocol") != PROTOCOL:
         response = {"ok": False, "error": "expected protocol 2"}
@@ -3197,13 +3200,18 @@ def h_project_load_status(_):
     """Whether FL is still loading, what tells a finished load, and the last OnProjectLoad.
 
     Runs while FL loads (_SAFE_WHILE_BUSY), so it must not read a channel or a plugin."""
+    changed_info = _safe(h_project_changed_flag, {})
+    undo_count = _safe(general.getUndoHistoryCount) if hasattr(general, "getUndoHistoryCount") else None
+    undo_pos = _safe(general.getUndoHistoryPos) if hasattr(general, "getUndoHistoryPos") else None
+    undo_last = _safe(general.getUndoHistoryLast) if hasattr(general, "getUndoHistoryLast") else None
+    channel_count = _safe(channels.channelCount, True) if hasattr(channels, "channelCount") else None
     return {
         "ok": True,
         "last_project_load": _LAST_PROJECT_LOAD,
         "busy": _fl_is_busy(),
-        "changed": h_project_changed_flag({}).get("changed"),
-        "undo": [general.getUndoHistoryCount(), general.getUndoHistoryPos(), general.getUndoHistoryLast()],
-        "channel_count": channels.channelCount(True),
+        "changed": changed_info.get("changed") if isinstance(changed_info, dict) else None,
+        "undo": [undo_count, undo_pos, undo_last],
+        "channel_count": channel_count,
     }
 
 

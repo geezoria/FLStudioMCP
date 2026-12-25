@@ -74,7 +74,11 @@ def fade(x: Any, in_ms: float = 0.0, out_ms: float = 0.0) -> Any:
 
 
 def stereo(x: Any) -> Any:
-    return np.stack([x, x], axis=1) if x.ndim == 1 else x
+    if x.ndim == 1:
+        return np.stack([x, x], axis=1)
+    if x.ndim == 2 and x.shape[1] == 1:
+        return np.repeat(x, 2, axis=1)
+    return x[:, :2] if x.ndim == 2 and x.shape[1] > 2 else x
 
 
 def width(x: Any, amount: float) -> Any:
@@ -118,17 +122,28 @@ def read_audio(path: Any, start_s: float = 0.0, length_s: float | None = None) -
 
     from ..sample_library import _extract_embedded_ogg
 
+    if isinstance(start_s, bool) or not isinstance(start_s, (int, float)) or not math.isfinite(start_s):
+        raise ValueError(f"start_s must be a finite number, got {start_s!r}")
+    if length_s is not None and (
+        isinstance(length_s, bool) or not isinstance(length_s, (int, float)) or not math.isfinite(length_s) or length_s <= 0.0
+    ):
+        raise ValueError(f"length_s must be a positive finite number, got {length_s!r}")
     # FL Studio's library keeps Ogg Vorbis inside .wav files, which libsndfile doesn't open.
     packed = _extract_embedded_ogg(Path(path)) if str(path).lower().endswith(".wav") else None
     try:
         with sf.SoundFile(io.BytesIO(packed) if packed else str(path)) as src:
-            src.seek(min(src.frames, max(0, round(start_s * src.samplerate))))
-            x = src.read(-1 if length_s is None else round(length_s * src.samplerate), always_2d=True)
             rate = src.samplerate
-    except (OSError, sf.LibsndfileError) as exc:
+            if rate <= 0:
+                raise ValueError(f"cannot read audio from {path}: invalid sample rate {rate}")
+            src.seek(min(src.frames, max(0, round(start_s * rate))))
+            want = -1 if length_s is None else max(1, round(length_s * rate))
+            x = src.read(want, always_2d=True)
+    except (OSError, sf.SoundFileError) as exc:
         raise ValueError(f"cannot read audio from {path}: {exc} (WAV, FLAC, OGG and MP3 work)") from exc
-    if not len(x) or not np.all(np.isfinite(x)):
+    if not len(x) or x.shape[1] == 0:
         raise ValueError(f"{path} has no usable audio at {start_s:g} s")
+    if not np.all(np.isfinite(x)):
+        raise ValueError(f"{path} has non-finite audio at {start_s:g} s")
     x = x[:, [0, 0]] if x.shape[1] == 1 else x[:, :2]
     if rate != SR:
         factor = math.gcd(rate, SR)
@@ -140,20 +155,28 @@ def read_audio(path: Any, start_s: float = 0.0, length_s: float | None = None) -
 
 
 def low_cut(x: Any, hz: float, order: int = 2) -> Any:
+    if hz <= 0.0:
+        return x
+    if hz >= SR * 0.495:
+        return np.zeros_like(x)
     return signal.sosfilt(signal.butter(order, hz, "hp", fs=SR, output="sos"), x, axis=0)
 
 
 def high_cut(x: Any, hz: float, order: int = 2) -> Any:
     if hz >= SR * 0.49:
         return x
+    if hz <= 0.0:
+        return np.zeros_like(x)
     return signal.sosfilt(signal.butter(order, hz, "lp", fs=SR, output="sos"), x, axis=0)
 
 
 def bell(x: Any, hz: float, gain_db: float, q: float = 1.0) -> Any:
     """Peaking EQ band."""
+    if gain_db == 0.0 or hz <= 0.0 or hz >= SR * 0.495:
+        return x
     a = 10.0 ** (gain_db / 40.0)
     w = 2.0 * math.pi * hz / SR
-    alpha = math.sin(w) / (2.0 * q)
+    alpha = math.sin(w) / (2.0 * max(float(q), 1e-3))
     b = [1.0 + alpha * a, -2.0 * math.cos(w), 1.0 - alpha * a]
     d = [1.0 + alpha / a, -2.0 * math.cos(w), 1.0 - alpha / a]
     return signal.lfilter(np.array(b) / d[0], np.array(d) / d[0], x, axis=0)
@@ -161,12 +184,16 @@ def bell(x: Any, hz: float, gain_db: float, q: float = 1.0) -> Any:
 
 def moving(x: Any, kind: str, hz: Sequence[float], q: float) -> Any:
     """A resonant `band` or `low` pass whose frequency glides through `hz`, evenly spaced over the sound."""
+    if not len(hz) or not len(x):
+        return x
     out = np.zeros_like(x)
     at = np.arange(len(x))
     stops = np.linspace(0.0, max(1, len(x) - 1), len(hz))
+    q_safe = max(float(q), 1e-3)
+    weight_shape = (-1,) + (1,) * (x.ndim - 1)
     for i, centre in enumerate(hz):
-        w = 2.0 * math.pi * min(centre, SR * 0.45) / SR
-        c, alpha = math.cos(w), math.sin(w) / (2.0 * q)
+        w = 2.0 * math.pi * min(max(float(centre), 1.0), SR * 0.45) / SR
+        c, alpha = math.cos(w), math.sin(w) / (2.0 * q_safe)
         d = np.array([1.0 + alpha, -2.0 * c, 1.0 - alpha])
         if kind == "band":
             y = signal.lfilter(np.array([alpha, 0.0, -alpha]) / d[0], d / d[0], x, axis=0)
@@ -175,14 +202,16 @@ def moving(x: Any, kind: str, hz: Sequence[float], q: float) -> Any:
             for _ in range(2):
                 y = signal.lfilter(np.array([0.5, 1.0, 0.5]) * (1.0 - c) / d[0], d / d[0], y, axis=0)
         # Fixed filters fading into each other: no zipper noise, and each one stays fast.
-        out += y * np.interp(at, stops, np.eye(len(hz))[i])[:, None]
+        out += y * np.interp(at, stops, np.eye(len(hz))[i]).reshape(weight_shape)
     return out
 
 
 def shelf(x: Any, hz: float, gain_db: float, *, high: bool) -> Any:
     """Low or high shelf with a gentle slope."""
+    if gain_db == 0.0:
+        return x
     a = 10.0 ** (gain_db / 40.0)
-    w = 2.0 * math.pi * hz / SR
+    w = 2.0 * math.pi * min(max(float(hz), 1.0), SR * 0.495) / SR
     side = 1.0 if high else -1.0
     c = math.cos(w) * side
     root = math.sqrt(2.0 * a) * math.sin(w)
@@ -283,6 +312,9 @@ def harmonics(freq: Any, contour: Contour, *, top_hz: float = 16000.0, detune_ce
     (hollow, square-like); `phase` scatters the partials for a softer, wider sound.
     """
     n = len(freq)
+    if not n:
+        return np.zeros(0)
+    top_hz = min(float(top_hz), SR * 0.46)
     freq = freq * 2.0 ** (detune_cents / 1200.0)
     ph = phase_of(freq)
     step = 64

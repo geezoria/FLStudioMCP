@@ -13,11 +13,16 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..fx_states import build_chain
+from .library import INSTRUMENTS
 
 STEPS = 16
 LAYERS = ("drums", "sub", "growl", "vocal", "music", "lead", "fx")
 BUSES = ("kick", "snare", "tops", "perc", "sub", "growl", "echo", "vocal", "music", "lead", "fx")
 MAX_BARS = 512
+_MAX_SOUNDS = 128
+_MAX_PATTERNS = 256
+_MAX_CELLS = 128
+_RESERVED_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))})
 
 SPEC_DOC = """\
 A track spec is one JSON object:
@@ -225,14 +230,18 @@ def merge(spec: Mapping[str, Any], changes: Mapping[str, Any] | None) -> dict[st
 
     `sections` may be an object too, `{"Drop 1": {"level": {"growl": -2}}}`: it patches the sections of that name.
     """
+    if changes is not None and not isinstance(changes, Mapping):
+        raise ValueError(f"changes must be an object, got {type(changes).__name__}")
     out = copy.deepcopy(dict(spec))
     for key, value in (changes or {}).items():
         if key == "sections" and isinstance(value, Mapping) and isinstance(out.get(key), list):
-            names = [section.get("name") for section in out[key]]
+            names = [str(s.get("name") or f"Section {i}") if isinstance(s, Mapping) else None for i, s in enumerate(out[key], 1)]
             for name, change in value.items():
                 if name not in names:
                     raise ValueError(f"changes.sections: no section {name!r}; there are {', '.join(map(str, names))}")
-                out[key] = [merge(s, change) if s.get("name") == name else s for s in out[key]]
+                if not isinstance(change, Mapping):
+                    raise ValueError(f"changes.sections.{name} must be an object, got {type(change).__name__}")
+                out[key] = [merge(s, change) if s_name == name else s for s, s_name in zip(out[key], names, strict=True)]
         elif value is None:
             out.pop(key, None)
         elif isinstance(value, Mapping):
@@ -280,9 +289,13 @@ def shorten(sequence: str) -> str:
 def tidy(spec: dict[str, Any]) -> dict[str, Any]:
     """Drop patterns and sounds nothing uses and shorten the sequences, so the spec stays readable."""
     used: dict[str, set[str]] = {}
-    for section in spec["sections"]:
+    sections = [dict(section) for section in spec["sections"]]
+    for section in sections:
         for layer in spec["patterns"]:
             if layer in section:
+                if section[layer] is None:
+                    del section[layer]
+                    continue
                 section[layer] = shorten(section[layer])
                 if not section[layer].strip("-*0123456789"):
                     del section[layer]
@@ -300,11 +313,18 @@ def tidy(spec: dict[str, Any]) -> dict[str, Any]:
             names |= set(re.findall(r"(?<![\w#])[a-z][a-z0-9_]*", text))
             if layer in _LAYER_VOICE and re.search(r"(?<![\w#:])[A-G][#b]?-?\d", text):
                 names.add(_LAYER_VOICE[layer])
+    raw_sounds = spec.get("sounds") or {}
     for name in list(names):
-        while name := spec["sounds"].get(name, {}).get("base"):
-            names.add(name)
-    sounds = {n: s for n, s in spec["sounds"].items() if n in names}
-    return {**spec, "sounds": sounds, "patterns": {k: v for k, v in patterns.items() if v}}
+        seen = {name}
+        while isinstance(entry := raw_sounds.get(name), Mapping) and isinstance(base := entry.get("base"), str) and base not in seen:
+            seen.add(base)
+            names.add(base)
+            name = base
+    sounds = {n: s for n, s in raw_sounds.items() if n in names}
+    out = {**spec, "sections": sections, "sounds": sounds, "patterns": {k: v for k, v in patterns.items() if v}}
+    if isinstance(spec.get("duck"), Mapping):
+        out["duck"] = {n: v for n, v in spec["duck"].items() if n in names or n in sounds}
+    return out
 
 
 # --- reading -----------------------------------------------------------------------------------
@@ -333,7 +353,7 @@ def _levels(value: Any, where: str, keys: Sequence[str]) -> dict[str, float]:
 
 def bass_root(key: str) -> int:
     """MIDI note of a key's root in the bass register, D1..C#2: a sub above 70 Hz has no weight left."""
-    match = re.match(r"\s*([A-Ga-g])([#b]?)", key)
+    match = re.match(r"\s*([A-Ga-g])([#b]?)", key) if isinstance(key, str) else None
     if not match:
         raise ValueError(f"key must start with a note, e.g. 'F minor', got {key!r}")
     return 26 + (midi_of(f"{match.group(1).upper()}{match.group(2)}1", "key") - 26) % 12
@@ -342,28 +362,43 @@ def bass_root(key: str) -> int:
 def read_sound(name: str, raw: Any, bus: str | None = None, root: int = 29) -> Sound:
     """Check one entry of `sounds`; `bus` and `root` are used where it doesn't say."""
     where = f"sounds.{name}"
-    if not _SOUND_NAME.fullmatch(name):
-        raise ValueError(f"sound names use a-z, 0-9 and _ and start with a letter, got {name!r}")
+    if not isinstance(name, str) or not _SOUND_NAME.fullmatch(name) or len(name) > 64:
+        raise ValueError(f"sound names use a-z, 0-9 and _ and start with a letter (max 64 chars), got {name!r}")
+    if name in _RESERVED_NAMES:
+        raise ValueError(f"sound name {name!r} is a reserved Windows file name; choose another name")
     params = dict(_object(raw, where))
     sources = [source for source in ("voice", "sample", "instrument", "layers") if params.get(source) is not None]
     if len(sources) > 1:
         raise ValueError(f"{where} needs one of voice, sample, instrument or layers, not {' and '.join(sources)}")
     if not sources and name not in VOICE_BUS:
         raise ValueError(f"{where} needs a voice ({', '.join(VOICE_BUS)}), a sample, an instrument or layers")
-    voice, sample = params.pop("voice", None) or (None if sources else name), params.pop("sample", None)
-    if voice is not None and voice not in VOICE_BUS:
+    raw_voice = params.pop("voice", None)
+    voice = raw_voice if raw_voice is not None else (None if sources else name)
+    sample = params.pop("sample", None)
+    if voice is not None and (not isinstance(voice, str) or voice not in VOICE_BUS):
         raise ValueError(f"{where}.voice must be one of {', '.join(VOICE_BUS)}, got {voice!r}")
+    if sample is not None and (not isinstance(sample, str) or not sample.strip()):
+        raise ValueError(f"{where}.sample must be a file path or 'factory:...' name, got {sample!r}")
     level = _number(params.pop("db", 0.0), f"{where}.db", -60.0, 24.0)
-    chosen = params.pop("bus", None) or (VOICE_BUS[voice] if voice else bus or "perc")
-    if chosen not in BUSES:
+    raw_bus = params.pop("bus", None)
+    chosen = raw_bus if raw_bus is not None else (VOICE_BUS[voice] if voice else bus or "perc")
+    if not isinstance(chosen, str) or chosen not in BUSES:
         raise ValueError(f"{where}.bus must be one of {', '.join(BUSES)}, got {chosen!r}")
     if voice is None:
+        if "instrument" in sources:
+            inst = params["instrument"]
+            if not isinstance(inst, str) or inst not in INSTRUMENTS:
+                raise ValueError(f"{where}.instrument must be one of {', '.join(INSTRUMENTS)}, got {inst!r}")
+        if "layers" in sources:
+            layers = params["layers"]
+            if not isinstance(layers, (list, tuple)) or not 1 <= len(layers) <= 8 or not all(isinstance(item, Mapping) for item in layers):
+                raise ValueError(f"{where}.layers must be a list of 1 to 8 sounds")
         # A chord is named by its first note, so a token line can move it like any other sound.
         own = chord_notes(params["notes"], where)[0] if "notes" in params and "sample" not in sources else "C4"
         if "layers" in sources and "notes" in params:
             params["layers"] = _with_notes(params["layers"], params.pop("notes"))
         midi = midi_of(params.pop("note", own), f"{where}.note")
-        return Sound(name, None, None if sample is None else str(sample), params, chosen, level, midi)
+        return Sound(name, None, sample, params, chosen, level, midi)
     if voice in _PLAYS_NOTE:
         midi = midi_of(params.pop("note", _LEAD_NOTE if voice == "lead" else root), f"{where}.note")
         params["note"] = midi
@@ -388,6 +423,8 @@ class _Reader:
     def __init__(self, spec: Mapping[str, Any], root: int) -> None:
         self.root = root
         self.raw = dict(_object(spec.get("sounds"), "sounds"))
+        if len(self.raw) > _MAX_SOUNDS:
+            raise ValueError(f"sounds has {len(self.raw)} entries; the limit is {_MAX_SOUNDS}")
         self.sounds: dict[str, Sound] = {}
 
     def _described(self, name: str, inside: tuple[str, ...] = ()) -> Any:
@@ -396,7 +433,7 @@ class _Reader:
         if not isinstance(raw, Mapping) or "base" not in raw:
             return raw
         base = raw["base"]
-        if base not in self.raw or base in (*inside, name):
+        if not isinstance(base, str) or base not in self.raw or base in (*inside, name):
             raise ValueError(f"sounds.{name}.base must be another entry of sounds, got {base!r}")
         parent = self._described(base, (*inside, name))
         if base in VOICE_BUS and not any(source in (parent or {}) for source in ("voice", "sample", "instrument", "layers")):
@@ -413,8 +450,10 @@ class _Reader:
 
     def pattern(self, layer: str, name: str, raw: Any) -> Pattern:
         where = f"patterns.{layer}.{name}"
-        if not _SOUND_NAME.fullmatch(name):
+        if not isinstance(name, str) or not _SOUND_NAME.fullmatch(name) or len(name) > 128:
             raise ValueError(f"{where}: pattern names use a-z, 0-9 and _ and start with a letter")
+        if raw is None:
+            raise ValueError(f"{where} must be text or an object, got None")
         if isinstance(raw, str):
             if layer == "drums":
                 raise ValueError(f'{where} must map sounds to grids, e.g. {{"kick": "x.........x....."}}')
@@ -426,11 +465,13 @@ class _Reader:
             if not isinstance(line, str) or not line.strip(" |"):
                 raise ValueError(f"{where} must be text, got {line!r}")
             parts = line.strip(" |").split("|")
+            if len(parts) > MAX_BARS:
+                raise ValueError(f"{where} has {len(parts)} bars; the limit is {MAX_BARS}")
             parse = self._grid if layer == "drums" else self._tokens
             read.append((len(parts), parse(layer, sound, parts, f"{where}.{sound}" if sound else where)))
         bars = max((size for size, _ in read), default=1)
         # Shorter lines repeat under the longest one.
-        hits = [replace(h, step=h.step + start) for size, line in read
+        hits = [replace(h, step=h.step + start, length=min(h.length, bars * STEPS - (h.step + start))) for size, line in read
                 for start in range(0, bars * STEPS, size * STEPS) for h in line if h.step + start < bars * STEPS]
         return Pattern(name, bars, tuple(sorted(hits, key=lambda h: (h.step, h.sound))))
 
@@ -442,6 +483,8 @@ class _Reader:
             bad = sorted(set(cells) - set(_DRUM_DB) - {"."})
             if not cells or bad:
                 raise ValueError(f"{where}: a grid uses X x o 1-9 and '.', got {text!r}")
+            if len(cells) > _MAX_CELLS:
+                raise ValueError(f"{where}: bar {bar + 1} has {len(cells)} cells; the limit is {_MAX_CELLS}")
             size = STEPS / len(cells)
             hits += [Hit(sound, bar * STEPS + i * size, size, source.midi, _DRUM_DB[c])
                      for i, c in enumerate(cells) if c != "."]
@@ -454,6 +497,8 @@ class _Reader:
             tokens = text.split()
             if not tokens:
                 raise ValueError(f"{where}: bar {bar + 1} is empty; write '.' for a silent bar")
+            if len(tokens) > _MAX_CELLS:
+                raise ValueError(f"{where}: bar {bar + 1} has {len(tokens)} tokens; the limit is {_MAX_CELLS}")
             size = STEPS / len(tokens)
             for i, token in enumerate(tokens):
                 step = bar * STEPS + i * size
@@ -493,17 +538,21 @@ class _Reader:
 
 
 def _sequence(text: Any, where: str, patterns: Mapping[str, Pattern], bars: int) -> tuple[tuple[str, int] | None, ...]:
-    if not isinstance(text, str) or not text.split():
+    if not isinstance(text, str) or not (tokens := text.split()):
         raise ValueError(f"{where} must list patterns, e.g. 'a a a b', got {text!r}")
+    if len(tokens) > MAX_BARS:
+        raise ValueError(f"{where} lists {len(tokens)} items; the limit is {MAX_BARS}")
     cells: list[tuple[str, int] | None] = []
-    for token in text.split():
-        name, _, count = token.partition("*")
-        if count and not (count.isdigit() and 1 <= int(count) <= MAX_BARS):
+    for token in tokens:
+        name, star, count = token.partition("*")
+        if star and not (count.isascii() and count.isdigit() and 1 <= int(count) <= MAX_BARS):
             raise ValueError(f"{where}: {token!r} should look like 'a*4'")
         if name != "-" and name not in patterns:
             raise ValueError(f"{where}: no pattern {name!r}; there are {', '.join(patterns) or 'none for this layer'}")
-        once = [None] if name == "-" else [(name, i) for i in range(patterns[name].bars)]
-        cells += once * int(count or 1)
+        if len(cells) < bars:
+            once = [None] if name == "-" else [(name, i) for i in range(patterns[name].bars)]
+            need = min(int(count or 1), (bars - len(cells) + len(once) - 1) // len(once))
+            cells += (once * need)[:bars - len(cells)]
     return tuple(cells[i % len(cells)] for i in range(bars))
 
 
@@ -522,10 +571,14 @@ def _sweep(value: Any, where: str) -> tuple[str, float, float]:
 def _sections(raw: Any, patterns: Mapping[str, Mapping[str, Pattern]]) -> tuple[Section, ...]:
     if not isinstance(raw, (list, tuple)) or not raw:
         raise ValueError("sections must be a non-empty list")
+    if len(raw) > MAX_BARS:
+        raise ValueError(f"the track has {len(raw)} sections; the limit is {MAX_BARS}")
     out: list[Section] = []
     start = 0
     for i, item in enumerate(raw):
         where = f"sections[{i}]"
+        if not isinstance(item, Mapping):
+            raise ValueError(f"{where} must be an object, got {type(item).__name__}")
         item = _object(item, where, ("name", "bars", "level", "filter", *LAYERS))
         bars = item.get("bars", 16)
         if isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= MAX_BARS:
@@ -536,8 +589,11 @@ def _sections(raw: Any, patterns: Mapping[str, Mapping[str, Pattern]]) -> tuple[
             if len(pair) != 2:
                 raise ValueError(f"{where}.level.{layer} must be dB or [from_db, to_db]")
             level[layer] = tuple(_number(v, f"{where}.level.{layer}", -60.0, 12.0) for v in pair)  # type: ignore[assignment]
+        raw_name = item.get("name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ValueError(f"{where}.name must be text, got {type(raw_name).__name__}")
         out.append(Section(
-            name=str(item.get("name") or f"Section {i + 1}"), start=start, bars=bars,
+            name=(raw_name or "").strip() or f"Section {i + 1}", start=start, bars=bars,
             layers={layer: _sequence(item[layer], f"{where}.{layer}", patterns[layer], bars)
                     for layer in LAYERS if item.get(layer) not in (None, "-")},
             level=level,
@@ -556,41 +612,59 @@ _TOP_KEYS = ("title", "bpm", "key", "sounds", "patterns", "sections", "duck", "b
 
 def load(spec: Any) -> Song:
     """Check a spec and resolve it into a `Song`; errors say where the problem is."""
+    if not isinstance(spec, Mapping):
+        raise ValueError(f"the spec must be an object, got {type(spec).__name__}")
     spec = _object(spec, "the spec", _TOP_KEYS)
-    title = str(spec.get("title") or "Untitled").strip()
-    key = str(spec.get("key") or "F minor")
+    raw_title = spec.get("title")
+    if raw_title is not None and not isinstance(raw_title, str):
+        raise ValueError(f"title must be text, got {type(raw_title).__name__}")
+    title = (raw_title or "").strip() or "Untitled"
+    if len(title) > 200:
+        raise ValueError(f"title is {len(title)} characters long; the limit is 200")
+    raw_key = spec.get("key")
+    if raw_key is not None and not isinstance(raw_key, str):
+        raise ValueError(f"key must be text, got {type(raw_key).__name__}")
+    key = raw_key or "F minor"
     root = bass_root(key)
     reader = _Reader(spec, root)
     raw_patterns = _object(spec.get("patterns"), "patterns", LAYERS)
-    patterns = {layer: {name: reader.pattern(layer, name, raw)
-                        for name, raw in _object(raw_patterns.get(layer), f"patterns.{layer}").items()}
-                for layer in LAYERS}
+    patterns: dict[str, dict[str, Pattern]] = {}
+    for layer in LAYERS:
+        layer_patterns = _object(raw_patterns.get(layer), f"patterns.{layer}")
+        if len(layer_patterns) > _MAX_PATTERNS:
+            raise ValueError(f"patterns.{layer} has {len(layer_patterns)} patterns; the limit is {_MAX_PATTERNS}")
+        patterns[layer] = {name: reader.pattern(layer, name, raw) for name, raw in layer_patterns.items()}
     # Sounds nobody plays yet are still checked, so a typo shows up right away.
     for name in reader.raw:
         reader.sound(name, "drums", f"sounds.{name}")
     sounds = {name: reader.sounds[name] for name in (*reader.raw, *(n for n in reader.sounds if n not in reader.raw))}
+    sections = _sections(spec.get("sections"), patterns)
 
     duck = {s.name: _DUCK[s.bus] for s in sounds.values() if s.bus in _DUCK}
     if spec.get("duck") is not None:
-        duck = {k: _number(v, f"duck.{k}", 0.0, 8.0) for k, v in _object(spec["duck"], "duck", tuple(sounds)).items()}
+        allowed_duck = tuple(dict.fromkeys((*sounds, *VOICE_BUS)))
+        duck = {k: _number(v, f"duck.{k}", 0.0, 8.0) for k, v in _object(spec["duck"], "duck", allowed_duck).items()}
+    filtered_buses = {layer for s in sections for layer in s.filters}
     effects = _object(spec.get("effects"), "effects", _MIX_BUSES)
     for bus, chain in effects.items():
         if not isinstance(chain, (list, tuple)):
             raise ValueError(f"effects.{bus} must be a list of {{plugin, params}}")
         try:
-            if chain:
-                build_chain(0, chain)
+            built = build_chain(0, chain) if chain else None
         except ValueError as exc:
             raise ValueError(f"effects.{bus}: {exc}") from None
+        if built and bus in filtered_buses and any(slot["slot"] == 9 for slot in built["slots"]):
+            raise ValueError(f"effects.{bus} uses slot 9, which is reserved for section filters; use slots 0..8")
     sends = {bus: _levels(v, f"sends.{bus}", ("reverb", "delay"))
              for bus, v in _object(spec.get("sends"), "sends", (*BUSES, "drums", "bass")).items()}
+    master_bounds = {"drive_db": (-24.0, 24.0), "ceiling_db": (-24.0, 12.0)}
     return Song(
         title=title,
         bpm=_number(spec.get("bpm", 174), "bpm", 60.0, 240.0),
         key=key,
         sounds=sounds,
         patterns=patterns,
-        sections=_sections(spec.get("sections"), patterns),
+        sections=sections,
         duck=duck,
         breath_ms=_number(spec.get("breath_ms", _BREATH_MS), "breath_ms", 0.0, 120.0),
         swing=_number(spec.get("swing", 0.0), "swing", 0.0, 0.5),
@@ -598,6 +672,6 @@ def load(spec: Any) -> Song:
         sends=sends,
         effects=effects,
         master={"drive_db": 0.0, "ceiling_db": -0.3} | {
-            k: _number(v, f"master.{k}", -24.0, 24.0)
+            k: _number(v, f"master.{k}", *master_bounds[k])
             for k, v in _object(spec.get("master"), "master", ("drive_db", "ceiling_db")).items()},
     )

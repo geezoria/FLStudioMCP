@@ -94,7 +94,8 @@ def check_layers(layers: Any, where: str) -> list[dict[str, Any]]:
 
 def _file(sample: str, where: str) -> dict[str, Any]:
     file = locate(sample, f"{where}.sample")
-    return {"file": str(file), "changed": file.stat().st_mtime_ns}
+    st = file.stat()
+    return {"file": str(file), "changed": st.st_mtime_ns, "size": st.st_size}
 
 
 def chord(params: dict[str, Any], where: str) -> list[dict[str, Any]]:
@@ -116,10 +117,12 @@ def _finish(x: Any, params: Mapping[str, Any]) -> Any:
     x = x[min(len(x) - 1, round(params["start_ms"] * SR / 1000.0)):]
     if params["semis"]:
         ratio = 2.0 ** (params["semis"] / 12.0)
+        if ratio > 1.0:
+            x = dsp.high_cut(x, SR * 0.45 / ratio, 8)
         x = _resampled(x, 0.0, max(1, int(len(x) / ratio)), ratio)
     if params["reverse"] >= 0.5:
         x = shape(x, {**params, "room": 0.0})
-        x = np.pad(x, ((0, max(0, dsp.samples(params["length_ms"] / 1000.0) - len(x))), (0, 0)))[::-1]
+        x = np.pad(x, ((0, max(0, dsp.samples(params["length_ms"] / 1000.0) - len(x))), (0, 0)))[::-1].copy()
         params = {**{name: p.default for name, p in SHAPE.items()}, "room": params["room"]}
     return dsp.peak_to(dsp.fade(shape(x, params), 0.2, 3.0), voices.PEAK_DB)
 
@@ -148,10 +151,14 @@ def _resampled(x: Any, start: float, count: int, ratio: float) -> Any:
 def _refit(x: Any, bars: int, bar: int, chop: str, semis: float, length_ms: float, bpm: float) -> Any:
     """One bar of a loop at another tempo: every 16th keeps its own pitch and is cut to the new length."""
     source = len(x) / (bars * STEPS)
-    keep = min(15000.0 / bpm, length_ms or math.inf) + _SLICE_FADE_MS
+    step_ms = 15000.0 / bpm
+    keep = min(step_ms, length_ms or math.inf) + _SLICE_FADE_MS
     step = 15.0 / bpm * SR
     ratio = 2.0 ** (semis / 12.0)
+    if ratio > 1.0:
+        x = dsp.high_cut(x, SR * 0.45 / ratio, 8)
     pre = _PRE_MS * SR / 1000.0
+    fade_out = max(_SLICE_FADE_MS, min(step_ms, length_ms) * 0.4 if length_ms else 0.0)
     out = np.zeros((round(STEPS * step) + SR // 10, x.shape[1]))
     position: int | None = None
     for i, cell in enumerate(_cells(chop)):
@@ -160,7 +167,7 @@ def _refit(x: Any, bars: int, bar: int, chop: str, semis: float, length_ms: floa
             continue
         slot = ((bar - 1) * STEPS + position) % (bars * STEPS)
         cut = _resampled(x, slot * source - pre * ratio, round(pre + keep * SR / 1000.0), ratio)
-        cut = dsp.fade(cut, _PRE_MS * 0.6, max(_SLICE_FADE_MS, length_ms * 0.4))
+        cut = dsp.fade(cut, _PRE_MS * 0.6, fade_out)
         at = round(i * step - pre)
         skip = max(0, -at)
         out[at + skip:at + len(cut)] += cut[skip:]

@@ -219,7 +219,11 @@ def _fl_fader_gain(pos: float) -> float:
 
 def _fl_channel_gain(volume: float) -> float:
     """Convert a channel rack volume (0..1.28; 1.0 = FL's default) to linear gain."""
-    return math.expm1(_CHANNEL_CURVE * max(0.0, float(volume))) / math.expm1(_CHANNEL_CURVE)
+    v = float(volume)
+    if not math.isfinite(v) or v <= 0.0:
+        return 0.0
+    v = min(1.3, v)
+    return math.expm1(_CHANNEL_CURVE * v) / math.expm1(_CHANNEL_CURVE)
 
 
 def _pan_gains(pan: float) -> tuple[float, float]:

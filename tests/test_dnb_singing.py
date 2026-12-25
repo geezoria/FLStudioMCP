@@ -138,3 +138,34 @@ def test_only_a_warped_voice_is_rendered_again_for_another_tempo(tmp_path):
 def test_silence_stays_silence(tmp_path):
     file = write(tmp_path / "a.wav", np.zeros(SR))
     assert not singing.render(file, samples.check({"warp": [[0, 0.0], [8, 1.0]], "tune": 1.0, "scale": "A minor", "even": 1.0}, "x", loop=True), 174.0).any()
+
+
+def test_close_consonant_bursts_do_not_crash_revoice():
+    x = np.zeros((SR // 2, 2))
+    rng = np.random.default_rng(0)
+    # Two bursts 896 samples apart (< _WINDOW = 1024), stretched 4x slower so frames land between them.
+    x[10000:10060] = rng.normal(size=(60, 2)) * 0.08
+    x[10896:10956] = rng.normal(size=(60, 2)) * 0.8
+    when = np.linspace(0.0, 0.5, SR * 2)
+    out = singing.revoice(x, when, np.zeros(len(when)))
+    assert out.shape == (len(when), 2) and np.all(np.isfinite(out))
+
+
+@pytest.mark.parametrize("warp,why", [
+    ([[0, 0.0], [float("nan"), 1.0]], "at least two"),
+    ([[0, 0.0], [4.0, float("inf")]], "at least two"),
+    ([[0, 0.0], [100000.0, 10.0]], "too long"),
+])
+def test_non_finite_and_oversized_warps_are_rejected(warp, why):
+    with pytest.raises(ValueError, match=why):
+        samples.check({"warp": warp}, "sounds.x", loop=True)
+
+
+def test_revoice_and_evened_edge_inputs():
+    x = np.zeros((100, 2))
+    assert singing.revoice(x, np.array([]), np.array([])).shape == (0, 2)
+    assert singing.evened(np.zeros((0, 2)), 0.7).shape == (0, 2)
+    with pytest.raises(ValueError, match="finite"):
+        singing.revoice(np.full((100, 2), np.nan), np.linspace(0, 0.01, 10), np.zeros(10))
+    with pytest.raises(ValueError, match="non-finite"):
+        singing.evened(np.full((100, 2), np.inf), 0.5)

@@ -7,6 +7,7 @@ like the others: `{"file": ..., "bars": 8, "lines": [...]}`, stretches of it tha
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -44,6 +45,15 @@ class Note:
     slide: bool = False
 
 
+def _in_midi(midi: int) -> int:
+    """Fold an out-of-range note back into MIDI 0..127 by octaves, keeping its pitch class."""
+    while midi < 0:
+        midi += 12
+    while midi > 127:
+        midi -= 12
+    return midi
+
+
 @dataclass(frozen=True)
 class Line:
     bars: int
@@ -54,7 +64,7 @@ class Line:
         return token_line([(n.step, "~" * n.slide + note_name(n.midi), n.length) for n in self.notes], self.bars)
 
     def moved(self, semitones: int) -> Line:
-        return replace(self, notes=tuple(replace(n, midi=n.midi + semitones) for n in self.notes))
+        return replace(self, notes=tuple(replace(n, midi=_in_midi(n.midi + semitones)) for n in self.notes))
 
     def cut(self, first: int, bars: int) -> Line:
         """`bars` bars from bar `first` on; the line repeats when it is shorter."""
@@ -96,7 +106,7 @@ class Theme:
     @property
     def pages(self) -> int:
         """How many sections of eight bars the tune fills before it repeats."""
-        return 2 if self.melody is not None and self.melody.bars > PAGE else 1
+        return 2 if (self.melody is not None and self.melody.bars > PAGE) or len(self.chords) > 16 else 1
 
 
 def key_name(text: Any) -> str:
@@ -152,10 +162,39 @@ def read_chords(text: Any, key: Key) -> tuple[Chord, ...]:
     return tuple(key.named(str(name)) for name in names)
 
 
+def _num(value: Any, where: str, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not lo <= value <= hi:
+        raise ValueError(f"{where} must be a number {lo:g}..{hi:g}, got {value!r}")
+    return float(value)
+
+
+def _int(value: Any, where: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise ValueError(f"{where} must be a whole number {lo}..{hi}, got {value!r}")
+    return value
+
+
+def _check_warp(raw: Any, where: str) -> list[list[float]]:
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2 or any(
+            not isinstance(pair, (list, tuple)) or len(pair) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in pair) for pair in raw):
+        raise ValueError(f"{where}: warp must be a list of at least two [step, seconds], got {raw!r:.80}")
+    pairs = [[float(step), float(second)] for step, second in raw]
+    if pairs[0][0] != 0.0 or pairs[0][1] < 0.0 or any(b[0] <= a[0] or b[1] <= a[1] for a, b in zip(pairs, pairs[1:], strict=False)):
+        raise ValueError(f"{where}: warp must start at step 0, and its steps and seconds must rise")
+    if pairs[-1][0] > 512 * STEPS:
+        raise ValueError(f"{where}: warp is too long ({pairs[-1][0]:g} steps)")
+    return pairs
+
+
 def _read_drums(raw: Any) -> dict[str, tuple[str, ...]]:
     if not isinstance(raw, Mapping) or not raw or set(raw) - set(DRUMS):
         raise ValueError(f"drums must map {', '.join(DRUMS)} to grids like 'x.....x.........', got {raw!r}")
-    lines = {name: ["".join(part.split()) for part in str(text).strip(" |").split("|")] for name, text in raw.items()}
+    lines: dict[str, list[str]] = {}
+    for name, text in raw.items():
+        if not isinstance(text, str):
+            raise ValueError(f"drums.{name}: a grid must be text like 'x.....x.........', got {text!r}")
+        lines[name] = ["".join(part.split()) for part in text.strip(" |").split("|")]
     for name, bars in lines.items():
         for bar in bars:
             if not re.fullmatch(r"[Xxo1-9.]+", bar) or STEPS % len(bar):
@@ -166,20 +205,68 @@ def _read_drums(raw: Any) -> dict[str, tuple[str, ...]]:
     return {name: tuple(bars[i % len(bars)] for i in range(size)) for name, bars in lines.items()}
 
 
+def _read_growl(raw: Any) -> tuple[Mapping[str, Any], ...]:
+    parts = (raw,) if isinstance(raw, Mapping) else raw
+    if not isinstance(parts, (list, tuple)) or any(
+            not isinstance(part, Mapping) or not isinstance(part.get("file"), str) or not part["file"].strip() or set(part) - set(_GROWL)
+            for part in parts):
+        raise ValueError(f"theme.growl must be {{{', '.join(_GROWL)}}} with at least a file, or a list of them")
+    for i, part in enumerate(parts):
+        where = f"theme.growl[{i}]"
+        if part.get("start_s") is not None:
+            _num(part["start_s"], f"{where}.start_s", 0.0, 36000.0)
+        if part.get("length_s") is not None:
+            _num(part["length_s"], f"{where}.length_s", 1e-3, 600.0)
+        if part.get("semitones") is not None:
+            _num(part["semitones"], f"{where}.semitones", -24.0, 24.0)
+        if part.get("step") is not None:
+            _int(part["step"], f"{where}.step", 0, 2 * STEPS - 1)
+        if part.get("steps") is not None:
+            _int(part["steps"], f"{where}.steps", 1, 2 * STEPS)
+    return tuple(parts)
+
+
 def _read_voice(raw: Any) -> Voice:
-    if not isinstance(raw, Mapping) or not isinstance(raw.get("file"), str) or set(raw) - set(_VOICE):
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("file"), str) or not raw["file"].strip() or set(raw) - set(_VOICE):
         raise ValueError(f"theme.voice must be {{{', '.join(_VOICE)}}} with at least a file; a take of a voice has them all")
-    lines, shout, chops = raw.get("lines") or (), raw.get("shout"), raw.get("chops") or ()
+    lines, shout, chops = raw.get("lines"), raw.get("shout"), raw.get("chops")
+    if lines is None:
+        lines = ()
+    elif not isinstance(lines, (list, tuple)):
+        raise ValueError("theme.voice.lines must be a list of lines")
+    if chops is None:
+        chops = ()
+    elif not isinstance(chops, (list, tuple)):
+        raise ValueError("theme.voice.chops must be a list of chops")
+    if shout is not None and not isinstance(shout, Mapping):
+        raise ValueError("theme.voice.shout must be an object")
     if not lines and not shout and not chops:
         raise ValueError("theme.voice needs lines, a shout or chops")
-    for part in (*lines, *([shout] if shout else ()), *chops):
-        if not isinstance(part, Mapping) or not isinstance(part.get("length"), int) or part["length"] < 1 or not part.get("warp"):
-            raise ValueError(f"every line, shout and chop of theme.voice needs a length in 16ths and a warp, got {part!r:.80}")
     bars = raw.get("bars", PAGE)
-    if bars not in SIZES or any(not isinstance(line.get("at"), int) or not -STEPS <= line["at"] < bars * STEPS for line in lines):
-        raise ValueError(f"theme.voice.bars must be one of {', '.join(map(str, SIZES))}, and each line needs `at`, the 16th in them it starts at")
-    return Voice(raw["file"], bars, tuple(sorted(lines, key=lambda line: line["at"])), shout, tuple(chops),
-                 *(float(raw.get(name) or 0.0) for name in ("semitones", "tune", "db")))
+    if isinstance(bars, bool) or bars not in SIZES:
+        raise ValueError(f"theme.voice.bars must be one of {', '.join(map(str, SIZES))}, got {bars!r}")
+    size = bars * STEPS
+    for part in (*lines, *([shout] if shout else ()), *chops):
+        if not isinstance(part, Mapping) or isinstance(part.get("length"), bool) or not isinstance(part.get("length"), int) or part["length"] < 1 or not part.get("warp"):
+            raise ValueError(f"every line, shout and chop of theme.voice needs a length in 16ths and a warp, got {part!r:.80}")
+        _check_warp(part["warp"], "theme.voice")
+        if part.get("db") is not None:
+            _num(part["db"], "theme.voice.db", -60.0, 24.0)
+    for line in lines:
+        if isinstance(line.get("at"), bool) or not isinstance(line.get("at"), int) or not -STEPS <= line["at"] < size:
+            raise ValueError(f"theme.voice.bars must be one of {', '.join(map(str, SIZES))}, and each line needs `at`, the 16th in them it starts at")
+        if line["at"] + max(line["length"], line["warp"][-1][0]) > size + STEPS:  # The last word may ring on.
+            raise ValueError(f"theme.voice: the line at step {line['at']} runs more than a bar past the end of {bars} bars")
+    ordered = tuple(sorted(lines, key=lambda line: line["at"]))
+    for before, after in zip(ordered, ordered[1:], strict=False):
+        if before["at"] == after["at"]:
+            raise ValueError(f"theme.voice: two lines start at step {after['at']}")
+    for chop in chops:
+        _num(chop.get("midi"), "theme.voice.chops.midi", 0.0, 127.0)
+    semitones = _num(raw["semitones"], "theme.voice.semitones", -12.0, 12.0) if raw.get("semitones") is not None else 0.0
+    tune = _num(raw["tune"], "theme.voice.tune", 0.0, 1.0) if raw.get("tune") is not None else 0.0
+    level_db = _num(raw["db"], "theme.voice.db", -60.0, 24.0) if raw.get("db") is not None else 0.0
+    return Voice(raw["file"], bars, ordered, shout, tuple(chops), semitones, tune, level_db)
 
 
 def read(raw: Any) -> Theme:
@@ -196,17 +283,16 @@ def read(raw: Any) -> Theme:
     drop = given.get("drop", "none")
     if drop not in DROPS:
         raise ValueError(f"theme.drop must be one of {', '.join(DROPS)}, got {drop!r}")
-    growl = given.get("growl", ())
-    growl = (growl,) if isinstance(growl, Mapping) else growl
-    if not isinstance(growl, (list, tuple)) or any(not isinstance(part, Mapping) or "file" not in part or set(part) - set(_GROWL) for part in growl):
-        raise ValueError(f"theme.growl must be {{{', '.join(_GROWL)}}} with at least a file, or a list of them")
+    sound = given.get("sound")
+    if sound is not None and not isinstance(sound, (str, Mapping)):
+        raise ValueError(f"theme.sound must be a lead name or sound object, got {sound!r}")
     return Theme(
         key=name,
         melody=read_line(given["melody"], "theme.melody") if "melody" in given else None,
         chords=read_chords(given["chords"], Key(name)) if "chords" in given else (),
         bass=read_line(given["bass"], "theme.bass") if "bass" in given else None,
         drums=_read_drums(given["drums"]) if "drums" in given else {},
-        growl=tuple(growl), voice=_read_voice(given["voice"]) if "voice" in given else None, sound=given.get("sound"), drop=drop)
+        growl=_read_growl(given["growl"]) if "growl" in given else (), voice=_read_voice(given["voice"]) if "voice" in given else None, sound=sound, drop=drop)
 
 
 def moved(raw: Mapping[str, Any], key: str) -> dict[str, Any]:
@@ -262,9 +348,10 @@ def of_take(take: Mapping[str, Any], file: str | Path | None = None) -> dict[str
         raise ValueError("the take has no notes left")
     line = []
     for i, note in enumerate(notes):
+        midi = _int(note["midi"], "take note midi", 0, 127)
         room = (notes[i + 1]["step"] if i + 1 < len(notes) else size) - note["step"]
         if room > 0:
-            line.append(Note(note["step"], max(1, min(note["length"], room)), note["midi"]))
+            line.append(Note(note["step"], max(1, min(note["length"], room)), midi))
     return {"key": take["key"], kind: Line(take["bars"], tuple(line)).text()}
 
 
@@ -274,12 +361,12 @@ def _middle(line: Line) -> float:
 
 def in_lead(line: Line) -> Line:
     """The octave a tune sounds best in, around B4."""
-    return line.moved(12 * round((71 - _middle(line)) / 12))
+    return line if not line.notes else line.moved(12 * round((71 - _middle(line)) / 12))
 
 
 def in_bass(line: Line) -> Line:
     """The octave of a sub: the lowest note between D1 and C#2."""
-    return line.moved(-12 * ((min(n.midi for n in line.notes) - 26) // 12))
+    return line if not line.notes else line.moved(-12 * ((min(n.midi for n in line.notes) - 26) // 12))
 
 
 # --- what a track makes of a tune -----------------------------------------------------------------
@@ -304,7 +391,8 @@ def close(tune: Line, tones: Sequence[int]) -> Line | None:
 
 def _speaking(tune: Line) -> list[Line]:
     """The first bar of the tune that says something and the last one."""
-    bars = [bar for bar in (tune.cut(i, 1) for i in range(tune.bars)) if len(bar.notes) >= min(2, len(tune.notes))]
+    each = [tune.cut(i, 1) for i in range(tune.bars)]
+    bars = [bar for bar in each if len(bar.notes) >= min(2, len(tune.notes))] or [bar for bar in each if bar.notes]
     return [bars[0], bars[-1]] if bars else [tune.cut(0, 1)] * 2
 
 
@@ -390,9 +478,10 @@ def pages(theme: Theme, *, other: bool = False) -> list[list[Chord]]:
     bars, tune = theme.pages * PAGE, theme.melody
     if theme.chords and not (other and tune):
         # They share the bars of the tune, or eight.
-        size = (tune.bars if tune else PAGE) * STEPS / len(theme.chords)
+        span_bars = tune.bars if tune else bars
+        size = span_bars * STEPS / len(theme.chords)
         if size < 8:
-            raise ValueError(f"theme.chords: {len(theme.chords)} chords in {tune.bars if tune else PAGE} bars change more than twice a bar")
+            raise ValueError(f"theme.chords: {len(theme.chords)} chords in {span_bars} bars change more than twice a bar")
         count = max(1, round(bars * STEPS / size))
         chords = [theme.chords[i % len(theme.chords)] for i in range(count)]
         chords = [chord for chord in chords for _ in range(max(1, theme.pages * 4 // count))]

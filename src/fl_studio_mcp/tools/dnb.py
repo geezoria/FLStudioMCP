@@ -10,6 +10,7 @@ with the project, the spec and the rendered sounds.
 
 from __future__ import annotations
 
+import math
 import shutil
 import threading
 import time
@@ -28,6 +29,7 @@ from ..dnb.library import FACTORY
 from ..dnb.shelf import default_folder, missing_packages
 from ..dnb.spec import SPEC_DOC, load, merge
 from ..dnb.theme import DROPS
+from ..state_store import atomic_write_text
 from ._meta import ToolRegistrar
 
 GUIDE = (
@@ -155,15 +157,25 @@ def _track(spec: dict[str, Any] | None, spec_path: str | None, idea: dict[str, A
     return data, song, _output_folder(folder), saved
 
 
+def _check_timing(bpm: float | None, first_bar_s: float | None) -> None:
+    if bpm is not None and (isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or not 60.0 <= bpm <= 240.0):
+        raise ValueError(f"bpm must be a number 60..240, got {bpm!r}")
+    if first_bar_s is not None and (isinstance(first_bar_s, bool) or not isinstance(first_bar_s, (int, float)) or not math.isfinite(first_bar_s) or first_bar_s < 0.0):
+        raise ValueError(f"first_bar_s must be a non-negative number, got {first_bar_s!r}")
+
+
 def _only(data: Mapping[str, Any], wanted: Sequence[str]) -> Any:
     """The song with just the sections whose name contains one of `wanted`."""
-    names = [str(section.get("name")) for section in data["sections"]]
+    names = [str(section.get("name") or "").strip() or f"Section {i}" for i, section in enumerate(data["sections"], 1)]
+    cleaned: list[str] = []
     for text in wanted:
-        if not any(text.lower() in name.lower() for name in names):
+        trimmed = str(text).strip()
+        if not trimmed or not any(trimmed.lower() in name.lower() for name in names):
             raise ValueError(f"sections: no section {text!r}; there are {', '.join(names)}")
+        cleaned.append(trimmed)
     # An exact name means that section alone: "Drop 1A" is not "Drop 1A+".
-    exact = {text.lower() for text in wanted} & {name.lower() for name in names}
-    parts = [text.lower() for text in wanted if text.lower() not in exact]
+    exact = {text.lower() for text in cleaned} & {name.lower() for name in names}
+    parts = [text.lower() for text in cleaned if text.lower() not in exact]
     return _load({**data, "sections": [section for section, name in zip(data["sections"], names, strict=True)
                                        if name.lower() in exact or any(part in name.lower() for part in parts)]})
 
@@ -191,6 +203,9 @@ class _CancelFlag(threading.Event):
         except JobCancelledError:
             return True
         return False
+
+    def raise_if_cancelled(self) -> None:
+        self._check()
 
     def wait(self, timeout: float | None = None) -> bool:
         """`render` waits a fraction of a second between two looks at `is_set`."""
@@ -318,7 +333,7 @@ def register(tools: ToolRegistrar) -> None:
             from ..mcp_ux import make_media_entry
 
             heard = preview(song, target, part=part)
-            saved.write_text(shelf.text_of(data), encoding="utf-8")
+            atomic_write_text(saved, shelf.text_of(data))
             return {"ok": True, "spec_path": str(saved), **heard,
                     "_media": [make_media_entry("audio", Path(heard["wav_path"]), label=f"{song.title} preview")]}
 
@@ -385,6 +400,7 @@ def register(tools: ToolRegistrar) -> None:
         `audio_separate_stems` with Demucs. Keep those files: the sounds of the study listen to
         them whenever it is built.
         """
+        _check_timing(bpm, first_bar_s)
         source = _guard_audio(path, "reference track")
         parts = {layer: _guard_audio(file, f"stems.{layer}") for layer, file in (stems or {}).items()}
         folder = _output_folder(output_dir)
@@ -395,7 +411,7 @@ def register(tools: ToolRegistrar) -> None:
         heard = reference.analyze(source, bpm=bpm, first_bar_s=first_bar_s, key=key, title=title, stems=parts)
         saved = shelf.settle(heard["spec"], folder)
         saved.parent.mkdir(parents=True, exist_ok=True)
-        saved.write_text(shelf.text_of(heard["spec"]), encoding="utf-8")
+        atomic_write_text(saved, shelf.text_of(heard["spec"]))
         return {"ok": True, "spec_path": str(saved), **heard}
 
     @tools.read("Compare DnB Track with Reference")
@@ -413,6 +429,7 @@ def register(tools: ToolRegistrar) -> None:
         `dnb_build(spec_path=..., changes=..., render=True)`. Tracks with the same form are
         compared bar by bar, others by kind of section (drop with drop). Needs the `[audio]` extra.
         """
+        _check_timing(bpm, first_bar_s)
         spec: dict[str, Any] | None = None
         notes: Mapping[str, Any] = {}
         if spec_path:

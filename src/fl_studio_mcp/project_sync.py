@@ -90,7 +90,7 @@ def _is_fl_running() -> bool:
     try:
         from . import fl_render
 
-        return int(fl_render.fl_instance_count()) > 0
+        return int(fl_render._check_fl_instance_count(fresh=True)) > 0
     except Exception:  # noqa: BLE001 - best-effort process check
         log.debug("Could not query running FL Studio instances", exc_info=True)
         return False

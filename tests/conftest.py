@@ -24,8 +24,17 @@ class _NoFLPopen(subprocess.Popen):
     """`subprocess.Popen` that refuses to start FL Studio."""
 
     def __init__(self, args: Any, *more: Any, **options: Any) -> None:
-        program = args if isinstance(args, (str, os.PathLike)) else next(iter(args), "")
-        if os.path.basename(str(program).strip('"')).lower() in ("fl64.exe", "fl.exe"):
+        if isinstance(args, (str, bytes, os.PathLike)):
+            program = args
+        else:
+            args = list(args)
+            program = args[0] if args else ""
+        if os.path.basename(os.fsdecode(program).strip('"')).lower() in (
+            "fl64.exe",
+            "fl.exe",
+            "fl64 (scaled).exe",
+            "osxfl",
+        ):
             raise AssertionError(f"a test tried to start FL Studio: {args}")
         super().__init__(args, *more, **options)
 

@@ -1934,3 +1934,52 @@ def test_save_that_did_not_reach_the_file_is_reported(monkeypatch: pytest.Monkey
     )
     assert result["ok"] is False and result["error"] == "save_not_detected"
     assert "another file" in result["hint"]
+
+
+def test_sync_handoff_save_and_prepare_probes_changed_flag_even_when_stale_wake_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Wake-only FL 2026 bridges report is_connected()==False after 5s idle; save_and_prepare
+    must still probe project.changedFlag so save_not_detected works."""
+    from fl_studio_mcp.tools import project as project_tools
+
+    monkeypatch.setattr(project_sync.sys, "platform", "win32")
+    tracker = project_sync.ProjectSyncTracker(persist=False)
+    flp = _song_flp(tmp_path / "a.flp", "Night Drive")
+    tracker.record_live_baseline(flp)
+
+    calls: list[str] = []
+
+    class WakeOnlyClient:
+        def is_connected(self) -> bool:
+            return False  # stale heartbeat on wake-only FL 2026
+
+        def call(self, action: str, **_params: Any) -> dict[str, Any]:
+            calls.append(action)
+            if action == "project.changedFlag":
+                return {"ok": True, "changed": True, "flag": 1}
+            if action == "project.save":
+                return {"ok": True}
+            return {"ok": True}
+
+    monkeypatch.setattr(project_tools, "get_client", lambda: WakeOnlyClient())
+    monkeypatch.setattr(project_tools, "_resolve_sync_path", lambda p, mode="read": (flp, None))
+    monkeypatch.setattr(project_tools, "_safe_record_console_sync", lambda _s: None)
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: True)
+    monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "Night Drive - FL Studio 2026")
+    monkeypatch.setattr(project_sync, "get_sync_tracker", lambda: tracker)
+
+    registered: dict[str, Any] = {}
+
+    class _Reg:
+        def read(self, *_a: Any, **_kw: Any) -> Any:
+            return lambda fn: registered.setdefault(fn.__name__, fn)
+
+        write = read
+
+    from fl_studio_mcp.tools.project import _sync as sync_tools
+
+    sync_tools.register(_Reg())
+    res = registered["project_sync_handoff"](mode="save_and_prepare", project_path=str(flp), wait_sec=0.1)
+    assert "project.changedFlag" in calls
+    assert res["ok"] is False and res["error"] == "save_not_detected"

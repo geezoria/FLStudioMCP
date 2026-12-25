@@ -478,14 +478,38 @@ def _toolset_names(toolsets: Any) -> list[str]:
 def _toolsets_with(toolsets: Any, extensions: Sequence[str]) -> str:
     """A client's `FLMCP_TOOLSETS` with the extensions added to what it selects already."""
     names = _toolset_names(toolsets) or ["compact"]
-    return ",".join([*names, *(name for name in extensions if name not in names)])
+    present = {name.lower() for name in names}
+    for name in extensions:
+        low = name.lower()
+        if low not in present:
+            names.append(name)
+            present.add(low)
+    return ",".join(names)
 
 
 def _args_for(args: list[str], toolsets: Any) -> list[str]:
     """How uvx starts a server whose toolsets name an extension: with the packages of the audio extra."""
-    if args == ["flmcp-studio"] and set(EXTENSIONS).intersection(_toolset_names(toolsets)):
+    selected = {name.lower() for name in _toolset_names(toolsets)}
+    if args == ["flmcp-studio"] and set(EXTENSIONS).intersection(selected):
         return ["--from", "flmcp-studio[audio]", *args]
     return args
+
+
+def _codex_existing_toolsets(path: Path) -> str | None:
+    """Existing `FLMCP_TOOLSETS` under `[mcp_servers.flmcp.env]` in Codex's TOML, if present."""
+    if not path.is_file():
+        return None
+    try:
+        from .codex_config import _loads
+
+        data = _loads()(path.read_text("utf-8-sig"))
+        env = data.get("mcp_servers", {}).get(SERVER_NAME, {}).get("env")
+        if isinstance(env, dict):
+            val = env.get(_TOOLSETS_ENV)
+            return val if isinstance(val, str) else None
+    except (OSError, ValueError, TypeError, ImportError, AttributeError):
+        return None
+    return None
 
 
 def _port_env(port: str | None) -> dict[str, str]:
@@ -517,7 +541,10 @@ def write_client_config(client: Client, command: str, args: list[str],
                         env: dict[str, str] | None = None, extensions: Sequence[str] = ()) -> str:
     if client.key == "codex":
         from .codex_config import update
-        return update(client.path, command, _args_for(args, ",".join(extensions)))
+
+        existing_toolsets = _codex_existing_toolsets(client.path)
+        effective = _toolsets_with(existing_toolsets, extensions) if extensions else existing_toolsets
+        return update(client.path, command, _args_for(args, effective))
     data: dict[str, Any] = {}
     if client.path.exists():
         raw = client.path.read_text("utf-8-sig").strip()
@@ -1440,6 +1467,9 @@ def cmd_console(a: argparse.Namespace) -> int:
 def cmd_jam(a: argparse.Namespace) -> int:
     from .dnb import shelf
 
+    if not 0 <= a.port <= 65535:
+        print(f"error: port must be 0..65535, got {a.port}", file=sys.stderr)
+        return 2
     folder = (Path(a.folder).expanduser() if a.folder else shelf.default_folder()).resolve()
     if a.wait is None:
         if missing := shelf.missing_packages():
@@ -1450,13 +1480,28 @@ def cmd_jam(a: argparse.Namespace) -> int:
         jam_server.serve(folder, port=a.port, track=a.track, browser=not a.no_browser)
         return 0
 
+    if not math.isfinite(a.wait) or a.wait < 0:
+        print(f"error: --wait must be a non-negative finite number of seconds, got {a.wait!r}", file=sys.stderr)
+        return 2
+
     from .dnb.jam import Jam
 
     try:
-        track = a.track or next((row["name"] for row in shelf.tracks(folder)), None)
-        if track is None:
-            raise ValueError(f"there is no track in {folder}")
-        news = Jam(folder / shelf.folder_name(track)).news(mark=False, seconds=a.wait)
+        rows = shelf.tracks(folder)
+        if a.track:
+            needle = a.track.strip().lower()
+            track = next((row["name"] for row in rows if row["name"].lower() == needle), None)
+            if track is None:
+                clean = shelf.folder_name(a.track)
+                if clean == a.track.strip() and (folder / clean / f"{clean}.json").is_file():
+                    track = clean
+                else:
+                    raise ValueError(f"there is no track {a.track!r} in {folder}")
+        else:
+            track = next((row["name"] for row in rows), None)
+            if track is None:
+                raise ValueError(f"there is no track in {folder}")
+        news = Jam(folder / track).news(mark=False, seconds=a.wait)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

@@ -24,7 +24,7 @@ def step_undo_history(client: Any, action: str) -> Any:
     the step; its reply comes back unchanged.
     """
     reply = client.call(action)
-    if not isinstance(reply, dict) or "history_before" not in reply:
+    if not isinstance(reply, dict) or reply.get("ok") is False or "history_before" not in reply:
         return reply
     reply = dict(reply)
     before = _place(reply.pop("history_before"))

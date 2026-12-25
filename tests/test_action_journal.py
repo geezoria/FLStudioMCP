@@ -596,3 +596,33 @@ def test_rollback_fails_when_the_undo_history_does_not_move(monkeypatch):
     _loaded_instrument(j)
     out = j.rollback(steps=1, dry_run=False, allow_global_undo=True)
     assert out["ok"] is False and "FL undid 2 of 3 steps" in json.dumps(out)
+
+
+def test_partial_fl_undo_downgrades_to_manual_and_persists(monkeypatch, tmp_path):
+    from fl_studio_mcp import undo_history
+
+    monkeypatch.setattr(undo_history, "_CONFIRM_SEC", 0.0)
+    persist_path = tmp_path / "journal.json"
+    client = _UndoClient(depth=2)
+    monkeypatch.setattr(action_journal, "get_client", lambda: client)
+
+    j = ActionJournal(persist_path=persist_path)
+    _loaded_instrument(j, undo_steps=3)
+
+    first = j.rollback(steps=1, dry_run=False, allow_global_undo=True)
+    assert first["ok"] is False and client.undone == 2
+
+    # Entry is downgraded to manual so a repeated rollback cannot undo older edits.
+    entry = j.history()["entries"][0]
+    assert entry["strategy"] == "manual" and entry["rolled_back"] is False
+    assert "Partially rolled back (2 of 3 FL undo steps ran)" in entry["note"]
+
+    # Repeating rollback in-memory or after reload must NOT call project.undo again.
+    client.depth = 9
+    second = j.rollback(steps=1, dry_run=False, allow_global_undo=True)
+    assert second["ok"] is False and client.undone == 2
+
+    reloaded = ActionJournal(persist_path=persist_path)
+    assert reloaded.history()["entries"][0]["strategy"] == "manual"
+    third = reloaded.rollback(steps=1, dry_run=False, allow_global_undo=True, allow_prior_session=True)
+    assert third["ok"] is False and client.undone == 2

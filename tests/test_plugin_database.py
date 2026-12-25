@@ -211,3 +211,40 @@ def test_instrument_file_checks_the_preset_not_the_plugin(instruments, tmp_path)
     assert found.path == bass and found.plugin == "Sytrus"
     with pytest.raises(ValueError, match="mixer_load_effect"):
         plugin_database.instrument_file("Sytrus", str(room))
+
+
+def test_resolve_and_resolve_preset_block_relative_traversal_outside_root(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.fst"
+    outside.write_bytes(GENERATOR)
+    db_root = tmp_path / "nested" / "Plugin database"
+    preset_root = tmp_path / "nested" / "Presets"
+    cwd = tmp_path / "other" / "deep" / "inner"
+    for d in (db_root, preset_root, cwd):
+        d.mkdir(parents=True)
+    monkeypatch.chdir(cwd)
+
+    with pytest.raises(ValueError, match="preset not found"):
+        plugin_database.resolve("../../outside.fst", kind="generator", root=db_root)
+    with pytest.raises(ValueError, match="preset not found"):
+        plugin_database.resolve_preset("../../outside.fst", kind="generator", preset_roots=[("user", preset_root)])
+    with pytest.raises(ValueError, match="preset not found"):
+        plugin_database.resolve_preset("../../outside.fst", kind="mixer", mixer_roots=[("user", preset_root)])
+
+
+def test_resolve_and_resolve_preset_reject_empty_query(database, tmp_path):
+    with pytest.raises(ValueError, match="must not be empty"):
+        plugin_database.resolve("   ", kind="generator", root=database)
+    with pytest.raises(ValueError, match="must not be empty"):
+        plugin_database.resolve_preset("   ", plugin="Sytrus", preset_roots=[("user", tmp_path)])
+
+
+@pytest.mark.parametrize("data", [
+    b"FLhd" + struct.pack("<IH", 6, 0x20),  # truncated 10-byte channel header without FLdt
+    b"FLhd" + struct.pack("<IH", 6, 0x40),  # truncated 10-byte mixer header without FLdt
+    b"FLhd" + struct.pack("<IHHH", 6, 0x20, 1, 96) + b"XXXX" + struct.pack("<I", 0),  # bogus chunk magic
+    b"FLhd" + struct.pack("<IHHH", 0, 0x30, 1, 96) + b"FLdt" + struct.pack("<I", 0),  # header_len < 6
+])
+def test_fst_content_kind_rejects_truncated_and_bogus_headers(tmp_path, data):
+    path = tmp_path / "bad.fst"
+    path.write_bytes(data)
+    assert plugin_database.fst_content_kind(path) is None

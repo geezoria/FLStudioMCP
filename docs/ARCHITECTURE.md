@@ -7,7 +7,7 @@
 | `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **292 capabilities**, or `FLMCP_TOOLSETS=all` for all **292** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **15 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, calls the FL API, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete / edit notes) is importable. |
-| CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
+| CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall / console / jam`. With no arguments it starts the server. |
 
 ## Why a file transport
 

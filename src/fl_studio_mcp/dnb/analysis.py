@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from .dsp import SR, np, signal
+from .dsp import SR, np, signal, stereo
 
 STEPS = 16
 # Frames of the fast spectrum: 5.8 ms apart, 23 ms long.
@@ -111,14 +111,18 @@ def _flux(power: Any) -> Any:
 
 def _tempo(flux: Any, low: float, high: float) -> tuple[float, float]:
     """Constant tempo from the pulse of the whole track, and how clear that pulse is."""
+    if not (math.isfinite(low) and math.isfinite(high) and 0.0 < low < high):
+        raise ValueError(f"tempo_range must be (low, high) with 0 < low < high, got {(low, high)!r}")
     size = 2 ** 21
     spectrum = np.abs(np.fft.rfft(flux, size))
     hz = np.arange(len(spectrum)) * SR / _HOP / size
     bpm = np.arange(low, high, 0.01)
     score = sum(np.interp(bpm * rate / 60.0, hz, spectrum) for rate in (0.5, 1.0, 2.0, 4.0))
     best = float(bpm[score.argmax()])
+    med = float(np.median(score))
+    clarity = float(score.max() / med) if med > 1e-12 else 0.0
     # Producers use round tempos; a short file can't tell 173.99 from 174.
-    return (round(best) if abs(best - round(best)) < 0.06 else best), float(score.max() / np.median(score))
+    return (round(best) if abs(best - round(best)) < 0.06 else best), clarity
 
 
 def _hits(power: Any, starts: Any) -> tuple[Any, Any, Any, float]:
@@ -266,7 +270,7 @@ def _growls(power: Any, grid: Grid, snare: Any, loud: float) -> Any:
 
 def balance(x: Any, from_s: float, to_s: float) -> tuple[dict[str, float], float, float]:
     """RMS per band, overall RMS and side/mid ratio of a stretch of audio, in dB."""
-    part = x[max(0, round(from_s * SR)):max(1, round(to_s * SR))]
+    part = stereo(np.asarray(x, dtype=float))[max(0, round(from_s * SR)):max(1, round(to_s * SR))]
     if len(part) < 256:
         return dict.fromkeys(BALANCE, -90.0), -90.0, -60.0
     spectrum = (np.abs(np.fft.rfft(part, axis=0)) ** 2).sum(axis=1) / len(part) ** 2
@@ -285,14 +289,25 @@ def beat_gaps(x: Any, starts_s: Any, beat_s: float) -> Any:
     This is what makes a drop hit. Finished drops have 16 to 25 dB; around 10 the basses run into each
     other and the drums drown, however good the balance of the whole looks.
     """
+    starts = np.asarray(starts_s, dtype=float)
+    if not len(starts):
+        return np.zeros(0)
+    raw = np.asarray(x, dtype=float)
+    mono = raw.mean(axis=1) if raw.ndim == 2 else raw
     size = round(0.008 * SR)
+    lo_idx = (max(0, round((float(np.min(starts)) - 0.25) * SR)) // size) * size
+    hi_idx = min(len(mono), round((float(np.max(starts)) + max(0.0, beat_s) + 0.05) * SR))
+    if hi_idx <= lo_idx:
+        return np.zeros(len(starts))
+    segment = mono[lo_idx:hi_idx]
+    shifted = starts - lo_idx / SR
     found = []
     for band in ((300.0, 1000.0), (1000.0, 8000.0)):
-        part = signal.sosfilt(signal.butter(3, band, "band", output="sos", fs=SR), x.mean(axis=1))
+        part = signal.sosfilt(signal.butter(3, band, "band", output="sos", fs=SR), segment)
         count = len(part) // size
         level = _db((part[:count * size].reshape(count, size) ** 2).mean(axis=1) + 1e-3 * _FLOOR)
-        edges = np.round(np.stack([starts_s, np.asarray(starts_s) + beat_s]) * SR / size).astype(int)
-        beats = [level[max(0, a):max(1, b)] for a, b in edges.T]
+        edges = np.round(np.stack([shifted, shifted + beat_s]) * SR / size).astype(int)
+        beats = [level[max(0, a):max(0, b)] for a, b in edges.T]
         found.append([float(np.subtract(*np.percentile(beat, (95, 8)))) if len(beat) else 0.0 for beat in beats])
     return np.mean(found, axis=0)
 
@@ -320,7 +335,7 @@ def strikes(power: Any, hits_s: Any, *, seek_s: float = 0.0) -> tuple[Any, Any]:
         mean = (total[np.where(inside, b, 0)] - total[np.where(inside, a, 0)]) / (round((to_s - from_s) * SR))
         return np.where(inside, _db(mean) - 0.691, np.nan)
 
-    if seek_s and len(hits):
+    if seek_s > 0.0 and len(hits):
         shifts = np.arange(-seek_s, seek_s + 1e-9, 0.002)
         rises = np.nan_to_num(np.stack([level(hits + s, 0.0, 0.008) - level(hits + s, -0.008, 0.0) for s in shifts]), nan=-99.0)
         hits = hits + shifts[rises.argmax(axis=0)]
@@ -335,7 +350,7 @@ def _punch(x: Any, grid: Grid, snare: Any) -> Any:
     for bar in np.unique(at // STEPS):
         a, b = (max(0, round((grid.start_s + n * grid.bar_s) * SR)) for n in (bar, bar + 1))
         rows = heard[(at // STEPS == bar) & np.isfinite(heard).all(axis=1)]
-        if len(rows):
+        if b > a and len(rows):
             out[bar] = np.median(rows, axis=0) - (float(_db(power[a:b].mean())) - 0.691)
     return out
 
@@ -343,10 +358,19 @@ def _punch(x: Any, grid: Grid, snare: Any) -> Any:
 def read(x: Any, *, bpm: float | None = None, first_bar_s: float | None = None,
          tempo_range: tuple[float, float] = (155.0, 185.0)) -> Reading:
     """Listen to a whole track (`(samples, 2)` at `SR`)."""
+    x = stereo(np.asarray(x, dtype=float))
     if len(x) < 4 * SR:
         raise ValueError("the audio is shorter than 4 seconds")
+    if not np.all(np.isfinite(x)):
+        raise ValueError("the audio contains non-finite values")
     if float(np.max(np.abs(x))) < 1e-4:
         raise ValueError("the audio is silent")
+    if bpm is not None and (isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or not 20.0 <= bpm <= 400.0):
+        raise ValueError(f"bpm must be a number 20..400, got {bpm!r}")
+    if first_bar_s is not None and (
+        isinstance(first_bar_s, bool) or not isinstance(first_bar_s, (int, float)) or not math.isfinite(first_bar_s) or first_bar_s >= len(x) / SR
+    ):
+        raise ValueError(f"first_bar_s must be inside the audio, got {first_bar_s!r}")
     power = _bands(x)
     grid = _find_grid(x, power, bpm, first_bar_s, tempo_range)
     kick, snare, top, loud = _hits(power, grid.steps())

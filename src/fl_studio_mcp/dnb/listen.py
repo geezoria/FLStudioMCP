@@ -102,6 +102,9 @@ def _path(cost: Any) -> Any:
 
 def follow(x: Any) -> Track:
     """Pitch, voicing, level and attacks of a mono signal at `RATE`."""
+    x = np.asarray(x)
+    if not len(x) or not np.all(np.isfinite(x)):
+        raise ValueError("audio contains non-finite or empty samples")
     x = signal.sosfilt(signal.butter(2, 50.0, "hp", fs=RATE, output="sos"), x)
     yin = _yin(x)
     low, high = 12.0 * math.log2(_LOW_HZ / 440.0) + 69.0, 12.0 * math.log2(_HIGH_HZ / 440.0) + 69.0
@@ -176,6 +179,8 @@ _EARLY_S = 0.021  # the analysis window hears a note this much after it starts
 
 def _segments(track: Track, taste: Taste) -> list[tuple[int, int, int]]:
     """Runs of frames `(first, last + 1, state)`; two copies of every pitch let one follow itself."""
+    if not len(track.pitch):
+        return []
     low, high = math.floor(np.min(track.pitch)) - 1, math.ceil(np.max(track.pitch)) + 1
     grid = np.arange(low, high, 1.0 / 3.0)
     size = len(grid)
@@ -208,7 +213,10 @@ def _segments(track: Track, taste: Taste) -> list[tuple[int, int, int]]:
 
 def sung_notes(x: Any, taste: Taste | None = None) -> list[Sung]:
     """The notes of a hummed, sung or whistled mono signal at `RATE`."""
-    return notes_of(follow(x), taste) if len(x) >= RATE // 5 and np.abs(x).max() > 1e-4 else []
+    x = np.asarray(x)
+    if not np.all(np.isfinite(x)):
+        raise ValueError("audio contains non-finite samples")
+    return notes_of(follow(x), taste) if len(x) >= RATE // 5 and float(np.abs(x).max()) > 1e-4 else []
 
 
 def notes_of(track: Track, taste: Taste | None = None) -> list[Sung]:
@@ -257,7 +265,7 @@ def _starts(x: Any, level: Any) -> list[int]:
     apart, quiet = round(_APART_S * RATE / _FINE), np.percentile(level, 98) - _QUIET_DB
     out: list[int] = []
     for i in np.flatnonzero(rise > _RISE_DB):
-        if rise[i] >= rise[max(0, i - apart): i + apart + 1].max() and level[i:i + 12].max() > quiet and (not out or i - out[-1] >= apart):
+        if i < len(level) and rise[i] >= rise[max(0, i - apart): i + apart + 1].max() and level[i:i + 12].max() > quiet and (not out or i - out[-1] >= apart):
             out.append(int(i))
     return out
 
@@ -287,7 +295,10 @@ def _drum_shapes(x: Any, starts: list[int], edges: list[float]) -> Any:
 
 def drum_hits(x: Any) -> list[Tap]:
     """The hits of a beatboxed or tapped mono signal at `RATE`, each as a kick, a snare or a hat."""
-    if len(x) < RATE // 10 or np.abs(x).max() < 1e-4:
+    x = np.asarray(x)
+    if not np.all(np.isfinite(x)):
+        raise ValueError("audio contains non-finite samples")
+    if len(x) < RATE // 10 or float(np.abs(x).max()) < 1e-4:
         return []
     level = 10.0 * np.log10(np.convolve(x ** 2, np.ones(256) / 256, "same")[::_FINE] + 1e-10)
     starts = [i for i in _starts(x, level) if i * _FINE < len(x) - 0.03 * RATE]

@@ -66,12 +66,19 @@ def _beyond(value: float, usual: float) -> float:
 
 def compared(options: Sequence[Mapping[str, float]]) -> list[dict[str, float]]:
     """Only the traits that all options have and that tell them apart."""
+    if not options:
+        return []
     shared = [name for name in options[0] if all(name in one for one in options) and max(one[name] for one in options) - min(one[name] for one in options) >= 0.05]
     return [{name: one[name] for name in shared} for one in options]
 
 
 def called(place: str) -> str:
     return _CALLED.get(place, place)
+
+
+def _known_trait(name: str) -> bool:
+    place, _, axis = name.partition(".")
+    return place in PLACES and axis in WORDS
 
 
 @dataclass(frozen=True)
@@ -86,7 +93,7 @@ class Leaning:
 
     def told(self) -> dict[str, float]:
         """What is clear enough to be said, the clearest first."""
-        clear = {name: abs(value) / self.unsure[name] for name, value in self.ideal.items() if abs(value) >= _TOLD}
+        clear = {name: abs(value) / max(self.unsure[name], 1e-9) for name, value in self.ideal.items() if abs(value) >= _TOLD}
         return {name: self.ideal[name] for name in sorted(clear, key=lambda name: -clear[name]) if clear[name] >= _SURE}
 
     def far(self, found: Mapping[str, float]) -> float:
@@ -96,21 +103,36 @@ class Leaning:
 
 def lean(picks: Sequence[Pick], weights: Sequence[float]) -> Leaning:
     """Fit the best place to the picks: a multinomial logit with `-_SHARP / 2 * distance ** 2` as the liking."""
-    names = sorted({name for options, _ in picks for name in options[0]})
+    valid: list[tuple[list[dict[str, float]], int, float]] = []
+    for (options, picked), w in zip(picks, weights, strict=False):
+        if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w <= 0.0:
+            continue
+        if not options or isinstance(picked, bool) or not isinstance(picked, int) or not 0 <= picked < len(options):
+            continue
+        cleaned = [{k: max(-5.0, min(5.0, float(v))) for k, v in one.items()
+                    if isinstance(k, str) and not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)}
+                   for one in options if isinstance(one, Mapping)]
+        if len(cleaned) != len(options) or not any(cleaned):
+            continue
+        valid.append((cleaned, picked, float(w)))
+    names = sorted({name for options, _, _ in valid for option in options for name in option})
     if not names:
         return Leaning({}, {})
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError:
+        return Leaning({}, {})
 
-    most, column = max(len(options) for options, _ in picks), {name: i for i, name in enumerate(names)}
-    x = np.zeros((len(picks), most, len(names)))
-    missing = np.ones((len(picks), most), bool)
-    for n, (options, _) in enumerate(picks):
+    most, column = max(len(options) for options, _, _ in valid), {name: i for i, name in enumerate(names)}
+    x = np.zeros((len(valid), most, len(names)))
+    missing = np.ones((len(valid), most), bool)
+    for n, (options, _, _) in enumerate(valid):
         missing[n, :len(options)] = False
         for i, option in enumerate(options):
             for name, at in option.items():
                 x[n, i, column[name]] = at
-    weight = np.asarray(weights, float)
-    picked = x[np.arange(len(picks)), [i for _, i in picks]]
+    weight = np.asarray([w for _, _, w in valid], float)
+    picked = x[np.arange(len(valid)), [i for _, i, _ in valid]]
     prior = np.eye(len(names)) / (_SHARP * _WIDE) ** 2
     pull, curve = np.zeros(len(names)), prior
     for _ in range(25):
@@ -124,9 +146,57 @@ def lean(picks: Sequence[Pick], weights: Sequence[float]) -> Leaning:
         pull = pull + step * min(1.0, 3.0 / (float(np.abs(step).max()) + 1e-9))
         if np.abs(step).max() < 1e-3:
             break
-    unsure = np.sqrt(np.diag(np.linalg.inv(curve))) / _SHARP
+    unsure = np.sqrt(np.maximum(np.diag(np.linalg.inv(curve)), 1e-18)) / _SHARP
     # Beyond the ends of an axis there is nothing to hear.
     return Leaning({name: max(-1.0, min(1.0, float(pull[i] / _SHARP))) for name, i in column.items()}, {name: float(unsure[i]) for name, i in column.items()})
+
+
+def _clean_pick(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    options = raw.get("options")
+    picked = raw.get("picked")
+    if not isinstance(options, list) or not options or isinstance(picked, bool) or not isinstance(picked, int) or not 0 <= picked < len(options):
+        return None
+    cleaned: list[dict[str, float]] = []
+    for one in options:
+        if not isinstance(one, Mapping):
+            return None
+        cleaned.append({k: float(v) for k, v in one.items()
+                        if isinstance(k, str) and not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)})
+    if not any(cleaned):
+        return None
+    at = raw.get("at")
+    return {
+        "at": float(at) if not isinstance(at, bool) and isinstance(at, (int, float)) and math.isfinite(at) else 0.0,
+        "search": str(raw.get("search") or ""),
+        "options": cleaned,
+        "picked": picked,
+    }
+
+
+def _clean_said(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    next_id = 1
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        text_val = str(item.get("text") or "").strip()[:400]
+        if not text_val:
+            continue
+        raw_id = item.get("id")
+        note_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else next_id
+        next_id = max(next_id, note_id + 1)
+        at = item.get("at")
+        out.append({
+            "id": note_id,
+            "text": text_val,
+            "by": str(item.get("by") or "you"),
+            "at": float(at) if not isinstance(at, bool) and isinstance(at, (int, float)) and math.isfinite(at) else 0.0,
+        })
+    return out
 
 
 class Taste:
@@ -135,26 +205,53 @@ class Taste:
     def __init__(self, folder: Path) -> None:
         self.file = Path(folder) / "taste.json"
 
+    def _text(self) -> str:
+        """The file as it is, or nothing if there is none. Windows may keep it busy for a moment while somebody replaces it."""
+        for wait in (0.02, 0.1, 0.5):
+            try:
+                return self.file.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return ""
+            except PermissionError:
+                time.sleep(wait)
+        return self.file.read_text(encoding="utf-8")
+
     def read(self) -> dict[str, Any]:
         try:
-            found = json.loads(self.file.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+            return self._read(self._text())
+        except OSError:
+            return self._read("")
+
+    def _read(self, text: str) -> dict[str, Any]:
+        try:
+            found = json.loads(text)
+        except ValueError:
             found = {}
-        return {"on": True, "picks": [], "said": [], **(found if isinstance(found, dict) else {})}
+        if not isinstance(found, dict):
+            found = {}
+        raw_on = found.get("on", True)
+        raw_picks = found.get("picks")
+        picks = [clean for item in (raw_picks if isinstance(raw_picks, list) else ()) if (clean := _clean_pick(item)) is not None]
+        return {"on": raw_on if isinstance(raw_on, bool) else True, "picks": picks[-_KEPT:], "said": _clean_said(found.get("said"))}
 
     @contextmanager
     def _change(self) -> Iterator[dict[str, Any]]:
         with state_lock("taste", base_dir=self.file.parent, always_lock=True, timeout=15.0):
-            state = self.read()
+            existing = self._text()  # What can't be read must not be written over.
+            state = self._read(existing)
             yield state
-            atomic_write_text(self.file, json.dumps(state, ensure_ascii=False, indent=1))
+            after = json.dumps(state, ensure_ascii=False, indent=1, allow_nan=False)
+            if after != existing:
+                atomic_write_text(self.file, after)
 
     def learn(self, options: Sequence[Mapping[str, float]], picked: int, search: str) -> None:
         """Remember that of these `traits` number `picked` was chosen by ear. `search` names what the pick was a part of."""
-        if not options[0] or not self.read()["on"]:
+        if not options or not options[0] or isinstance(picked, bool) or not isinstance(picked, int) or not 0 <= picked < len(options):
             return
         with self._change() as state:
-            state["picks"] = [*state["picks"], {"at": round(time.time(), 1), "search": search, "options": [dict(one) for one in options], "picked": picked}][-_KEPT:]
+            if not state["on"]:
+                return
+            state["picks"] = [*state["picks"], {"at": round(time.time(), 1), "search": str(search), "options": [dict(one) for one in options], "picked": picked}][-_KEPT:]
 
     def leaning(self, own: Sequence[Pick] = (), search: str | None = None) -> Leaning:
         """What the picks say so far. `own` are those of the search going on, which count fully, also when the memory is off."""
@@ -165,7 +262,7 @@ class Taste:
     def told(self) -> dict[str, Any]:
         """All of it in words: `leans` one by one, so that each can be taken back, and what was `said`."""
         state = self.read()
-        leans = [{"trait": name, "text": text(name, best)} for name, best in self.leaning().told().items()]
+        leans = [{"trait": name, "text": text(name, best)} for name, best in self.leaning().told().items() if _known_trait(name)]
         return {"on": state["on"], "picks": len(state["picks"]), "leans": leans, "said": state["said"]}
 
     def towards(self, spec: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
@@ -183,34 +280,47 @@ class Taste:
 
     # --- by hand -------------------------------------------------------------------------------
 
+    def _apply_forget(self, state: dict[str, Any], what: str | int | None) -> None:
+        if what is None:
+            state["picks"] = []
+        elif isinstance(what, int) and not isinstance(what, bool):
+            if not any(one["id"] == what for one in state["said"]):
+                raise ValueError(f"there is no note {what} on the taste")
+            state["said"] = [one for one in state["said"] if one["id"] != what]
+        elif isinstance(what, str):
+            place, _, axis = what.partition(".")
+            if place not in PLACES or axis not in WORDS:
+                raise ValueError(f"there is nothing called {what!r} to forget; it is a place and what it is like, such as 'growl.bright'")
+            # Only what was picked up to now: a taste can still change to it.
+            for pick in state["picks"]:
+                pick["options"] = [{name: at for name, at in one.items() if name != what} for one in pick["options"]]
+            state["picks"] = [pick for pick in state["picks"] if any(pick["options"])]
+        else:
+            raise ValueError(f"cannot forget {what!r}; give a trait, a note number, or 'all'")
+
     def correct(self, said: Mapping[str, Any], by: str = "you") -> None:
         """Any of `say` (words to keep), `forget` (a trait, the id of a note, or 'all') and `on`."""
         if unknown := sorted(set(said) - {"say", "forget", "on"}):
             raise ValueError(f"a taste can be told to say, forget or be on, not {unknown[0]!r}")
-        if said.get("forget") is not None:
-            self.forget(None if said["forget"] == "all" else said["forget"])
+        note_text: str | None = None
         if said.get("say"):
-            self.say(said["say"], by)
-        if said.get("on") is not None:
-            self.switch(said["on"] is True)
+            note_text = str(said["say"]).strip()[:400]
+            if not note_text:
+                raise ValueError("the note is empty")
+        if said.get("on") is not None and not isinstance(said["on"], bool):
+            raise ValueError(f"on must be true or false, got {said['on']!r}")
+        with self._change() as state:
+            if said.get("forget") is not None:
+                self._apply_forget(state, None if said["forget"] == "all" else said["forget"])
+            if note_text is not None:
+                state["said"].append({"id": 1 + max((one["id"] for one in state["said"]), default=0), "text": note_text, "by": by, "at": round(time.time(), 1)})
+            if said.get("on") is not None:
+                state["on"] = said["on"]
 
     def forget(self, what: str | int | None = None) -> None:
         """Take back one trait (`growl.bright`), one of the notes by its id, or everything learned (None)."""
         with self._change() as state:
-            if what is None:
-                state["picks"] = []
-            elif isinstance(what, int):
-                if not any(one["id"] == what for one in state["said"]):
-                    raise ValueError(f"there is no note {what} on the taste")
-                state["said"] = [one for one in state["said"] if one["id"] != what]
-            else:
-                place, _, axis = what.partition(".")
-                if place not in PLACES or axis not in WORDS:
-                    raise ValueError(f"there is nothing called {what!r} to forget; it is a place and what it is like, such as 'growl.bright'")
-                # Only what was picked up to now: a taste can still change to it.
-                for pick in state["picks"]:
-                    pick["options"] = [{name: at for name, at in one.items() if name != what} for one in pick["options"]]
-                state["picks"] = [pick for pick in state["picks"] if pick["options"][0]]
+            self._apply_forget(state, what)
 
     def say(self, words: str, by: str) -> None:
         """Keep something about the taste that no axis can say: 'loves ragga shouts, hates risers'."""

@@ -880,6 +880,8 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
                     notes.append(note)
                 if crashed or not _crashed(rc):
                     return rc
+                if _cancelled(cancel_event):
+                    raise RenderCancelled()
                 # FL 26.2.3 sometimes crashes in FLEngine_x64.dll on a project it renders fine the next time.
                 crashed = True
                 notes.append("FL crashed during the render and was started again.")
@@ -919,11 +921,15 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         except subprocess.TimeoutExpired:
             out_err: dict[str, Any] = {"ok": False, "error": "Render timed out",
                                        "hint": "Check missing plugins or increase timeout_sec."}
+            if notes:
+                out_err["note"] = " ".join(notes)
             if warnings:
                 out_err["warnings"] = warnings
             return out_err
         except OSError as exc:
             out_err = {"ok": False, "error": str(exc), "hint": "Check executable path and permissions."}
+            if notes:
+                out_err["note"] = " ".join(notes)
             if warnings:
                 out_err["warnings"] = warnings
             return out_err
@@ -934,6 +940,8 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
                                       "hint": "Check FL licensing, project media, plugins and render settings."}
             if multi:
                 failed["missing_formats"] = missing
+            if notes:
+                failed["note"] = " ".join(notes)
             if warnings:
                 failed["warnings"] = warnings
             return failed
@@ -943,6 +951,8 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
                 "hint": "Audio rendered fine but was not kept. Check the project's media paths, "
                         "or render without export_zip.",
             }
+            if notes:
+                zip_err["note"] = " ".join(notes)
             if warnings:
                 zip_err["warnings"] = warnings
             return zip_err

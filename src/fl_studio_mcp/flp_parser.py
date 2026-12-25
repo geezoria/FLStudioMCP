@@ -369,20 +369,26 @@ def _read(file: Path) -> bytes:
 
 
 def song_title(path: str | Path) -> str | None:
-    """The song title from FL's Project info, or None. Reads no further than that event.
+    """The song title from FL's Project info, or None. Parses no further than that event.
 
     Raises ValueError or OSError when the file can't be read as a project.
     """
-    data = _read(Path(path))
-    if data[:4] != b"FLhd" or data[14:18] != b"FLdt":
+    data = _read(Path(path).expanduser())
+    if len(data) < 22 or data[:4] != b"FLhd" or data[14:18] != b"FLdt":
         raise ValueError("Unsupported FLP header or missing FLdt chunk")
+    size, fmt, _channel_count, ppq = struct.unpack_from("<IHHH", data, 4)
+    if size != 6 or fmt != 0 or ppq == 0:
+        raise ValueError("Unsupported FLP header or format")
+    dt_len = struct.unpack_from("<I", data, 18)[0]
     unicode = False
-    for key, raw in _events(memoryview(data)[22:]):
+    for key, raw in _events(memoryview(data)[22 : 22 + dt_len]):
         if key == 199:
             version = tuple(int(v) for v in re.findall(r"\d+", _string(raw, False))[:3])
             unicode = version >= (11, 5)
         elif key == 194:
             return _string(raw, unicode) or None
+    if dt_len > len(data) - 22:
+        raise ValueError("Incomplete or inconsistent FLdt chunk length")
     return None
 
 

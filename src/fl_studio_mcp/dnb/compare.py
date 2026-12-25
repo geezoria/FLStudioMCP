@@ -202,20 +202,24 @@ def changes_of(song: Song, advice: Sequence[Mapping[str, Any]]) -> dict[str, Any
     out: dict[str, Any] = {}
     for item in advice:
         for bus, by in item.get("mix", {}).items():
-            out.setdefault("mix", {})[bus] = round(song.mix.get(bus, 0.0) + by, 1)
+            cur = out.get("mix", {}).get(bus, song.mix.get(bus, 0.0))
+            out.setdefault("mix", {})[bus] = round(max(-60.0, min(12.0, cur + by)), 1)
         if by := item.get("drive_db"):
-            out["master"] = {"drive_db": round(song.master["drive_db"] + by, 1)}
+            cur = out.get("master", {}).get("drive_db", song.master["drive_db"])
+            out["master"] = {"drive_db": round(max(-24.0, min(24.0, cur + by)), 1)}
         if item.get("breath_ms"):
             out["breath_ms"] = item["breath_ms"]
         for name, by in item.get("music", {}).items():
             for section in (s for s in song.sections if s.name == name):
-                first, last = (round(min(12.0, level + by), 1) for level in section.level.get("music", (0.0, 0.0)))
+                prev = out.get("sections", {}).get(name, {}).get("level", {}).get("music")
+                pair = (tuple(prev) if isinstance(prev, list) else (prev, prev)) if prev is not None else section.level.get("music", (0.0, 0.0))
+                first, last = (round(max(-60.0, min(12.0, level + by)), 1) for level in pair)
                 out.setdefault("sections", {})[name] = {"level": {"music": first if first == last else [first, last]}}
     return out
 
 
 @lru_cache(maxsize=4)
-def _heard(path: str, _changed: int, bpm: float | None, first_bar_s: float | None) -> tuple[Reading, dict[str, Any]]:
+def _heard(path: str, _changed: int, _size: int, bpm: float | None, first_bar_s: float | None) -> tuple[Reading, dict[str, Any]]:
     from ..loudness import measure
 
     return analysis.read(read_audio(path), bpm=bpm, first_bar_s=first_bar_s), measure(path)
@@ -223,7 +227,12 @@ def _heard(path: str, _changed: int, bpm: float | None, first_bar_s: float | Non
 
 def heard(path: str | Path, bpm: float | None = None, first_bar_s: float | None = None) -> tuple[Reading, dict[str, Any]]:
     """A finished track as `analysis` reads it, and its loudness. Asking for the same file again is free."""
-    return _heard(str(path), Path(path).stat().st_mtime_ns, bpm, first_bar_s)
+    try:
+        resolved = Path(path).expanduser().resolve()
+        st = resolved.stat()
+    except OSError as exc:
+        raise ValueError(f"cannot read audio from {path}: {exc}") from exc
+    return _heard(str(resolved), st.st_mtime_ns, st.st_size, bpm, first_bar_s)
 
 
 def compare(render: str | Path, reference: str | Path, *, spec: Mapping[str, Any] | None = None, bpm: float | None = None,

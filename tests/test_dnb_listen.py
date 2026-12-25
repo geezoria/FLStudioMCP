@@ -164,3 +164,47 @@ def test_the_scale_of_a_tune_and_its_relative():
     assert fit.relative("G major") == "E minor" and fit.relative("E minor") == "E minor"
     heard = fit.tuned([64.4, 67.38, 69.42, 71.4, 66.4], [1, 1, 1, 2, 0.5])
     assert heard.notes == (64, 67, 69, 71, 66) and heard.cents == pytest.approx(40, abs=4)
+
+
+def test_drum_hits_handles_exact_hop_multiple_length():
+    from fl_studio_mcp.dnb import listen
+
+    x = np.zeros(128 * 100)
+    x[-1] = 1.0
+    assert isinstance(listen.drum_hits(x), list)
+
+
+def test_listen_rejects_non_finite_audio():
+    from fl_studio_mcp.dnb import listen
+
+    for bad in (np.full(5000, np.nan), np.full(5000, np.inf)):
+        for fn in (listen.follow, listen.sung_notes, listen.drum_hits):
+            with pytest.raises(ValueError, match="non-finite"):
+                fn(bad)
+
+
+def test_take_major_flat_keys_and_param_validation(tmp_path):
+    assert take._major("Bb minor") == "C# major"
+    assert take._major("Eb minor") == "F# major"
+    assert take._major("C major") == "C major"
+    for bad_click in ({"bpm": 0}, {"bpm": float("nan")}, {"bpm": True}, {"bpm": 174, "bars": 0}, {"bpm": 174, "bars": True}):
+        with pytest.raises(ValueError):
+            take.Click(**bad_click)
+    wav = tmp_path / "tone.wav"
+    sf.write(wav, 0.3 * np.sin(2 * np.pi * 440 * np.arange(RATE) / RATE), RATE)
+    for opts in ({"bpm": 0}, {"bpm": -10}, {"start_s": -1}, {"length_s": 0.0}, {"length_s": -1.0}):
+        with pytest.raises(ValueError):
+            take.hear(wav, "melody", **opts)
+
+
+@pytest.mark.parametrize("sr", (8000, 96000))
+def test_take_hear_handles_extreme_sample_rates_and_clipped_audio(tmp_path, sr):
+    t = np.arange(2 * sr) / sr
+    fp = tmp_path / f"tone_{sr}.wav"
+    sf.write(fp, np.stack([0.3 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1), sr)
+    heard = take.hear(fp, "melody")
+    assert heard["notes"] and heard["notes"][0]["midi"] % 12 == 9
+    clipped = tmp_path / "clipped.wav"
+    sf.write(clipped, np.sign(np.sin(2 * np.pi * 220 * np.arange(2 * RATE) / RATE)), RATE)
+    heard_clip = take.hear(clipped, "melody")
+    assert heard_clip["notes"] and heard_clip["notes"][0]["midi"] % 12 == 9

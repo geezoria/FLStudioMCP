@@ -45,22 +45,31 @@ function part() {
   ];
 }
 
-const others = () => tell(() => working(async () => {
+let offering = false;
+const once = (work) => () => {
+  if (offering) return;
+  offering = true;
+  tell(async () => {
+    try { await working(work); } finally { offering = false; }
+  });
+};
+
+const others = once(async () => {
   const one = await act("others", { layer: jam.layer ?? "form", sections: target() });
   await attempt({ offer: one.id, i: 0 }, one.id);
-}));
+});
 
-const find = () => tell(() => working(async () => {
+const find = once(async () => {
   const one = await act("hunt", { layer: jam.layer, sections: target(), part: jam.layer === "drums" ? drum : null });
   await attempt({ offer: one.id, i: 0 }, one.id);
-}));
+});
 
 /** The next round of a search: nearer to option `i` (-1: to how it is now), or others like these (null). */
-const closer = (one, i) => () => tell(() => working(async () => {
+const closer = (one, i) => once(async () => {
   const next = await act("closer", { offer: one.id, i });
   // The one liked comes along as the first; what is new is after it.
   await attempt({ offer: next.id, i: next.options.length > 1 && Object.keys(next.search.center).length ? 1 : 0 }, next.id);
-}));
+});
 
 function layers() {
   const cells = jam.map.layers.map((one) => [one.name, cellsOf(one.name)]).filter(([, found]) => found.some((cell) => cell.off || cell.hits.length));
@@ -89,7 +98,7 @@ export function offerCard(one) {
       plain("Others", closer(one, null), { title: "Others, just as far away" })) : null,
     h("div", { className: "tools" },
       main(mine === null ? "Take it" : `Take ${letter(mine)}`, () => tell(() => act("pick", { offer: one.id, i: mine })), { disabled: mine === null, title: "Enter" }),
-      quiet("None of these", () => tell(async () => { await act("pick", { offer: one.id, i: null }); if (jam.trying?.offer === one.id) { jam.trying = jam.comparing = null; await listen(); } }))));
+      quiet("None of these", () => tell(async () => { await act("pick", { offer: one.id, i: null }); if (jam.trying?.offer === one.id || jam.comparing === one.id) { jam.trying = jam.comparing = null; await listen(); } }))));
 }
 
 const openOffer = () => jam.state.offers.findLast((one) => one.picked === null && (one.id === (jam.trying?.offer ?? jam.comparing) || (one.by === "you" && one.layer === (jam.layer ?? "form"))));
@@ -106,7 +115,7 @@ function origin() {
   const tune = (what, value) => tell(() => act("tune", { what, value }));
   return h("div", { className: "origin" }, h("h3", {}, "Written from"),
     h("div", { className: "chips" }, parts.map((name) => h("span", {}, `your ${name}`, quiet("×", () => tune(name), { "aria-label": `Write the track without your ${name}` })))),
-    theme.melody ? h("label", {}, "The tune is played by", select("Sound of the tune", leads.map((name) => [name, name.replace("_", " ")]), theme.sound ?? leads[0], (value) => tune("sound", value))) : null,
+    theme.melody ? h("label", {}, "The tune is played by", select("Sound of the tune", [...(theme.sound ? [] : [["", "a sound of its own"]]), ...leads.map((name) => [name, name.replaceAll("_", " ")])], theme.sound ?? "", (value) => tune("sound", value))) : null,
     theme.melody ? h("label", {}, "In the drops", select("The tune in the drops", DROPS, theme.drop, (value) => tune("drop", value))) : null);
 }
 

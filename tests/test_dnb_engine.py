@@ -293,11 +293,25 @@ def test_a_wrong_balance_is_noticed_and_put_right(track):
 
 @pytest.mark.parametrize("style", list(compose.STYLES))
 def test_ideas_use_sounds_the_engine_has(style):
-    song = load(compose.idea(style, seed=3, sounds="synth"))
-    for name in song.used_sounds():
-        sound = song.sounds[name]
-        assert not sound.sample, name
-        assert kit.sound_params(sound, 0.5, 0.3) if sound.voice else kit._sample_params(sound, 174.0), name
+    for bpm in (60.0, 174.0, 240.0):
+        song = load(compose.idea(style, seed=3, bpm=bpm, sounds="synth"))
+        for name in song.used_sounds():
+            sound = song.sounds[name]
+            assert not sound.sample, name
+            assert kit.sound_params(sound, 0.5, 0.3) if sound.voice else kit._sample_params(sound, bpm), (style, bpm, name)
+
+
+def test_edit_tone_does_not_double_section_levels():
+    from fl_studio_mcp.dnb import edit
+
+    spec = compose.idea("jump_up", seed=1, form="short", sounds="synth")
+    before = next(s for s in spec["sections"] if s["name"] == "Drop 1B")["level"]["growl"]
+    moved = edit.tone(spec, "growl", {"bright": 0.3}, ["Drop 1B"])
+    after = next(s for s in moved["sections"] if s["name"] == "Drop 1B")["level"]["growl"]
+    assert after == before
+    build_before = next(s for s in spec["sections"] if s["name"] == "Build 1")["level"]["drums"]
+    build_moved = edit.tone(spec, "drums", {"punch": 0.3}, ["Build 1"], "snare")
+    assert next(s for s in build_moved["sections"] if s["name"] == "Build 1")["level"]["drums"] == build_before
 
 
 def test_a_pad_can_be_a_short_stab():

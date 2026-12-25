@@ -312,3 +312,172 @@ def test_every_voice_has_a_bus():
 
     assert set(VOICE_BUS) == set(VOICE_DB)
     assert set(VOICE_BUS.values()) <= set(BUSES)
+
+
+# --- hardening & edge cases --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("bad_spec", "message"), [
+    (None, "must be an object"),
+    (track(title="   " + "a" * 205), "limit is 200"),
+    (track(title=123), "title must be text"),
+    (track(key=123), "key must be text"),
+    (track(sections=[None]), "sections\\[0\\] must be an object"),
+    (track(sections=[{"bars": 1, "sub": "a*"}]), r"should look like 'a\*4'"),
+    (track(sections=[{"bars": 1, "sub": "a " * 600}]), "limit is 512"),
+    (track(patterns={"sub": {"a": None}}), "must be text or an object"),
+    (track(patterns={"sub": {"a": " | ".join(["F1"] * 520)}}), "limit is 512"),
+    (track(patterns={"sub": {"a": " ".join(["F1"] * 200)}}), "limit is 128"),
+    (track(patterns={"drums": {"a": {"kick": "x" * 200}}}), "limit is 128"),
+    (track(sounds={"yo": {"voice": ""}}), r"sounds\.yo\.voice"),
+    (track(sounds={"yo": {"voice": False}}), r"sounds\.yo\.voice"),
+    (track(sounds={"yo": {"sample": ""}}), r"sounds\.yo\.sample"),
+    (track(sounds={"yo": {"sample": 123}}), r"sounds\.yo\.sample"),
+    (track(sounds={"yo": {"voice": "growl", "bus": ""}}), r"sounds\.yo\.bus"),
+    (track(sounds={"yo": {"voice": "growl", "bus": False}}), r"sounds\.yo\.bus"),
+    (track(sounds={"yo": {"base": ["kick"]}}), r"sounds\.yo\.base"),
+    (track(sounds={"yo": {"instrument": "kazoo"}}), r"sounds\.yo\.instrument"),
+    (track(sounds={"yo": {"layers": []}}), r"sounds\.yo\.layers"),
+    (track(sounds={"yo": {"voice": "growl"}, "con": {"voice": "growl"}}), "reserved Windows file name"),
+    (track(sounds={"yo": {"voice": "growl"}, "nul": {"voice": "kick"}}), "reserved Windows file name"),
+    (track(sounds={"yo": {"voice": "growl"}, "com1": {"voice": "snare"}}), "reserved Windows file name"),
+    (track(sounds={"yo": {"voice": "growl"}, "a" * 65: {"voice": "kick"}}), "max 64 chars"),
+    (track(bpm=float("nan")), r"60\.\.240"),
+    (track(bpm=float("inf")), r"60\.\.240"),
+    (track(master={"ceiling_db": 15}), r"-24\.\.12"),
+    (track(effects={"drums": [{"plugin": "Fruity Balance"}] * 10},
+           sections=[{"name": "Intro", "bars": 2, "drums": "a", "filter": {"drums": [300, 8000]}}]),
+     "slot 9"),
+])
+def test_hostile_and_out_of_range_specs_are_rejected(bad_spec, message):
+    with pytest.raises(ValueError, match=message):
+        load(bad_spec)
+
+
+def test_huge_repeat_sequence_does_not_explode_memory():
+    song = load(track(patterns={"sub": {"a": "F1 | F1 | F1 | F1"}},
+                      sections=[{"name": "Drop", "bars": 8, "sub": "a*512 " * 100}]))
+    assert song.bars == 8 and len(list(song.hits("sub"))) == 8
+
+
+def test_shorter_layered_pattern_line_does_not_bleed_past_pattern_end():
+    spec = track(patterns={"sub": {"a": {"sub": "F1 - | - - | - -", "boom": "F1 - | - -"}}},
+                 sections=[{"name": "Drop", "bars": 6, "sub": "a"}])
+    booms = [h for h in load(spec).hits("sub") if h.sound == "boom"]
+    assert [(h.step, h.length) for h in booms] == [(0, 32), (32, 16), (48, 32), (80, 16)]
+
+
+def test_merge_validates_types_and_matches_unnamed_sections():
+    with pytest.raises(ValueError, match="changes must be an object"):
+        merge(track(), ["bad"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"changes\.sections\.Drop must be an object"):
+        merge(track(), {"sections": {"Drop": "bad"}})
+    with pytest.raises(ValueError, match=r"changes\.sections\.Drop must be an object"):
+        merge(track(), {"sections": {"Drop": None}})
+    unnamed = track(sections=[{"bars": 2, "sub": "a"}])
+    patched = merge(unnamed, {"sections": {"Section 1": {"bars": 4}}})
+    assert patched["sections"][0]["bars"] == 4
+
+
+def test_tidy_is_pure_handles_base_cycle_and_cleans_duck():
+    spec = track(sounds={"yo": {"voice": "growl"}, "a": {"base": "b"}, "b": {"base": "a"}, "extra": {"voice": "kick"}},
+                 duck={"kick": 0.4, "extra": 0.3})
+    spec["sections"][0]["growl"] = "- - -"
+    before = copy.deepcopy(spec)
+    out = tidy(spec)
+    assert spec == before
+    assert out["duck"] == {"kick": 0.4}
+    assert load(out).duck == {"kick": 0.4}
+
+
+def test_borrowed_chord_above_does_not_crash():
+    from fl_studio_mcp.dnb.theory import Key
+
+    chord = Key("C major").named("C#m")
+    assert isinstance(chord.above(1), int)
+    with pytest.raises(ValueError, match="cannot read the chord"):
+        Key("C major").named(123)  # type: ignore[arg-type]
+
+
+def test_compose_idea_validates_bpm_second_seed_reroll_and_words():
+    for kwargs, msg in (
+        ({"bpm": 0}, r"60\.\.240"),
+        ({"bpm": float("nan")}, r"60\.\.240"),
+        ({"bpm": 300}, r"60\.\.240"),
+        ({"second": ""}, "second must be one of"),
+        ({"seed": True}, "seed must be a whole number"),
+        ({"reroll": {"sub": True}}, r"reroll\.sub"),
+        ({"words": "yo"}, "list of growl words"),
+        ({"words": [""]}, "a e i o u r w y"),
+        ({"words": ["hello"]}, "a e i o u r w y"),
+        ({"style": []}, "style must be one of"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            compose.idea(**kwargs)
+    assert compose.idea("jump_up", seed=1, form="drop", words=None) == compose.idea("jump_up", seed=1, form="drop")
+    slow = compose.idea("jump_up", seed=1, bpm=60, form="short", sounds="synth")
+    assert load(slow).bpm == 60.0 and slow["sounds"]["rise"]["length_s"] <= 24.0
+
+
+def test_compose_band_lead_sung_and_mouths_validation():
+    from fl_studio_mcp.dnb import band, theme
+
+    with pytest.raises(ValueError, match=r"theme\.sound"):
+        band.lead(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive number"):
+        compose.mouths([{"file": "x.wav", "steps": -2}], 1.4)
+    # Multi-point warp on chops works; missing midi raises a clear ValueError.
+    voice = theme.Voice("v.wav", 4, chops=({"length": 4, "midi": 60, "warp": [[0, 0.0], [2, 0.2], [4, 0.4]]},))
+    sounds, lines = compose.sung(voice, "F minor", compose.random.Random(0))
+    assert "stut" in sounds and "stutter" in lines
+    bad_voice = theme.Voice("v.wav", 4, chops=({"length": 4, "warp": [[0, 0.0], [4, 0.4]]},))
+    with pytest.raises(ValueError, match="numeric 'midi'"):
+        compose.sung(bad_voice, "F minor", compose.random.Random(0))
+
+
+def test_edit_preserves_implicit_voice_concurrent_carry_and_duck_only():
+    from fl_studio_mcp.dnb import edit
+
+    # Implicit layer voice in untouched section must not be overwritten when grafting another section.
+    base = {
+        "title": "Implicit", "bpm": 174, "key": "F minor", "sounds": {},
+        "patterns": {"sub": {"a": "F1 - - -"}},
+        "sections": [{"name": "Drop 1", "bars": 2, "sub": "a"}, {"name": "Drop 2", "bars": 2, "sub": "a"}],
+    }
+    other = {
+        "title": "Other", "bpm": 174, "key": "F minor",
+        "sounds": {"sub": {"rasp": 0.9}},
+        "patterns": {"sub": {"b": "G1 - - -"}},
+        "sections": [{"name": "Drop 1", "bars": 2, "sub": "b"}, {"name": "Drop 2", "bars": 2, "sub": "b"}],
+    }
+    grafted = edit.graft(base, other, [(1, "sub")])
+    song = load(grafted)
+    drop1_sound = next(h.sound for h in song.hits("sub") if h.step < 32)
+    drop2_sound = next(h.sound for h in song.hits("sub") if h.step >= 32)
+    assert drop1_sound != drop2_sound
+    assert song.sounds[drop1_sound].params.get("rasp") is None
+    assert song.sounds[drop2_sound].params.get("rasp") == 0.9
+
+    # edit.only on a drumless section with duck stays valid for spec.load.
+    with_duck = track(duck={"kick": 0.4, "snare": 0.2})
+    intro_only = edit.only(with_duck, [0])
+    assert load(intro_only).bars == 2
+
+    # edit.carry preserves unrelated mix and notes.off / reroll edits made in the meantime.
+    orig = compose.idea("roller", seed=3, form="short", sounds="synth")
+    offered = edit.rewrite(orig, {"reroll": {"growl": 9}})
+    meanwhile = edit.switch(edit.louder(edit.rewrite(orig, {"reroll": {"sub": 5}}), "drums", 2), "music", False, ["Intro 1"])
+    carried = edit.carry(meanwhile, orig, offered)
+    assert carried["mix"]["drums"] == orig["mix"]["drums"] + 2
+    assert carried["notes"]["off"] == meanwhile["notes"]["off"]
+    assert carried["notes"]["reroll"] == {"sub": 5, "growl": 9}
+
+    # edit.louder rejects NaN/bool; edit.rewrite rejects unknown layers; edit.differing catches bars changes & missing sounds.
+    with pytest.raises(ValueError, match="finite number"):
+        edit.louder(orig, "sub", float("nan"))
+    with pytest.raises(ValueError, match="layer must be one of"):
+        edit.rewrite(orig, {"reroll": {"sub": 2}}, layers=["piano"])
+    minimal = {"title": "Min", "bpm": 174, "key": "F minor", "patterns": {"sub": {"a": "F1 -"}},
+               "sections": [{"name": "Drop", "bars": 4, "sub": "a"}]}
+    longer = {**minimal, "sections": [{"name": "Drop", "bars": 8, "sub": "a"}]}
+    assert edit.differing(minimal, longer) == ["Drop"]

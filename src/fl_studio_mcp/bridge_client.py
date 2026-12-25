@@ -463,6 +463,49 @@ class BridgeClient:
                 except OSError:
                     log.debug("could not remove bridge temporary file", exc_info=True)
 
+    def _cancel_waiting(
+        self,
+        request_id: int,
+        cancel_body: bytes | None,
+        sender: Callable[[], bool] | None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Replace a held-back command with an empty-batch no-op and confirm consumption.
+
+        Returns ``(cancelled, late_response)``:
+        - ``(False, response)`` when the original command beat cancellation and answered.
+        - ``(True, None)`` when the bridge consumed the no-op for ``request_id`` (proven not run).
+        - ``(False, None)`` when cancellation could not be written or confirmed (status unknown).
+        """
+        response = _read_object(self.response_file)
+        response_id = response.get("id")
+        if type(response_id) is int and response_id == request_id and type(response.get("ok")) is bool:
+            return False, response
+        if cancel_body is None:
+            return False, None
+        try:
+            self._write_command(cancel_body, time.monotonic() + 0.25)
+        except OSError:
+            log.warning("could not clear held-back bridge command %s", request_id)
+            return False, None
+        cancel_start = time.monotonic()
+        cancel_deadline = cancel_start + 0.50
+        next_wake = 0.0
+        current_sender = sender
+        while True:
+            now = time.monotonic()
+            if now >= next_wake:
+                _, current_sender = self._send_wake(current_sender)
+                next_wake = now + WAKE_RETRY_INTERVAL
+            response = _read_object(self.response_file)
+            response_id = response.get("id")
+            if type(response_id) is int and response_id == request_id and type(response.get("ok")) is bool:
+                if response["ok"] is True and response.get("results") == []:
+                    return True, None
+                return False, response
+            if now >= cancel_deadline:
+                return False, None
+            _sleep_until(cancel_deadline, _adaptive_poll_interval(now - cancel_start))
+
     def _wait_for_response(
         self,
         action: str,
@@ -470,6 +513,7 @@ class BridgeClient:
         deadline: float,
         *,
         fl_pid: int | None = None,
+        cancel_body: bytes | None = None,
     ) -> dict[str, Any]:
         sender = self._wake_sender
         if fl_pid is None:
@@ -523,14 +567,34 @@ class BridgeClient:
                 dialogs = _dialog_names() if waiting else ""
                 dialog_since = (dialog_since or now) if dialogs else None
                 if dialog_since is not None and now - dialog_since >= DIALOG_GRACE_SEC:
+                    cancelled, late = self._cancel_waiting(request_id, cancel_body, sender)
+                    if late is not None:
+                        return late
+                    if cancelled:
+                        raise RPCError(
+                            action, f"not run, because FL is showing a dialog: {dialogs}. "
+                                    "Answer or close it in FL, then retry.")
                     raise RPCError(
-                        action, f"not run, because FL is showing a dialog: {dialogs}. "
-                                "Answer or close it in FL, then retry.")
+                        action, f"FL is showing a dialog: {dialogs}; could not confirm cancellation; "
+                                "execution status unknown")
                 next_health_check = now + 0.25
             _sleep_until(deadline, _adaptive_poll_interval(now - start))
+        response = _read_object(self.response_file)
+        response_id = response.get("id")
+        if type(response_id) is int and response_id == request_id and type(response.get("ok")) is bool:
+            return response
+        hb = _read_object(self.heartbeat_file)
+        if hb.get("protocol") == PROTOCOL:
+            waiting = hb.get("waiting_id") == request_id
         if waiting:
-            raise RPCError(action, f"not run, because FL was busy for {self.timeout:g}s "
-                                   "(loading a project or a plugin). Retry shortly.")
+            cancelled, late = self._cancel_waiting(request_id, cancel_body, sender)
+            if late is not None:
+                return late
+            if cancelled:
+                raise RPCError(action, f"not run, because FL was busy for {self.timeout:g}s "
+                                       "(loading a project or a plugin). Retry shortly.")
+            raise RPCError(action, f"FL was busy for {self.timeout:g}s (loading a project or a plugin); "
+                                   "could not confirm cancellation; execution status unknown")
         raise RPCError(action, f"no response within {self.timeout:g}s; execution status unknown")
 
     def _start_async_wake_pump(self, results: list[Any], idle_calls: int) -> None:
@@ -611,14 +675,16 @@ class BridgeClient:
                 self._write_command(encode_command(request_id, {**payload, **bound}), deadline)
                 raw_pid = heartbeat.get("pid")
                 fl_pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
+                cancel_body = encode_command(request_id, {"batch": [], **bound})
                 try:
-                    response = self._wait_for_response(action, request_id, deadline, fl_pid=fl_pid)
+                    response = self._wait_for_response(
+                        action, request_id, deadline, fl_pid=fl_pid, cancel_body=cancel_body,
+                    )
                 except RPCError:
                     # Replace any unread command with a no-op while preserving the ID.
                     # A handler that already started may still finish.
                     try:
-                        self._write_command(encode_command(request_id, {"batch": [], **bound}),
-                                            time.monotonic() + 0.05)
+                        self._write_command(cancel_body, time.monotonic() + 0.05)
                     except OSError:
                         log.warning("could not clear timed-out bridge command %s", request_id)
                     raise

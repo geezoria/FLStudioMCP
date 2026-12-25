@@ -74,7 +74,7 @@ class Chord:
         """Where a riff note that was written over the key note (minor, dark) goes over this chord."""
         octave, step = divmod(offset, 12)
         if step == 1 and not (self.tonic and self.third == 3):
-            step = next(n for n in (1, 2) if (self.root + n) % 12 in self.scale)
+            step = next((n for n in (1, 2) if (self.root + n) % 12 in self.scale), 2)
         return 12 * octave + {3: self.third, 10: self.seventh}.get(step, step)
 
 
@@ -95,6 +95,8 @@ class Key:
 
     def named(self, name: str) -> Chord:
         """A chord by its numeral (`iv`) or its name (`Am7`, `F#m`, `C/E`): anything beyond the triad is left out."""
+        if not isinstance(name, str):
+            raise ValueError(f"cannot read the chord {name!r}; write Em, C, F#m or a numeral ({', '.join(_CHORDS[self.minor])})")
         if name in _CHORDS[self.minor]:
             return self.chord(name)
         match = _NAMED.fullmatch(name)

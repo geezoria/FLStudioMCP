@@ -7,6 +7,7 @@ stream, so one part can be rolled again while the rest of the track stays the sa
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -14,8 +15,10 @@ from typing import Any
 
 from . import band, library
 from . import theme as themes
-from .spec import STEPS, note_name, tidy, token_line
+from .spec import STEPS, _number, note_name, tidy, token_line
 from .theory import Chord, Key, names, play
+
+_GROWL_LETTERS = frozenset("aeioruwy")
 
 PARTS = ("form", "drums", "sub", "growl", "vocal", "music", "sound")
 FORMS = {
@@ -572,8 +575,20 @@ def mouths(parts: Sequence[Mapping[str, Any]], bar_s: float) -> tuple[band.Sound
     sounds: band.Sounds = {}
     bars: list[list[tuple[int, str, int]]] = [[], []]
     for i, part in enumerate(parts, 1):
-        step = int(part.get("step", 0)) % (2 * STEPS)
-        steps = int(part.get("steps") or max(2, round(float(part.get("length_s", 0.7)) / bar_s * STEPS)))
+        raw_step = part.get("step", 0)
+        if isinstance(raw_step, bool) or not isinstance(raw_step, (int, float)) or not math.isfinite(raw_step):
+            raise ValueError(f"theme.growl[{i - 1}].step must be a finite number, got {raw_step!r}")
+        step = int(raw_step) % (2 * STEPS)
+        raw_steps = part.get("steps")
+        if raw_steps is not None:
+            if isinstance(raw_steps, bool) or not isinstance(raw_steps, (int, float)) or not math.isfinite(raw_steps) or raw_steps < 1:
+                raise ValueError(f"theme.growl[{i - 1}].steps must be a positive number, got {raw_steps!r}")
+            steps = int(raw_steps)
+        else:
+            raw_len = part.get("length_s", 0.7)
+            if isinstance(raw_len, bool) or not isinstance(raw_len, (int, float)) or not math.isfinite(raw_len) or raw_len <= 0:
+                raise ValueError(f"theme.growl[{i - 1}].length_s must be a positive number, got {raw_len!r}")
+            steps = max(2, round(float(raw_len) / bar_s * STEPS))
         like = {name: value for name, value in part.items() if name not in ("step", "steps")}
         sounds[f"mouth{i}"] = {"voice": "growl", "like": like, "bite_db": 14, "db": -2}
         bars[step // STEPS].append((step % STEPS, f"mouth{i}", min(steps, STEPS - step % STEPS)))
@@ -605,13 +620,21 @@ def sung(voice: themes.Voice, key: str, rng: random.Random) -> tuple[band.Sounds
         length = min(STEPS, voice.shout["length"])
         lines["launch"] = token_line([(STEPS - length, add("launch", voice.shout, voice.semitones), length)])
     for i, chop in enumerate(voice.chops, 1):
-        note = round(chop["midi"] + voice.semitones)
-        add(f"cut{i}", {**chop, "db": chop.get("db", 0.0) + 2.0}, note - chop["midi"], note=note_name(note))  # A drop is loud.
+        raw_midi = chop.get("midi")
+        if isinstance(raw_midi, bool) or not isinstance(raw_midi, (int, float)) or not math.isfinite(raw_midi):
+            raise ValueError(f"theme.voice.chops[{i - 1}] needs a numeric 'midi' pitch, got {raw_midi!r}")
+        note = max(0, min(127, round(raw_midi + voice.semitones)))
+        add(f"cut{i}", {**chop, "db": chop.get("db", 0.0) + 2.0}, note - raw_midi, note=note_name(note))  # A drop is loud.
     if voice.chops:
         letters = {letter: f"cut{i % len(voice.chops) + 1}" for i, letter in enumerate("xyz")}
         lines |= {f"call{i}": " ".join(letters.get(token, token) for token in line.split()) for i, line in enumerate(rng.sample(_CALLS, 3), 1)}
+        warp = voice.chops[0]["warp"]
+        if not isinstance(warp, Sequence) or len(warp) < 2 or any(not isinstance(pt, Sequence) or len(pt) != 2 for pt in (warp[0], warp[-1])):
+            raise ValueError("theme.voice.chops[0].warp must have at least two [step, second] pairs")
+        start_step, start = float(warp[0][0]), float(warp[0][1])
+        end_step, end = float(warp[-1][0]), float(warp[-1][1])
+        length = end_step - start_step
         for name, steps in (("stut", 2), ("snip", 1)):
-            (_, start), (length, end) = voice.chops[0]["warp"]
             sounds[name] = {**sounds["cut1"], "warp": [[0, start], [steps, end]] if length <= steps else [[0, start], [steps, round(start + (end - start) * steps / length, 4)]]}
         lines["stutter"] = " | ".join(("cut1 . . . cut1 . . .", "cut1 . cut1 . cut1 . cut1 .", "stut . " * 4 + "snip " * 7 + "snip"))
     return sounds, lines
@@ -637,7 +660,7 @@ def _sixteen(grid: str) -> str:
     return "".join(cell + "." * (STEPS // len(grid) - 1) for cell in grid)
 
 
-def idea(style: str = "jump_up", *, seed: int = 1, key: str | None = None, bpm: float = 174, form: str = "full", words: Sequence[str] = (),
+def idea(style: str = "jump_up", *, seed: int = 1, key: str | None = None, bpm: float = 174, form: str = "full", words: Sequence[str] | None = (),
          reroll: Mapping[str, int] | None = None, title: str | None = None, sounds: str = "auto",
          theme: Mapping[str, Any] | None = None, second: str | None = None) -> dict[str, Any]:
     """Write a whole track spec. The same arguments always give the same track.
@@ -647,30 +670,52 @@ def idea(style: str = "jump_up", *, seed: int = 1, key: str | None = None, bpm: 
     `theme` is something to build it on (see `theme.py`); it brings its key, and `key` moves it to another one.
     `second` is one of `SECONDS`, how the second drop differs; without it the `form` stream decides.
     """
-    for what, value, known in (("style", style, _STYLES), ("form", form, FORMS), ("sounds", sounds, SOUND_SETS), ("second", second or "same", SECONDS)):
-        if value not in known:
+    for what, value, known in (("style", style, _STYLES), ("form", form, FORMS), ("sounds", sounds, SOUND_SETS)):
+        if not isinstance(value, str) or value not in known:
             raise ValueError(f"{what} must be one of {', '.join(known)}, got {value!r}")
+    if second is not None and (not isinstance(second, str) or second not in SECONDS):
+        raise ValueError(f"second must be one of {', '.join(SECONDS)}, got {second!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be a whole number, got {seed!r}")
+    bpm_value = _number(bpm, "bpm", 60.0, 240.0)
+    if reroll is not None and not isinstance(reroll, Mapping):
+        raise ValueError(f"reroll must be an object, got {type(reroll).__name__}")
     reroll = dict(reroll or {})
     if set(reroll) - set(PARTS):
         raise ValueError(f"reroll takes {', '.join(PARTS)}, got {sorted(set(reroll) - set(PARTS))[0]!r}")
+    for part, value in reroll.items():
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"reroll.{part} must be a whole number, got {value!r}")
     if sounds == "auto":
         sounds = "factory" if library.has(band.samples()) else "synth"
     elif sounds == "factory" and not library.has(band.samples()):
         raise ValueError("sounds 'factory' needs the sample library of FL Studio 2024 or newer, and parts of it are missing here; "
                          "use sounds='synth'")
-    words = [word.strip().lower() for word in words]
+    if words is None:
+        clean_words: list[str] = []
+    elif isinstance(words, (str, bytes)) or not isinstance(words, Sequence):
+        raise ValueError("words must be a list of growl words such as ['yo', 'wai']")
+    else:
+        clean_words = []
+        for raw in words:
+            if not isinstance(raw, str):
+                raise ValueError(f"words must contain text, got {raw!r}")
+            word = raw.strip().lower()
+            if not word or len(word) > 24 or set(word) - _GROWL_LETTERS:
+                raise ValueError(f"words must use only the letters a e i o u r w y (e.g. 'yo', 'wai', 'rao'), got {raw!r}")
+            clean_words.append(word)
     brought = None
     if theme:
         theme = themes.moved(theme, key) if key and themes.key_name(key) != themes.read(theme).key else dict(theme)
         brought = themes.read(theme)
         key = brought.key
     key = key or "F minor"
-    writer = _Writer(style, seed, reroll, key, bpm, words, sounds == "factory", brought, second)
+    writer = _Writer(style, seed, reroll, key, bpm_value, clean_words, sounds == "factory", brought, second)
     return tidy({
         "title": title or f"{style.replace('_', ' ').title()} {seed}", "bpm": bpm, "key": key,
         "sounds": writer.sounds, "patterns": writer.patterns, "sections": writer.sections(form),
         "breath_ms": 50, "mix": {"drums": 3},
         "sends": {"music": {"reverb": -15, "delay": -14}, "fx": {"reverb": -12, "delay": -11}, "vocal": {"reverb": -12, "delay": -9}},
-        "notes": {"style": style, "seed": seed, "form": form, "reroll": reroll, "words": words, "sounds": sounds, "second": writer.second,
+        "notes": {"style": style, "seed": seed, "form": form, "reroll": reroll, "words": clean_words, "sounds": sounds, "second": writer.second,
                   **({"theme": theme} if theme else {})},
     })

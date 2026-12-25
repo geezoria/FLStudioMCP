@@ -571,3 +571,33 @@ def test_render_queue_cancels_queued_and_running_jobs(source, monkeypatch):
     assert queue.wait(running, timeout=5)["cancelled"]
     assert queue.status(running)["state"] == "cancelled"
     assert queue.wait(queued, timeout=1)["cancelled"]
+
+
+def test_crash_retry_respects_cancel_and_failure_keeps_notes(source, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+
+    # 1) When cancel_event is set during/after a crash, do NOT launch FL a second time.
+    cancel = threading.Event()
+    calls = []
+
+    def crash_then_cancel(args, **_kw):
+        calls.append(args)
+        cancel.set()
+        return 0xC0000005, None
+
+    monkeypatch.setattr(fl_render, "_invoke", crash_then_cancel)
+    cancelled = fl_render.render(source, cancel_event=cancel)
+    assert cancelled["ok"] is False and cancelled["cancelled"] is True
+    assert len(calls) == 1
+
+    # 2) When FL crashes twice after closing a message box, the failure keeps the diagnostic notes.
+    monkeypatch.setattr(
+        fl_render,
+        "_invoke",
+        lambda args, **_kw: (0xC0000005, 'FL showed a message during the render ("Oops"); it was closed so FL could finish.'),
+    )
+    failed = fl_render.render(source)
+    assert failed["ok"] is False and failed["error"] == "FL crashed twice during the render"
+    assert "Oops" in failed["note"] and "started again" in failed["note"]

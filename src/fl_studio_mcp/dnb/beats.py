@@ -17,11 +17,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
-from scipy.special import expit, ndtr
-
 from .dsp import fft, np
 from .listen import RATE
 from .models import Model
+
+try:
+    from scipy.special import expit, ndtr
+except ImportError as exc:  # pragma: no cover - depends on the install
+    raise RuntimeError(
+        'The drum & bass engine needs numpy and scipy. Install with: pip install "flmcp-studio[audio]"'
+    ) from exc
 
 FPS = 50
 
@@ -50,7 +55,12 @@ def _mel_bank() -> Any:
 
 def _picture(x: Any) -> Any:
     """What the network looks at: 50 frames a second of 128 bands."""
-    x = np.pad(np.asarray(x, np.float32), _SIZE // 2, mode="reflect")
+    x = np.asarray(x, np.float32)
+    if not len(x):
+        return np.empty((0, _BANDS), np.float32)
+    if not np.all(np.isfinite(x)):
+        raise ValueError("audio contains non-finite samples")
+    x = np.pad(x, _SIZE // 2, mode="reflect")
     window = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(_SIZE) / _SIZE)).astype(np.float32) / math.sqrt(_SIZE)
     frames, bank = np.lib.stride_tricks.sliding_window_view(x, _SIZE)[::_HOP], _mel_bank()
     return np.log1p(1000.0 * np.concatenate([np.abs(fft.rfft(frames[i:i + 512] * window, axis=1)) @ bank for i in range(0, len(frames), 512)]))
@@ -160,6 +170,8 @@ def hear(x: Any, say: Callable[[str], None] = lambda text: None) -> Any | None:
         return None
     picture = _picture(x)
     total, new = len(picture), _CHUNK - 2 * _BORDER
+    if not total:
+        return np.empty((0, 2), np.float32)
     starts = list(range(-_BORDER, total - _BORDER, new))
     if total > new:
         starts[-1] = total - _CHUNK + _BORDER  # The last one hears a full piece as well.
@@ -196,11 +208,11 @@ class Count:
     shift: int = 0  # beats that the one comes later
 
     def __post_init__(self) -> None:
-        if self.beats not in (None, 3, 4):
+        if isinstance(self.beats, bool) or self.beats not in (None, 3, 4):
             raise ValueError(f"a bar has 3 or 4 beats, got {self.beats}")
-        if self.tempo not in (-1, 0, 1):
+        if isinstance(self.tempo, bool) or self.tempo not in (-1, 0, 1):
             raise ValueError(f"tempo is -1 (half), 0 or 1 (double), got {self.tempo}")
-        if not isinstance(self.shift, int):
+        if isinstance(self.shift, bool) or not isinstance(self.shift, int):
             raise ValueError(f"shift is a number of beats, got {self.shift}")
 
 
@@ -215,7 +227,11 @@ class Beats:
 
 def count(heard: Any, how: Count = Count()) -> Beats:
     """The most likely steady beat and bars through what `hear` returned."""
+    if len(heard) < 4 or not np.all(np.isfinite(heard)):
+        raise ValueError("no steady beat was found in the song")
     at = _one_pace(_steady(heard[:, 0]))
+    if len(at) < 2:
+        raise ValueError("no steady beat was found in the song")
     if how.tempo > 0:
         at = np.interp(np.arange(2 * len(at) - 1) / 2.0, np.arange(len(at)), at)
     ones = np.clip(_widened(heard[:, 1])[np.clip(np.rint(at).astype(int), 0, len(heard) - 1)], -_CLEAR, _CLEAR)
@@ -300,7 +316,7 @@ def _one_pace(at: Any) -> Any:
     if not len(gaps):
         return at
     order = np.argsort(gaps)
-    pace = float(gaps[order[np.searchsorted(np.cumsum(gaps[order]), gaps.sum() / 2)]])  # half of the time is counted slower
+    pace = float(gaps[order[min(len(order) - 1, int(np.searchsorted(np.cumsum(gaps[order]), gaps.sum() / 2)))]])  # half of the time is counted slower
     off = np.abs(np.log2(gaps / pace))
     start = int(off.argmin())
 

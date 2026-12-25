@@ -89,7 +89,7 @@ def _time_curve(word: int, top_ms: float, default: float) -> Field:
 
 def _fader(word: int, default: float) -> Field:
     """Balance / Stereo Enhancer volume: 0..320, 256 = 0 dB, same law as FL's mixer fader."""
-    return _db_curve(word, _SILENCE_DB, 5.6, default, k=_FADER_K, top_db=5.62, raw_top=320.0)
+    return _db_curve(word, _SILENCE_DB, 5.62, default, k=_FADER_K, top_db=5.62, raw_top=320.0)
 
 
 def _ratio_to_raw(ratio: float) -> float:
@@ -294,7 +294,7 @@ EFFECTS: dict[str, Effect] = {
             "type": _choice(2, ("fake stereo", "stereo", "ping pong", "off"), "stereo"),
             "tempo_sync": _choice(3, ("off", "on"), "on"),
             "keep_pitch": _choice(4, ("off", "on"), "on"),
-            "time_steps": _linear(5, 0.03, 16, 3.0, "steps", scale=48.0),
+            "time_steps": _linear(5, 0.02, 16, 3.0, "steps", scale=48.0),
             "offset_pct": _linear(6, -100, 100, 0.0, "%", scale=30.0, offset=3000.0),
             "smoothing_pct": _linear(7, 0, 100, 10.0, "%", scale=10.0),
             "stereo_pct": _linear(8, 0, 100, 0.0, "%", scale=60.0),
@@ -374,7 +374,9 @@ def encode(plugin: str, params: Mapping[str, Any] | None = None) -> bytes:
     """Return the `ev 213` state of `plugin` with `params` in real units (others neutral)."""
     name = canonical_name(plugin)
     effect = EFFECTS[name]
-    given = dict(params or {})
+    if params is not None and not isinstance(params, Mapping):
+        raise ValueError(f"{name} params must be an object, got {type(params).__name__}")
+    given = dict(params) if params is not None else {}
     if name == "Fruity Parametric EQ 2":
         given = _expand_bands(name, given)
     unknown = [key for key in given if key not in effect.fields]
@@ -403,7 +405,13 @@ def decode(plugin: str, state: bytes) -> dict[str, Any]:
             out[key] = field.choices[index] if 0 <= index < len(field.choices) else raw
         else:
             assert field.from_raw is not None
-            out[key] = round(field.from_raw(raw), 3)
+            try:
+                val = field.from_raw(raw)
+            except (OverflowError, ValueError):
+                raise ValueError(f"{name} {key} has out-of-range raw value {raw}") from None
+            if not math.isfinite(val):
+                raise ValueError(f"{name} {key} has out-of-range raw value {raw}")
+            out[key] = round(val, 3)
     return out
 
 
@@ -438,6 +446,8 @@ def build_chain(track: int, effects: Sequence[Mapping[str, Any]]) -> dict[str, A
 
     Effects fill slots 0, 1, 2… in order unless `slot` says otherwise.
     """
+    if isinstance(track, bool) or not isinstance(track, int) or not 0 <= track <= 500:
+        raise ValueError(f"track must be an int 0..500, got {track!r}")
     if not isinstance(effects, (list, tuple)) or not effects:
         raise ValueError("effects must be a non-empty list of {plugin, params}")
     slots: list[dict[str, Any]] = []
@@ -449,7 +459,9 @@ def build_chain(track: int, effects: Sequence[Mapping[str, Any]]) -> dict[str, A
         extra = set(effect) - {"plugin", "params", "slot", "name"}
         if extra:
             raise ValueError(f"effects[{i}] has unknown key {sorted(extra)[0]!r}; use plugin, params, slot, name")
-        slot = effect.get("slot", next_slot)
+        slot = effect.get("slot")
+        if slot is None:
+            slot = next_slot
         if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= 9:
             raise ValueError(f"effects[{i}].slot must be 0..9, got {slot!r}")
         if slot in used:

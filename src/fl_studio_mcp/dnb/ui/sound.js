@@ -1,7 +1,13 @@
 // Everything that sounds: the loop of the track, the click, the microphone and the notes of a take.
 
-let ctx;
+let ctx, workletReady = null;
 export const audio = () => (ctx ??= new AudioContext({ latencyHint: "interactive" }));
+/** Create and resume the AudioContext inside a user gesture before async fetches run. */
+export const unlock = () => {
+  const c = audio();
+  if (c.state === "suspended") c.resume().catch(() => {});
+  return c;
+};
 const FADE = 0.02;
 
 // --- the loop -------------------------------------------------------------------------------------
@@ -44,32 +50,41 @@ export class Player extends EventTarget {
 
   /** Play `buffer`. `at`: from there; without it from where the last one is. */
   play(buffer, { at = null, gainDb = 0, loop = true, delay = 0 } = {}) {
-    const c = audio();
-    c.resume();
-    const start = c.currentTime + 0.01 + delay;
-    const from = (at ?? this.position + (this.#now ? 0.01 : 0)) % buffer.duration;
-    this.#silence();
+    if (!buffer || !(buffer.duration > 0)) return 0;
+    const c = unlock();
+    const start = c.currentTime + 0.01 + Math.max(0, delay);
+    const rawFrom = at ?? this.position + (this.#now ? 0.01 : 0);
+    const from = ((rawFrom % buffer.duration) + buffer.duration) % buffer.duration;
+    this.#silence(delay > 0 ? c.currentTime : start);
     const source = new AudioBufferSourceNode(c, { buffer, loop });
     const gain = new GainNode(c, { gain: 0 });
     source.connect(gain).connect(c.destination);
+    const target = Number.isFinite(gainDb) ? 10 ** (gainDb / 20) : 1;
     gain.gain.setValueAtTime(0, start);
-    gain.gain.linearRampToValueAtTime(10 ** (gainDb / 20), start + FADE);
+    gain.gain.linearRampToValueAtTime(target, start + FADE);
     source.start(start, from);
     const mine = { source, gain, buffer, began: start - from };
-    source.onended = () => { if (this.#now === mine) { this.#now = null; this.#at = 0; this.#say(); } };
+    source.onended = () => {
+      try { gain.disconnect(); } catch {}
+      if (this.#now === mine) { this.#now = null; this.#at = 0; this.#say(); }
+    };
     this.#now = mine;
     this.#say();
     return start;
   }
 
-  #silence() {
+  #silence(at = audio().currentTime) {
     if (!this.#now) return;
     const { source, gain } = this.#now;
-    const t = audio().currentTime;
-    gain.gain.cancelScheduledValues(t);
-    gain.gain.setValueAtTime(gain.gain.value, t);
+    const t = Math.max(at, audio().currentTime);
+    if (typeof gain.gain.cancelAndHoldAtTime === "function") {
+      gain.gain.cancelAndHoldAtTime(t);
+    } else {
+      gain.gain.cancelScheduledValues(t);
+      gain.gain.setValueAtTime(gain.gain.value, t);
+    }
     gain.gain.linearRampToValueAtTime(0, t + FADE);
-    source.stop(t + FADE + 0.01);
+    try { source.stop(t + FADE + 0.01); } catch {}
     this.#now = null;
   }
 
@@ -150,39 +165,53 @@ export function click(bpm, start, bars) {
 
 /** Play what was heard in a take. Returns how to stop it and how long it is. */
 export function playTake(take, bpm, recording) {
-  const c = audio();
-  c.resume();
+  const c = unlock();
   const out = new GainNode(c, { gain: 0.5 });
   out.connect(c.destination);
   const step = 15 / bpm;
   const t0 = c.currentTime + 0.05;
+  const nodes = [];
   for (const hit of take.hits ?? []) DRUMS[hit.drum]?.(t0 + hit.step * step, out);
   for (const part of take.parts ?? []) {
     if (!recording) break;
     const source = new AudioBufferSourceNode(c, { buffer: recording });
     source.connect(out);
     source.start(t0 + part.step * step, part.start_s, part.length_s);
+    nodes.push(source);
   }
   const beats = (take.bars * 4) / (take.chords?.length || 1);
   (take.chords ?? []).forEach((name, i) => {
-    for (const midi of chordNotes(name)) tone(t0 + i * beats * 4 * step, beats * 4 * step * 0.96, midi, 0.07, "sawtooth", out);
+    for (const midi of chordNotes(name)) nodes.push(tone(t0 + i * beats * 4 * step, beats * 4 * step * 0.96, midi, 0.07, "sawtooth", out));
   });
-  for (const note of take.notes ?? []) tone(t0 + note.step * step, note.length * step * 0.95, note.midi, 0.4, "triangle", out);
+  for (const note of take.notes ?? []) nodes.push(tone(t0 + note.step * step, note.length * step * 0.95, note.midi, 0.4, "triangle", out));
   const long = take.bars * 16 * step;
-  return { long, stop: () => { out.gain.setTargetAtTime(0, c.currentTime, 0.01); setTimeout(() => out.disconnect(), 80); } };
+  return {
+    long,
+    stop: () => {
+      out.gain.setTargetAtTime(0, c.currentTime, 0.01);
+      setTimeout(() => {
+        for (const node of nodes) { try { node.stop(); } catch {} }
+        try { out.disconnect(); } catch {}
+      }, 80);
+    },
+  };
 }
 
 export function ping(midi) {
-  tone(audio().currentTime + 0.01, 0.18, midi, 0.25, "triangle", audio().destination);
+  const c = unlock();
+  tone(c.currentTime + 0.01, 0.18, midi, 0.25, "triangle", c.destination);
 }
 
-export const drumPing = (drum) => DRUMS[drum]?.(audio().currentTime + 0.01, audio().destination);
+export const drumPing = (drum) => {
+  const c = unlock();
+  DRUMS[drum]?.(c.currentTime + 0.01, c.destination);
+};
 
 const ROOTS = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 function chordNotes(name) {
-  const said = /^([A-G])([#b]?)(m?)/.exec(name);
+  const said = /^([A-G])([#b]?)(m(?!aj))?/.exec(name);
   if (!said) return [];
-  const root = 48 + ((ROOTS[said[1]] + { "#": 1, b: -1 }[said[2]] + 12 || ROOTS[said[1]]) % 12);
+  const root = 48 + ((ROOTS[said[1]] + ({ "#": 1, b: -1 }[said[2]] ?? 0) + 12) % 12);
   return [root, root + (said[3] ? 3 : 4), root + 7];
 }
 
@@ -198,6 +227,7 @@ function tone(t, long, midi, level, type, out) {
   osc.connect(filter).connect(gain).connect(out);
   osc.start(t);
   osc.stop(t + long + 0.1);
+  return osc;
 }
 
 // --- the microphone -------------------------------------------------------------------------------
@@ -205,26 +235,39 @@ function tone(t, long, midi, level, type, out) {
 /** The microphone as it is: what browsers do for calls would eat a hum. */
 export class Mic {
   #stream = null;
+  #source = null;
   #node = null;
   #taking = null;
   onlevel = () => {};
 
   async open(deviceId) {
     this.close();
+    if (!navigator.mediaDevices?.getUserMedia) {
+      const err = new Error("This browser has no microphone access on this address.");
+      err.name = "NotFoundError";
+      throw err;
+    }
     const c = audio();
     await c.resume();
     this.#stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1, ...(deviceId ? { deviceId: { exact: deviceId } } : {}) },
     });
-    await c.audioWorklet.addModule("/recorder.js");
-    this.#node = new AudioWorkletNode(c, "recorder", { numberOfOutputs: 0 });
-    this.#node.port.onmessage = ({ data }) => {
-      let top = 0;
-      for (const v of data.x) top = Math.max(top, Math.abs(v));
-      this.onlevel(top);
-      this.#taking?.push(data);
-    };
-    c.createMediaStreamSource(this.#stream).connect(this.#node);
+    try {
+      workletReady ??= c.audioWorklet.addModule("/recorder.js").catch((err) => { workletReady = null; throw err; });
+      await workletReady;
+      this.#node = new AudioWorkletNode(c, "recorder", { numberOfOutputs: 0 });
+      this.#node.port.onmessage = ({ data }) => {
+        let top = 0;
+        for (const v of data.x) top = Math.max(top, Math.abs(v));
+        this.onlevel(top);
+        this.#taking?.push(data);
+      };
+      this.#source = c.createMediaStreamSource(this.#stream);
+      this.#source.connect(this.#node);
+    } catch (err) {
+      this.close();
+      throw err;
+    }
   }
 
   get deviceId() { return this.#stream?.getAudioTracks()[0]?.getSettings().deviceId; }
@@ -245,8 +288,10 @@ export class Mic {
 
   close() {
     this.#stream?.getTracks().forEach((track) => track.stop());
-    this.#node?.disconnect();
-    this.#stream = this.#node = this.#taking = null;
+    if (this.#node) this.#node.port.onmessage = null;
+    try { this.#source?.disconnect(); } catch {}
+    try { this.#node?.disconnect(); } catch {}
+    this.#stream = this.#source = this.#node = this.#taking = null;
   }
 }
 
@@ -266,22 +311,36 @@ export async function asWav(file) {
   const buffer = await audio().decodeAudioData(await file.arrayBuffer());
   const channels = Math.min(2, buffer.numberOfChannels);
   const x = new Float32Array(buffer.length * channels);
-  for (let c = 0; c < channels; c++) buffer.getChannelData(c).forEach((v, i) => (x[i * channels + c] = v));
+  for (let c = 0; c < channels; c++) {
+    const data = buffer.getChannelData(c);
+    for (let i = 0; i < data.length; i++) x[i * channels + c] = data[i];
+  }
   return wavOf(x, buffer.sampleRate, channels);
 }
 
 /** Play a stretch of a recording, with a click at `ticks`: `[seconds in the recording, whether it is a one]`. Returns how to stop it and how long it is. */
 export function playPart(buffer, from, long, ticks = []) {
-  const c = audio();
-  c.resume();
+  const c = unlock();
+  const offset = Math.max(0, from);
+  const span = Math.max(0, Math.min(long + Math.min(0, from), buffer.duration - offset));
+  if (!(span > 0)) return { long: 0, stop: () => {} };
   const source = new AudioBufferSourceNode(c, { buffer });
   const gain = new GainNode(c, { gain: ticks.length ? 0.6 : 0.8 });
   source.connect(gain).connect(c.destination);
   const t0 = c.currentTime + 0.03 - from; // when the recording would have begun
   // The first bar of a song may begin before its file does.
-  source.start(t0 + Math.max(0, from), Math.max(0, from), long + Math.min(0, from));
-  for (const [at, one] of ticks) thump(t0 + at, gain, one ? 2100 : 1400, one ? 2000 : 1350, 0.06, one ? 0.9 : 0.5);
-  return { long: Math.min(long, buffer.duration - from), stop: () => { gain.gain.setTargetAtTime(0, c.currentTime, 0.01); source.stop(c.currentTime + 0.1); setTimeout(() => gain.disconnect(), 100); } };
+  source.start(t0 + offset, offset, span);
+  for (const [at, one] of ticks) {
+    if (t0 + at >= c.currentTime) thump(t0 + at, gain, one ? 2100 : 1400, one ? 2000 : 1350, 0.06, one ? 0.9 : 0.5);
+  }
+  return {
+    long: Math.max(0, Math.min(long, buffer.duration - from)),
+    stop: () => {
+      gain.gain.setTargetAtTime(0, c.currentTime, 0.01);
+      try { source.stop(c.currentTime + 0.1); } catch {}
+      setTimeout(() => { try { gain.disconnect(); } catch {} }, 100);
+    },
+  };
 }
 
 /** How late a singer is heard who sings exactly with what the loudspeakers play. */

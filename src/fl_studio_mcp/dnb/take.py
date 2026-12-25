@@ -49,6 +49,14 @@ class Click:
     at_s: float = 0.0
     bars: int | None = None
 
+    def __post_init__(self) -> None:
+        if isinstance(self.bpm, bool) or not isinstance(self.bpm, (int, float)) or not math.isfinite(self.bpm) or self.bpm <= 0:
+            raise ValueError(f"click.bpm must be a positive number, got {self.bpm!r}")
+        if isinstance(self.at_s, bool) or not isinstance(self.at_s, (int, float)) or not math.isfinite(self.at_s):
+            raise ValueError(f"click.at_s must be a finite number, got {self.at_s!r}")
+        if self.bars is not None and (isinstance(self.bars, bool) or not isinstance(self.bars, int) or self.bars < 1):
+            raise ValueError(f"click.bars must be a positive whole number, got {self.bars!r}")
+
 
 def hear(path: str | Path, kind: str, *, bpm: float = 174.0, key: str | None = None, click: Click | None = None,
          over_track: bool = False, start_s: float = 0.0, length_s: float | None = None) -> dict[str, Any]:
@@ -60,8 +68,15 @@ def hear(path: str | Path, kind: str, *, bpm: float = 174.0, key: str | None = N
     """
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, got {kind!r}")
-    x = listen.mono(path, start_s, min(length_s or _LONGEST_S, _LONGEST_S))
-    if len(x) < listen.RATE // 5 or float(np.abs(x).max()) < 1e-3:
+    if isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or bpm <= 0:
+        raise ValueError(f"bpm must be a positive number, got {bpm!r}")
+    if isinstance(start_s, bool) or not isinstance(start_s, (int, float)) or not math.isfinite(start_s) or start_s < 0:
+        raise ValueError(f"start_s must be a non-negative number, got {start_s!r}")
+    if length_s is not None and (isinstance(length_s, bool) or not isinstance(length_s, (int, float)) or not math.isfinite(length_s) or length_s <= 0):
+        raise ValueError(f"length_s must be a positive number, got {length_s!r}")
+    span = min(float(length_s), _LONGEST_S) if length_s is not None else _LONGEST_S
+    x = listen.mono(path, start_s, span)
+    if len(x) < listen.RATE // 5 or not np.all(np.isfinite(x)) or float(np.abs(x).max()) < 1e-3:
         raise ValueError("the recording is silent; check which microphone is chosen and its level")
     if kind == "drums":
         return _beat(x, bpm, click)
@@ -177,7 +192,7 @@ def _tune(x: Any, kind: str, bpm: float, key: str | None, click: Click | None, o
 
 def _major(key: str) -> str:
     """The major key with the same notes: 'A minor' is 'C major'."""
-    return key if "maj" in key else next(name for root in fit.LETTERS if fit.relative(name := f"{root} major") == key)
+    return key if "maj" in key else f"{fit.LETTERS[(bass_root(key) + 3) % 12]} major"
 
 
 def _octave(kind: str, line: Line) -> Line:

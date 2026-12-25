@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sys
 import time
 from pathlib import Path
@@ -367,3 +368,80 @@ def test_a_voice_from_outside_the_allowed_folders_is_refused(no_page, jam, tmp_p
     voice = {"file": str(tmp_path.parent / "else.wav"), "bars": 4, "lines": [{"at": 0, "length": 4, "warp": [[0, 0], [4, 1]]}]}
     reply, = call(("dnb_jam_change", {"track": "Mine", "theme": {"voice": voice}}))
     assert isinstance(reply, str) and "else.wav" in reply and Path(voice["file"]).name in reply
+
+
+def test_stale_unmix_output_is_not_reused_for_a_different_song(separator, singer, band, tmp_path):
+    log = separator()
+    out = tmp_path / "stems"
+    parts1 = unmix.unmix(singer, out)
+    first_len = len(sf.read(parts1["vocals"])[0])
+    assert len(log.read_text().split()) == 1
+    # Unmixing a different song into the same folder must re-run instead of returning stale stems.
+    other = tmp_path / "other song (ünicode) --flag.wav"
+    sf.write(other, np.zeros(RATE), RATE)
+    parts2 = unmix.unmix(other, out)
+    assert len(log.read_text().split()) == 2
+    assert len(sf.read(parts2["vocals"])[0]) == RATE != first_len
+    assert sorted(p.name for p in out.iterdir()) == sorted(f"{n}.flac" for n in unmix.STEMS)
+    # Missing source raises ValueError cleanly without creating output dir.
+    with pytest.raises(ValueError, match="no audio file"):
+        unmix.unmix(tmp_path / "missing.wav", tmp_path / "never_created")
+    assert not (tmp_path / "never_created").exists()
+
+
+def test_unmix_run_times_out_and_kills_hung_subprocess():
+    sleeper = [sys.executable, "-c", "import time; print('working', flush=True); time.sleep(30)"]
+    with pytest.raises(RuntimeError, match="timed out"):
+        unmix._run(sleeper, lambda _: None, "taking it apart", None, 0.3)
+    # Single-line error without trailing newline is preserved in the error message.
+    no_nl = [sys.executable, "-c", "import sys; sys.stdout.write('fatal error no newline'); sys.exit(2)"]
+    with pytest.raises(RuntimeError, match="fatal error no newline"):
+        unmix._run(no_nl, lambda _: None, "taking it apart", None, 10.0)
+
+
+def test_clock_handles_short_last_bar_without_zero_division():
+    clock = vocals.Clock.of_bars([0.0, 2.0, 4.0, 6.0], 0, short=[(3, 0.5)])
+    assert clock.step(7.0) == pytest.approx(52.0)
+    assert clock.step(8.0) == pytest.approx(56.0)
+    assert clock.step(8.5) == pytest.approx(68.0)
+
+
+def test_vocals_silence_and_phrase_boundaries(tmp_path):
+    assert vocals.words(np.zeros(22050)) == []
+    assert vocals.words(np.array([])) == []
+    s1, s2 = tmp_path / "s1.wav", tmp_path / "s2.wav"
+    sf.write(s1, np.zeros(RATE), RATE)
+    sf.write(s2, np.zeros(RATE), RATE)
+    assert not vocals.sings(s1, s2)
+    assert vocals._db(s1, 0.0, 0.5) == 0.0
+    assert vocals._piece(s1, vocals.Clock.even(0.5, 0.0), 1.91, 2.08) is None
+
+    # Phrases don't overlap each other, and only the last word may ring on past the end.
+    w = np.zeros(RATE * 6)
+    t = np.arange(int(0.5 * RATE)) / RATE
+    tone = 0.4 * np.sin(2 * np.pi * 440 * t)
+    for start in (0.5, 1.3, 3.0):
+        w[int(start * RATE):int(start * RATE) + len(tone)] = tone
+    clip = tmp_path / "edges.wav"
+    sf.write(clip, w, RATE)
+    picked = vocals.pick(clip, vocals.Clock.even(STEP, 0.5), 2)
+    lines = picked["lines"]
+    assert lines
+    for i, line in enumerate(lines):
+        assert -16 <= line["at"] < 32
+        assert line["at"] + line["length"] <= 40
+        if i + 1 < len(lines):
+            assert line["at"] + line["length"] <= lines[i + 1]["at"]
+    assert theme.read({"voice": {**picked, "file": str(clip), "bars": 2}}).voice is not None
+
+
+def test_the_last_word_of_a_take_may_ring_on_past_its_end():
+    line = {"at": 225, "length": 38, "warp": [[0, 1.0], [38, 5.0]]}
+    voice = theme.read({"voice": {"file": "v.wav", "bars": 16, "lines": [line]}}).voice
+    sounds, lines = compose.sung(voice, "Am", random.Random(0))
+    assert sounds["line1"]["warp"] == line["warp"]
+    assert lines["sing2"].split(" | ")[6].split() == [".", "line1", *"-" * 14]
+    with pytest.raises(ValueError, match="more than a bar past the end"):
+        theme.read({"voice": {"file": "v.wav", "bars": 16, "lines": [{"at": 225, "length": 60, "warp": [[0, 1.0], [60, 7.0]]}]}})
+    with pytest.raises(ValueError, match="two lines start at step 225"):
+        theme.read({"voice": {"file": "v.wav", "bars": 16, "lines": [line, line]}})

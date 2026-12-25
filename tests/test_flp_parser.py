@@ -117,3 +117,32 @@ def test_song_title_missing_or_unreadable(tmp_path):
         song_title(f)
     with pytest.raises((ValueError, OSError)):
         song_title(tmp_path / "missing.flp")
+
+
+def test_song_title_validates_header_bounds_fldt_and_expands_tilde(tmp_path, monkeypatch):
+    f = tmp_path / "bad.flp"
+    # Truncated 18-byte FLhd...FLdt without dt_len
+    f.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 0, 1, 96) + b"FLdt")
+    with pytest.raises(ValueError, match="FLdt"):
+        song_title(f)
+    # .fst format (fmt=0x30) is not a project
+    f.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 0x30, 1, 96) + b"FLdt" + struct.pack("<I", 0))
+    with pytest.raises(ValueError, match="format"):
+        song_title(f)
+    # ppq == 0 is invalid
+    f.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 0, 1, 0) + b"FLdt" + struct.pack("<I", 0))
+    with pytest.raises(ValueError, match="format"):
+        song_title(f)
+    # Trailing ev 194 past the declared FLdt length must not be read as the title
+    f.write_bytes(project(event(199, b"26.2.3.5893\0")) + event(194, string("Trailing")))
+    assert song_title(f) is None
+    # Truncated FLdt without title raises ValueError
+    f.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 0, 1, 96) + b"FLdt" + struct.pack("<I", 100) + event(199, b"26.2.3\0"))
+    with pytest.raises(ValueError, match="FLdt"):
+        song_title(f)
+    # ~ expands via HOME / USERPROFILE
+    titled = tmp_path / "home_song.flp"
+    titled.write_bytes(project(event(199, b"26.2.3.5893\0") + event(194, string("Home Track"))))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert song_title("~/home_song.flp") == "Home Track"

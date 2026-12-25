@@ -50,10 +50,10 @@ def _jam(track: str, folder: str | None = None) -> Any:
 def _who(ctx: Context | None) -> str | None:
     """The name of the connected AI client, as the page can show it: 'Claude Code', 'Codex', 'Cursor'."""
     params = ctx.session.client_params if ctx else None
-    if not params:
+    if not params or not params.client_info:
         return None
     name = params.client_info.title or params.client_info.name.split("-")[0]
-    return name[:1].upper() + name[1:40] if name != "mcp" else None
+    return name[:1].upper() + name[1:40] if name and name != "mcp" else None
 
 
 def _short(theme: Mapping[str, Any]) -> dict[str, Any]:
@@ -113,7 +113,7 @@ def _hold_against(jam: Any, path: Path) -> None:
         jam.compare(wait=False)
     until = time.monotonic() + _COMPARE_S
     while (state := jam.state())["reference"] and state["reference"]["is"] == "working" and time.monotonic() < until:
-        jam.wait(state["rev"], until - time.monotonic())
+        jam.wait(state["rev"], max(0.0, until - time.monotonic()))
 
 
 def _beside(jam: Any, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -162,7 +162,7 @@ def _seen(jam: Any, state: Mapping[str, Any], news: Mapping[str, Any]) -> dict[s
         "takes": [take(one) for one in state["takes"][-_SHOWN:]],
         "songs": [{"song": one["id"], **{name: one[name] for name in ("name", "is", "why", "key", "bpm", "beats", "bars", "file") if name in one},
                    **({"voice": {name: found for name in ("is", "stage", "why") if (found := one["parts"].get(name))}} if one.get("parts") else {})}
-                  for one in state["songs"]],
+                  for one in state["songs"][-_SHOWN:]],
         **_beside(jam, state),
         **_liked(jam),
         "open_offers": [names(one) for one in state["offers"] if one["by"] == "agent" and one["picked"] is None][-3:],
@@ -187,22 +187,31 @@ def _ear(touched: Sequence[str], sections: Sequence[str] | None) -> list[str]:
 
 def _heard(jam: Any, sections: Sequence[str], spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
     found = jam.measure(sections, spec)
-    out = {"sections": [{"name": row["name"], **{name: row[name] for name in _NUMBERS}} for row in found["sections"]], "remarks": found["remarks"]}
+    out = {"sections": [{"name": row["name"], **{name: row[name] for name in _NUMBERS if name in row}} for row in found["sections"]], "remarks": found["remarks"]}
     if found["changes"]:
         out["suggested_changes"] = found["changes"]
     return out
 
 
 def _check(moves: Mapping[str, Any]) -> None:
+    if not isinstance(moves, Mapping):
+        raise ValueError("each option must be an object")
     if unknown := sorted(set(moves) - {"name", *_MOVES}):
         raise ValueError(f"an option has a name and any of {', '.join(_MOVES)}, not {unknown[0]!r}")
-    rewrite = moves.get("rewrite") or {}
+    changes = moves.get("changes")
+    if changes is not None and not isinstance(changes, Mapping):
+        raise ValueError("changes must be an object")
+    rewrite = moves.get("rewrite")
+    if rewrite is not None and not isinstance(rewrite, Mapping):
+        raise ValueError("rewrite must be an object")
+    rewrite = rewrite or {}
     if unknown := sorted(set(rewrite) - set(_IDEA_KEYS)):
         raise ValueError(f"rewrite takes {', '.join(_IDEA_KEYS)}, not {unknown[0]!r}")
-    _guard_spec_files(moves.get("changes") or {})
+    _guard_spec_files(changes or {})
     _guard_theme_files(moves.get("theme"))
     _guard_theme_files(rewrite.get("theme"))
-    if not all(isinstance(steps, Mapping) for steps in (moves.get("tone") or {}).values()):
+    tone = moves.get("tone")
+    if tone is not None and (not isinstance(tone, Mapping) or not all(isinstance(steps, Mapping) for steps in tone.values())):
         raise ValueError("tone takes axes for each layer or drum: {'growl': {'bright': -0.5}}")
 
 
@@ -220,9 +229,9 @@ def register(tools: ToolRegistrar) -> None:
         start_s: Annotated[float, Field(description="Recordings: where to start, in seconds.", ge=0)] = 0.0,
         length_s: Annotated[float | None, Field(description="Recordings: how much of it, in seconds. Default: all, 90 at most.", gt=0)] = None,
         first_bar: Annotated[int | None, Field(description="Songs: first bar to take, counted from 1. Default: the strongest part.", ge=1)] = None,
-        bars: Annotated[int | None, Field(description="Songs: how many bars to take, one of `bars_choices`. Default 8.")] = None,
+        bars: Annotated[int | None, Field(description="Songs: how many bars to take, one of `bars_choices`. Default 8.", ge=1)] = None,
         vocals: Annotated[str | None, Field(description="Songs: the separated voice of the same file (`audio_separate_stems`); makes the melody much more certain, and the track can sing it.")] = None,
-        correct: Annotated[dict[str, int | str] | None, Field(description=(
+        correct: Annotated[dict[str, int | str | None] | None, Field(description=(
             "Songs: what was heard wrong, any of {'key': 'D minor'}, {'beats': 3} or 4 in a bar, {'tempo': 1} twice as fast or -1 half as fast, "
             "{'shift': 1} the first beat of each bar comes one beat later. `track` keeps it."))] = None,
         split_voice: Annotated[bool, Field(description="Songs with `track`: take the voice out of the song so that the track can sing it. Goes on for about 2 min after the answer.")] = False,
@@ -300,6 +309,7 @@ def register(tools: ToolRegistrar) -> None:
                 raise ValueError("Give track or idea, not both")
             from ..dnb.jam import Jam
 
+            _guard_theme_files(idea.get("theme"))
             spec = _from_idea(idea)
             _guard_spec_files(spec)
             _load(spec)
@@ -365,7 +375,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         jam = _jam(track)
         moves = {name: value for name, value in zip(_MOVES, (changes, theme, rewrite, take, tone), strict=True) if value}
-        asked = sum(x is not None for x in (moves or None, options, like_reference or None, go))
+        asked = sum(x is not None for x in (moves or None, options, like_reference, go))
         if not asked and say is None and not taste:
             raise ValueError("Give a change, options, like_reference, go, say or taste")
         if asked > 1:
@@ -377,10 +387,10 @@ def register(tools: ToolRegistrar) -> None:
         out: dict[str, Any] = {"ok": True, "track": jam.home.name}
         if moves:
             jam.move(moves, what or _named(moves, sections), sections, layers)
-        elif options:
+        elif options is not None:
             offer = jam.offer(options, sections=sections, layers=layers, layer=layers[0] if layers and len(layers) == 1 else None, text=what)
             out["offer"] = offer["id"]
-        elif like_reference:
+        elif like_reference is not None:
             jam.follow(like_reference, by="agent")
         elif go is not None:
             jam.go(go)
@@ -392,14 +402,14 @@ def register(tools: ToolRegistrar) -> None:
         now = jam.spec()
         _load(now)
         out["version"] = jam.state()["at"]
-        if moves or like_reference or go is not None:
+        if moves or like_reference is not None or go is not None:
             out["changed"] = edit.differing(before, now)
             if moves and now == before:
                 return {**out, "ok": False, "error": "this changes nothing: the track is that way already, or nothing of it plays in these sections"}
         if missing_packages():
             return out
         # Whatever is measured here is mixed already when the user presses play.
-        if options:
+        if options is not None:
             made = [jam.option(offer["id"], i) for i in range(len(options))]
             where = _ear([name for spec in made for name in edit.differing(now, spec)], sections)
             out["measured"] = {"now": _heard(jam, where), **{name: _heard(jam, where, spec) for name, spec in zip(offer["options"], made, strict=True)}}

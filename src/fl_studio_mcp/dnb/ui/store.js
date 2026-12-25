@@ -1,7 +1,7 @@
 // The one track the page is about: what the server says about it, what is selected, and what plays.
 
 import { api, h, listed, tell, toast } from "/lib.js";
-import { Player } from "/sound.js";
+import { Player, unlock } from "/sound.js";
 
 export const jam = {
   track: null,
@@ -34,15 +34,20 @@ export async function act(verb, said = {}) {
   return made;
 }
 
+let mapTurn = 0;
+
 /** A newer state of the session came in. */
 export async function take(state) {
   const old = jam.state;
   if (old && state.rev < old.rev) return;
-  jam.state = { ...old, ...state };
-  if (!old || old.at !== state.at) {
-    const track = jam.track;
+  jam.state = {
+    ...(old ? { listening: old.listening, now: old.now, separator: old.separator } : {}),
+    ...state,
+  };
+  if (!old || old.at !== state.at || !jam.map) {
+    const track = jam.track, mine = ++mapTurn;
     const map = await api("map", undefined, { query: { track } });
-    if (track !== jam.track) return;
+    if (track !== jam.track || mine !== mapTurn) return;
     jam.map = map;
     const names = map.sections.map((section) => section.name);
     jam.sections = jam.sections.filter((name) => names.includes(name));
@@ -51,7 +56,8 @@ export async function take(state) {
     if (jam.comparing && !open(jam.comparing)) jam.comparing = null;
     say("map");
     tell(() => listen());
-  } else if (jam.comparing?.reference && !open(jam.comparing)) {
+  } else if ((jam.trying && !(jam.trying.offer && open(jam.trying.offer)) && !(jam.trying.reference && open(jam.trying)) && jam.trying.version === undefined)
+             || (jam.comparing && !open(jam.comparing))) {
     jam.trying = jam.comparing = null;
     say("chosen");
     tell(() => listen());
@@ -97,12 +103,15 @@ const made = new Map();
 /** The facts of a loop, `{ id, length_s, lufs }`, mixed by the server when nobody asked for it yet. */
 function mixed(sections, trying) {
   const key = JSON.stringify([jam.track, jam.state.at, sections, trying]);
-  if (!made.has(key)) {
-    const asked = api("loop", { track: jam.track, sections, ...trying });
+  let asked = made.get(key);
+  if (!asked) {
+    asked = api("loop", { track: jam.track, sections, ...trying });
     asked.catch(() => made.delete(key));
-    made.set(key, asked);
   }
-  return made.get(key);
+  made.delete(key);
+  made.set(key, asked);
+  if (made.size > 150) made.delete(made.keys().next().value);
+  return asked;
 }
 
 let turn = 0, busy = 0, warmed = null;
@@ -118,11 +127,11 @@ export const loopSections = () => (jam.whole ? null : jam.map.sections.map((one)
 
 /** Get what is selected ready, and play it if `start`, or if something plays already. */
 export async function listen({ start = false } = {}) {
-  const mine = ++turn;
+  const track = jam.track, mine = ++turn;
   const sections = loopSections(), trying = jam.trying;
   await working(async () => {
     const facts = await mixed(sections, trying);
-    if (mine !== turn) return;
+    if (mine !== turn || track !== jam.track) return;
     jam.plays = facts.plays ?? null;
     if (!facts.id) {
       player.pause();
@@ -130,10 +139,10 @@ export async function listen({ start = false } = {}) {
       return;
     }
     const buffer = await player.buffer(`loop:${facts.id}`);
-    if (mine !== turn) return;
+    if (mine !== turn || track !== jam.track) return;
     const gainDb = await evenly(sections, facts);
-    if (mine !== turn) return;
-    const from = jam.whole ? jam.map.sections.find((one) => jam.sections.includes(one.name)).start * jam.map.bar_s : 0;
+    if (mine !== turn || track !== jam.track) return;
+    const from = jam.whole ? (jam.map.sections.find((one) => jam.sections.includes(one.name))?.start ?? 0) * jam.map.bar_s : 0;
     // Another part comes in on the same beat; the same part goes on where it is.
     const at = moved ? from + (player.playing ? player.position % jam.map.bar_s : 0) : null;
     moved = false;
@@ -149,14 +158,23 @@ export async function listen({ start = false } = {}) {
 /** Louder always sounds better, so takes that are compared are all as loud as the quietest. */
 async function evenly(sections, facts) {
   const against = jam.trying?.offer ?? jam.comparing;
-  if (!against || (jam.whole && !against.reference)) return 0;
-  const rivals = against.reference ? [against] : jam.state.offers.find((each) => each.id === against).options.map((_, i) => ({ offer: against, i }));
+  if (!against || (jam.whole && !against.reference) || typeof facts.lufs !== "number" || !Number.isFinite(facts.lufs)) return 0;
+  let rivals;
+  if (against.reference) {
+    rivals = [against];
+  } else {
+    const offer = jam.state?.offers.find((each) => each.id === against);
+    if (!offer) return 0;
+    rivals = offer.options.map((_, i) => ({ offer: against, i }));
+  }
   const all = await Promise.all([null, ...rivals].map((one) => mixed(sections, one)));
-  return Math.max(-9, Math.min(...all.filter((each) => each.lufs !== null).map((each) => each.lufs)) - facts.lufs);
+  const levels = all.map((each) => each.lufs).filter((v) => typeof v === "number" && Number.isFinite(v));
+  return levels.length ? Math.max(-9, Math.min(...levels) - facts.lufs) : 0;
 }
 
 /** Hear the track with an option of an offer, as an earlier version or the reference in its place; null is how it is now. */
 export async function attempt(trying, against = null) {
+  unlock();
   if (against?.first !== jam.comparing?.first) moved = true;
   jam.trying = trying;
   jam.comparing = against;
@@ -181,7 +199,7 @@ export const backing = () => working(async () => {
 
 export function playPause() {
   if (player.playing) { turn++; player.pause(); }
-  else tell(() => listen({ start: true }));
+  else { unlock(); tell(() => listen({ start: true })); }
 }
 
 /** Where in the arrangement it plays, in bars from the start. */
@@ -198,6 +216,7 @@ export function barNow() {
 export async function saveWav() {
   await working(async () => {
     const facts = await mixed(null, null);
+    if (!facts.id) { toast("Nothing plays in this track", true); return; }
     const bytes = await api("sound", undefined, { query: { track: jam.track, name: `loop:${facts.id}` }, raw: true });
     const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
     h("a", { href: url, download: `${jam.track}.wav` }).click();
@@ -210,6 +229,10 @@ export async function saveWav() {
 let following;
 export function follow(track, onlost) {
   following?.abort();
+  turn++;
+  mapTurn++;
+  made.clear();
+  onlost(false);
   Object.assign(jam, { track, state: null, map: null, layer: null, sections: [], scope: "here", whole: false, trying: null, comparing: null, plays: null });
   player.pause();
   player.forget();

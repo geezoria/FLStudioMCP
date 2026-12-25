@@ -23,22 +23,36 @@ def missing_packages(*, mic: bool = False) -> str | None:
     return ensure_audio_deps(mic, ("numpy", "scipy", "soundfile"))
 
 
+_WIN_RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
 def folder_name(title: str) -> str:
     """A title as a safe file name."""
-    return re.sub(r"[^\w\- ]+", "", title).strip(" .")[:60] or "Untitled"
+    name = re.sub(r"[^\w\- ]+", "", title).strip(" .")[:60].strip(" .") or "Untitled"
+    return f"{name}_" if name.upper() in _WIN_RESERVED else name
 
 
 def text_of(spec: Mapping[str, Any]) -> str:
-    return json.dumps(spec, indent=1, ensure_ascii=False)
+    return json.dumps(spec, indent=1, ensure_ascii=False, allow_nan=False)
 
 
 def read(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    try:
+        exists = path.is_file()
+    except OSError as exc:
+        raise ValueError(f"cannot read {path.name}: {exc}") from None
+    if not exists:
         raise ValueError(f"there is no file {path}")
     try:
         spec = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"{path.name} is not valid JSON: {exc}") from None
+    except OSError as exc:
+        raise ValueError(f"cannot read {path.name}: {exc}") from None
     if not isinstance(spec, dict):
         raise ValueError(f"{path.name} holds no track spec")
     return spec
@@ -54,12 +68,23 @@ def settle(spec: dict[str, Any], folder: Path) -> Path:
     """`place`, but if another track has that file, `spec` gets a numbered title."""
     name = place(spec, folder).stem
     for turn in count(1):
-        stem = name if turn == 1 else f"{name} {turn}"
+        if turn == 1:
+            stem = name
+        else:
+            suffix = f" {turn}"
+            base = name[:60 - len(suffix)].strip(" .") or "Untitled"
+            stem = f"{base}{suffix}"
         path = folder / stem / f"{stem}.json"
         if stem != name:
             spec["title"] = stem
-        if not path.exists() or path.read_text(encoding="utf-8", errors="replace") == text_of(spec):
+        if not path.exists():
             return path
+        if path.is_file():
+            try:
+                if path.read_text(encoding="utf-8", errors="replace") == text_of(spec):
+                    return path
+            except OSError:
+                continue
     raise AssertionError
 
 

@@ -12,6 +12,7 @@ from typing import Any
 
 from .. import flp_builder
 from ..fx_states import _freq_to_raw
+from ..state_store import atomic_write_text
 from .kit import KitSound, build_kit, read_index, update_index
 from .shelf import folder_name
 from .spec import BUSES, LAYERS, STEPS, Hit, Song
@@ -97,7 +98,13 @@ def _effects(song: Song, headroom: float) -> dict[str, list[dict[str, Any]]]:
         for band in bands:
             n = band.pop("band")
             params |= {f"band{n}_{key}": value for key, value in band.items()}
-        chain = [e for e in chains.get(bus, []) if e.get("slot") != _FILTER_SLOT]
+        chain: list[dict[str, Any]] = []
+        next_slot = 0
+        for effect in chains.get(bus, ()):
+            slot = effect.get("slot", next_slot)
+            next_slot = slot + 1
+            if slot != _FILTER_SLOT:
+                chain.append(effect)
         chains[bus] = [*chain, {"plugin": "Fruity Parametric EQ 2", "name": "Section filter", "slot": _FILTER_SLOT,
                                 "params": params}]
     return {bus: chain for bus, chain in chains.items() if chain}
@@ -207,12 +214,21 @@ def _duck_clips(song: Song, unity: float) -> list[tuple[tuple[Any, ...], int]]:
     playing = {bar for layer in LAYERS for h in song.hits(layer) if h.sound in basses
                for bar in range(int(h.step // STEPS), math.ceil((h.step + h.length) / STEPS - 1e-9))}
     early = song.breath_ms / 1000.0 / song.step_s
+    # A late hit whose hold reaches the bar line carries its release into the next bar so the fader never sticks at 0.
+    carry: dict[int, float] = {}
+    for bar in sorted(playing):
+        for step, hold in hits.get(bar, {}).items():
+            if step + hold >= STEPS and bar + 1 < song.bars:
+                carry[bar + 1] = max(carry.get(bar + 1, 0.0), step + hold - STEPS)
     out = []
-    for bar in sorted(playing | {b - 1 for b in playing if b}):
+    for bar in sorted(playing | {b - 1 for b in playing if b} | set(carry)):
         mine = sorted(hits.get(bar, {}).items())
+        if bar in carry:
+            mine.append((0.0, carry[bar]))
+            mine.sort()
         if 0.0 in hits.get(bar + 1, {}) and bar + 1 in playing:
             mine.append((float(STEPS), 0.0))
-        if not mine or (bar not in playing and mine[0][0] < STEPS):
+        if not mine or (bar not in playing and bar not in carry and mine[0][0] < STEPS):
             mine = [m for m in mine if m[0] == STEPS]
             if not mine:
                 continue
@@ -230,7 +246,10 @@ def _duck_clips(song: Song, unity: float) -> list[tuple[tuple[Any, ...], int]]:
             if stop < STEPS:
                 following = silences[i + 1][0] if i + 1 < len(silences) else float(STEPS)
                 points += [(stop, 0.0), (min(stop + _DUCK_RAMP, following), unity)]
-        points.append((float(STEPS), points[-1][1]))
+        if points[-1][1] == 0.0 and bar == song.bars - 1:
+            points += [(float(STEPS), 0.0), (float(STEPS), unity)]
+        else:
+            points.append((float(STEPS), points[-1][1]))
         out.append((tuple((round(s / STEPS, 5), v) for s, v in points), bar))
     return out
 
@@ -343,17 +362,19 @@ def edited(path: Path) -> bool:
     return path.is_file() and read_index(path.parent / "kit").get(path.name) != _fingerprint(path)
 
 
-def build(song: Song, folder: str | Path, *, spec: Mapping[str, Any] | None = None, to: Path | None = None) -> dict[str, Any]:
+def build(song: Song, folder: str | Path, *, spec: Mapping[str, Any] | None = None, to: Path | None = None,
+          kit_dir: Path | None = None) -> dict[str, Any]:
     """Write `<folder>/<title>/<title>.flp` with its kit and spec; replaces the previous build.
 
     A project that was changed and saved in FL since then is kept under another name. `to` writes
     another project file with the sounds of the track, and leaves the track itself alone.
     """
+    if not song.used_sounds():
+        raise ValueError("nothing plays: no section uses a pattern with notes")
     name = folder_name(song.title)
     home = Path(folder).expanduser().resolve() / name
-    kit = build_kit(song, home / "kit")
-    if not kit:
-        raise ValueError("nothing plays: no section uses a pattern with notes")
+    kit_folder = kit_dir or (home / "kit")
+    kit = build_kit(song, kit_folder)
     lifts = _lifts(song)
     headroom = _headroom(song, lifts)
     channels = _channels(kit, lifts, headroom)
@@ -362,15 +383,20 @@ def build(song: Song, folder: str | Path, *, spec: Mapping[str, Any] | None = No
     tracks, routes, chains = _mixer(song, headroom)
     path = to or home / f"{name}.flp"
     kept = None if to else _keep_edited(path)
-    result = flp_builder.build_flp(
-        str(path), tempo=song.bpm, title=song.title, ppq=PPQ, channels=[*channels, *clips], patterns=patterns,
-        placements=[*placements, *moves], track_names=lanes, mixer_tracks=tracks, mixer_routes=routes,
-        mixer_chains=chains, overwrite=True, dry_run=False,
-        markers=[{"name": s.name, "position_ticks": s.start * BAR_TICKS} for s in song.sections])
+    try:
+        result = flp_builder.build_flp(
+            str(path), tempo=song.bpm, title=song.title, ppq=PPQ, channels=[*channels, *clips], patterns=patterns,
+            placements=[*placements, *moves], track_names=lanes, mixer_tracks=tracks, mixer_routes=routes,
+            mixer_chains=chains, overwrite=True, dry_run=False,
+            markers=[{"name": s.name, "position_ticks": s.start * BAR_TICKS} for s in song.sections])
+    except BaseException:
+        if kept is not None and kept.is_file() and not path.exists():
+            kept.rename(path)
+        raise
     if to is None:
-        update_index(home / "kit", {path.name: _fingerprint(path)})
+        update_index(kit_folder, {path.name: _fingerprint(path)})
     if spec is not None and to is None:
-        (home / f"{name}.json").write_text(json.dumps(spec, indent=1, ensure_ascii=False), encoding="utf-8")
+        atomic_write_text(home / f"{name}.json", json.dumps(spec, indent=1, ensure_ascii=False))
     return {
         "ok": True,
         "flp_path": str(path),

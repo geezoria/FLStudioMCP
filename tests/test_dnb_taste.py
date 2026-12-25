@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import math
 import random
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
-pytest.importorskip("numpy")
+np = pytest.importorskip("numpy")
 pytest.importorskip("scipy")
 
-from fl_studio_mcp.dnb import compose, edit, hunt, jam_server, spec, taste, tones  # noqa: E402
+from fl_studio_mcp.dnb import compose, edit, fit, hunt, jam_server, spec, taste, tones  # noqa: E402
 from fl_studio_mcp.dnb.jam import Jam  # noqa: E402
 from fl_studio_mcp.dnb.taste import Taste  # noqa: E402
 
@@ -264,3 +266,107 @@ def test_the_page_reads_and_corrects_the_taste(jam):
         assert page.closer({"track": "Mine", "offer": "o2"})["search"]["round"] == 3
     finally:
         page._httpd.server_close()
+
+
+# --- hardening: tones, hunt, taste, fit -----------------------------------------------------------
+
+
+def test_tones_handles_cycles_extreme_steps_and_deterministic_order():
+    with pytest.raises(ValueError, match="cycle"):
+        tones.described({"sounds": {"a": {"base": "b"}, "b": {"base": "a"}}}, "a")
+    huge = tones.moved({"sounds": {"kick": {"voice": "kick"}}}, ["kick"], {"length": 5000})
+    assert huge["sounds"]["kick"]["length_ms"] == 400.0
+    with pytest.raises(ValueError, match="finite number"):
+        tones.moved({"sounds": {"kick": {"voice": "kick"}}}, ["kick"], {"length": float("nan")})
+    out = tones.moved({"sounds": {}}, ["snare", "kick"], {"hard": 0.4}, pitched=False)
+    assert list(out["sounds"]) == ["snare", "kick"]
+
+
+def test_hunt_at_boundary_with_strong_taste_still_offers_distinct_options():
+    room = {"bright": (-1.0, 1.0)}
+    center = {"bright": -1.0}
+    found = hunt.around(center, room, 0.9, liked={"bright": -1.0}, seed=1)
+    assert len(found) == 5
+    assert all(abs(one["bright"] - center["bright"]) > 0.05 for one in found)
+    assert min(abs(a["bright"] - b["bright"]) for i, a in enumerate(found) for j, b in enumerate(found) if i < j) > 0.01
+    assert hunt.around(center, room, 0.9, count=0) == []
+    assert len(hunt.around(center, room, 0.9, count=200)) <= 150
+    # Missing axis in `tried` must not raise KeyError.
+    assert len(hunt.around({"bright": 0.0, "rough": 0.0}, {"bright": (-1, 1), "rough": (-1, 1)}, 0.5, tried=[{"bright": 0.2}])) == 5
+
+
+@pytest.mark.parametrize("payload", [
+    {"on": True, "picks": [{"options": [{"growl.bright": -0.5}, {"growl.bright": 0.5}], "picked": 0}], "said": []},
+    {"on": True, "picks": [{"search": "x", "options": [{"growl.bright": -0.5}], "picked": 5}], "said": []},
+    {"on": True, "picks": [{"search": "x", "options": [{"growl.bright": -0.5}, {"growl.bright": 0.5, "growl.rough": 0.3}], "picked": 0}], "said": []},
+    {"on": True, "picks": [{"search": "x", "options": [{"growl.bogus": -0.9}, {"growl.bogus": 0.9}], "picked": 0}] * 8, "said": []},
+    {"on": True, "picks": [{"search": "x", "options": [{"growl.bright": 1e6}, {"growl.bright": -1e6}], "picked": 0}] * 4, "said": []},
+    {"on": "notabool", "picks": "bad", "said": ["loves ragga", {"id": "bad", "text": "ok"}]},
+])
+def test_hand_edited_or_corrupt_taste_json_never_crashes(tmp_path, payload):
+    (tmp_path / "taste.json").write_text(json.dumps(payload), encoding="utf-8")
+    mine = Taste(tmp_path)
+    told = mine.told()
+    assert isinstance(told["leans"], list) and isinstance(told["said"], list)
+    assert all(math.isfinite(v) for v in mine.leaning().ideal.values())
+    mine.say("still works", "you")
+
+
+def test_taste_forget_bool_correct_atomicity_and_concurrency(tmp_path):
+    mine = learned(tmp_path, count=4)
+    mine.say("keep me", "you")
+    with pytest.raises(ValueError, match="cannot forget"):
+        mine.forget(True)
+    assert len(mine.read()["said"]) == 1
+    # Atomic correct: invalid `say` must not apply `forget`.
+    with pytest.raises(ValueError, match="empty"):
+        mine.correct({"forget": "all", "say": "   "})
+    assert len(mine.read()["picks"]) == 4
+    # `lean` skips zero/negative weights without NaN.
+    assert taste.lean([([{"a": -0.5}, {"a": 0.5}], 0)], [0.0]) == taste.Leaning({}, {})
+    # Concurrent writers + switch(False) keep taste.json valid.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(mine.learn, [{"growl.bright": -0.5}, {"growl.bright": 0.5}], 0, f"s{i}") for i in range(6)]
+        futs.append(pool.submit(mine.switch, False))
+        for fut in futs:
+            fut.result()
+    assert json.loads((tmp_path / "taste.json").read_text(encoding="utf-8"))["on"] is False
+
+
+def test_fit_chroma_silence_lowercase_relative_and_empty_inputs():
+    key, sure = fit.key_of_chroma(np.zeros(12))
+    assert key == "C minor" and sure == 0.0 and math.isfinite(sure)
+    assert fit.relative("f# major") == "D# minor"
+    assert fit.tuned([], []) == fit.Tuned((), 0, "C minor", 0.0)
+    with pytest.raises(ValueError, match="key"):
+        fit.scale_of("   ")
+    with pytest.raises(ValueError, match="key"):
+        fit.relative("")
+
+
+def test_a_taste_that_cannot_be_read_is_never_written_over(tmp_path, monkeypatch):
+    mine = Taste(tmp_path)
+    mine.say("darker", "you")
+    before = mine.file.read_bytes()
+
+    def busy(self, *args, **kwargs):
+        raise PermissionError(13, "busy", str(self))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", busy)
+        with pytest.raises(PermissionError):
+            mine.say("brighter", "you")
+        assert mine.told()["said"] == []
+    assert mine.file.read_bytes() == before
+
+
+def test_taste_degrades_cleanly_without_numpy(tmp_path, monkeypatch):
+    import sys
+
+    mine = learned(tmp_path, count=6)
+    mine.say("loves ragga shouts", "agent")
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    assert taste.lean([([{"growl.bright": -0.5}, {"growl.bright": 0.5}], 1)], [1.0]) == taste.Leaning({}, {})
+    told = mine.told()
+    assert told["on"] is True and told["picks"] == 6 and told["leans"] == []
+    assert [one["text"] for one in told["said"]] == ["loves ragga shouts"]

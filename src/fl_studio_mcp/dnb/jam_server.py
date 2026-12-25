@@ -6,8 +6,10 @@ It starts only when somebody asks for it, with `flmcp jam` or the tool `dnb_jam`
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -23,8 +25,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from .. import state_store
-from ..console_server import TOKEN_HEADER, _ConsoleRequestHandler, _LoopbackHTTPServer
+from ..console_server import _SECURITY_HEADERS, TOKEN_HEADER, _ConsoleRequestHandler, _LoopbackHTTPServer
 from . import compose, shelf, unmix
+from . import theme as themes
 from .jam import Jam, arrangement
 from .shelf import folder_name
 from .taste import Taste
@@ -39,10 +42,67 @@ _UI = Path(__file__).parent / "ui"
 _KINDS = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
 _PAGES = {"/" if file.name == "index.html" else f"/{file.name}": (file, f"{_KINDS[file.suffix]}; charset=utf-8")
           for file in _UI.iterdir() if file.suffix in _KINDS}
-_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
         "worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 _JSON_BYTES, _TAKE_BYTES, _SONG_BYTES = 1 << 20, 48 << 20, 400 << 20
 _POLL_S = 20.0
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{1,256}$")
+_AUDIO_SUFFIXES = frozenset({".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".aif", ".aiff", ".wma", ".webm"})
+
+
+def _valid_token(token: Any) -> str | None:
+    return token if isinstance(token, str) and _TOKEN_RE.fullmatch(token) else None
+
+
+def _strict_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _sections(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError("sections must be a list of section names")
+    return raw
+
+
+def _parse_range(header: str, total: int) -> tuple[int, int] | None:
+    """Parse a single HTTP byte range (`bytes=start-end`); None means unsatisfiable or malformed."""
+    text = header.strip()
+    unit, sep, spec = text.partition("=")
+    if not sep or unit.strip().lower() != "bytes":
+        return None
+    spec = spec.strip()
+    if not spec or "," in spec or total <= 0:
+        return None
+    start_s, dash, end_s = spec.partition("-")
+    if not dash:
+        return None
+    start_s, end_s = start_s.strip(), end_s.strip()
+    if not start_s and not end_s:
+        return None
+    if not start_s:
+        if not end_s.isascii() or not end_s.isdigit():
+            return None
+        suffix = int(end_s)
+        if suffix <= 0:
+            return None
+        return max(0, total - suffix), total - 1
+    if not start_s.isascii() or not start_s.isdigit():
+        return None
+    start = int(start_s)
+    if start >= total:
+        return None
+    if not end_s:
+        return start, total - 1
+    if not end_s.isascii() or not end_s.isdigit():
+        return None
+    end = int(end_s)
+    if end < start:
+        return None
+    return start, min(end, total - 1)
 
 
 class _Server(_LoopbackHTTPServer):
@@ -55,8 +115,13 @@ class JamServer:
 
     def __init__(self, folder: Path, *, port: int = PORT, token: str | None = None,
                  build: Callable[[Jam], dict[str, Any]] | None = None) -> None:
-        self.folder, self.token = folder, token or secrets.token_urlsafe(24)
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+            raise ValueError(f"port must be an integer 0..65535, got {port!r}")
+        if token is not None and not _valid_token(token):
+            raise ValueError("token must use only URL-safe characters")
+        self.folder, self.token = Path(folder), token or secrets.token_urlsafe(24)
         self._build = build
+        self._stop = threading.Event()
         try:
             self._httpd = _Server((HOST, port), _Handler, self)  # type: ignore[arg-type]
         except OSError:
@@ -74,15 +139,26 @@ class JamServer:
         return self
 
     def __exit__(self, *_: object) -> None:
+        self._stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
+        self._thread.join(timeout=2.0)
 
     # --- what the page asks for ----------------------------------------------------------------
 
     def jam(self, name: Any) -> Jam:
-        if not isinstance(name, str) or not name or folder_name(name) != name or not (self.folder / name / f"{name}.json").is_file():
+        if not isinstance(name, str) or not name or folder_name(name) != name:
             raise ValueError(f"there is no track {name!r}")
-        return Jam(self.folder / name)
+        home = self.folder / name
+        track = home / f"{name}.json"
+        if home.is_symlink() or track.is_symlink() or not track.is_file():
+            raise ValueError(f"there is no track {name!r}")
+        try:
+            if not track.resolve().is_relative_to(self.folder.resolve()):
+                raise ValueError(f"there is no track {name!r}")
+        except OSError:
+            raise ValueError(f"there is no track {name!r}") from None
+        return Jam(home)
 
     def tracks(self, _: Mapping[str, str]) -> dict[str, Any]:
         return {"folder": str(self.folder), "tracks": shelf.tracks(self.folder), "styles": compose.STYLES, "forms": compose.FORMS}
@@ -94,9 +170,9 @@ class JamServer:
         while True:
             state = jam.state()
             listening = state["agent"].get("until", 0) > time.time()
-            if state["rev"] > since or listening != (query.get("listening") == "1") or time.monotonic() > until:
+            if state["rev"] > since or listening != (query.get("listening") == "1") or time.monotonic() > until or self._stop.is_set():
                 return {**state, "listening": listening, "now": round(time.time(), 1), "separator": unmix.status()}
-            time.sleep(0.2)
+            self._stop.wait(0.2)
 
     def map(self, query: Mapping[str, str]) -> dict[str, Any]:
         return arrangement(self.jam(query.get("track")).spec())
@@ -126,19 +202,28 @@ class JamServer:
         return self.jam(said.get("track")).go(said["where"])
 
     def louder(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).louder(said["layer"], float(said["db"]), said.get("sections"))
+        db = said["db"]
+        if isinstance(db, bool):
+            raise ValueError("db must be a number")
+        return self.jam(said.get("track")).louder(said["layer"], float(db), _sections(said.get("sections")))
 
     def switch(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).switch(said["layer"], bool(said["on"]), said.get("sections"))
+        on = said["on"]
+        if not isinstance(on, bool):
+            raise ValueError("on must be true or false")
+        return self.jam(said.get("track")).switch(said["layer"], on, _sections(said.get("sections")))
 
     def others(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).others(said["layer"], said.get("sections"))
+        return self.jam(said.get("track")).others(said["layer"], _sections(said.get("sections")))
 
     def hunt(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).hunt(said["layer"], said.get("sections"), said.get("part"))
+        return self.jam(said.get("track")).hunt(said["layer"], _sections(said.get("sections")), said.get("part"))
 
     def closer(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).closer(said["offer"], said.get("i"))
+        i = said.get("i")
+        if i is not None:
+            i = _strict_int(i, "i")
+        return self.jam(said.get("track")).closer(said["offer"], i)
 
     def correct(self, said: Mapping[str, Any]) -> dict[str, Any]:
         """What the page's person says about their own taste: it isn't true (`forget`), or none of it counts (`on`)."""
@@ -147,13 +232,16 @@ class JamServer:
         return taste.told()
 
     def pick(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).pick(said["offer"], said.get("i"))
+        i = said.get("i")
+        if i is not None:
+            i = _strict_int(i, "i")
+        return self.jam(said.get("track")).pick(said["offer"], i)
 
     def say(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).say(said["text"], layer=said.get("layer"), sections=said.get("sections"))
+        return self.jam(said.get("track")).say(said["text"], layer=said.get("layer"), sections=_sections(said.get("sections")))
 
     def use(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).use(said["take"], said.get("sections"))
+        return self.jam(said.get("track")).use(said["take"], _sections(said.get("sections")))
 
     def edit_take(self, said: Mapping[str, Any]) -> dict[str, Any]:
         return self.jam(said.get("track")).edit_take(said["take"], said["change"])
@@ -166,18 +254,23 @@ class JamServer:
         if what in ("sound", "drop"):
             named = f"tune on {str(value).replace('_', ' ')}" if what == "sound" else f"tune in the drops: {value}"
             return self.jam(said.get("track")).rewrite({"theme": {what: value}}, named)
+        if what not in themes.PARTS:
+            raise ValueError(f"what must be key, sound, drop, or one of {', '.join(themes.PARTS)}")
         return self.jam(said.get("track")).rewrite({"theme": {what: None}}, f"without the {what} brought along")
 
     def loop(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        jam, sections, spec = self.jam(said.get("track")), said.get("sections"), None
+        jam, sections, spec = self.jam(said.get("track")), _sections(said.get("sections")), None
         if said.get("reference"):
-            return jam.beside(sections, said.get("first"))
+            first = said.get("first")
+            if first is not None:
+                first = _strict_int(first, "first")
+            return jam.beside(sections, first)
         if said.get("offer"):
-            spec = jam.option(said["offer"], int(said["i"]))
+            spec = jam.option(said["offer"], _strict_int(said["i"], "i"))
         elif said.get("take"):
             spec, sections = jam.tried(said["take"])
         elif said.get("version"):
-            spec = jam.spec(int(said["version"]))
+            spec = jam.spec(_strict_int(said["version"], "version"))
         return jam.loop(sections, spec=spec)
 
     def warm(self, said: Mapping[str, Any]) -> dict[str, Any]:
@@ -185,15 +278,19 @@ class JamServer:
         return {}
 
     def song_part(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).song_part(said["song"], int(said["first"]), int(said.get("bars") or 8))
+        first = _strict_int(said["first"], "first")
+        raw_bars = said.get("bars")
+        bars = 8 if raw_bars is None else _strict_int(raw_bars, "bars")
+        return self.jam(said.get("track")).song_part(said["song"], first, bars)
 
     def correct_song(self, said: Mapping[str, Any]) -> dict[str, Any]:
         return self.jam(said.get("track")).correct_song(said["song"], said["right"])
 
     def split_song(self, said: Mapping[str, Any]) -> dict[str, Any]:
         """Start taking the voice out of a song; the session tells how far it is."""
-        self.jam(said.get("track")).split_song(said["song"], install=said.get("install") is True, wait=False)
-        return {}
+        jam = self.jam(said.get("track"))
+        jam.split_song(said["song"], install=said.get("install") is True, wait=False)
+        return jam.state()
 
     def compare(self, said: Mapping[str, Any]) -> dict[str, Any]:
         """Compare with the finished track again, or put it away (`forget`); the session tells how far it is."""
@@ -202,7 +299,10 @@ class JamServer:
         return jam.state()
 
     def follow(self, said: Mapping[str, Any]) -> dict[str, Any]:
-        return self.jam(said.get("track")).follow(said.get("which"))
+        which = said.get("which")
+        if which is not None and not isinstance(which, list):
+            raise ValueError("which must be a list of advice numbers")
+        return self.jam(said.get("track")).follow(which)
 
     def build(self, said: Mapping[str, Any]) -> dict[str, Any]:
         jam = self.jam(said.get("track"))
@@ -214,13 +314,16 @@ class JamServer:
 
     def release(self, said: Mapping[str, Any]) -> dict[str, Any]:
         """Start making the files that go out; the session tells how far they are."""
-        self.jam(said.get("track")).release(stems=bool(said.get("stems", True)), artist=str(said.get("artist") or "")[:80], wait=False)
-        return {}
+        jam = self.jam(said.get("track"))
+        jam.release(stems=bool(said.get("stems", True)), artist=str(said.get("artist") or "")[:80], wait=False)
+        return jam.state()
 
     def show(self, said: Mapping[str, Any]) -> dict[str, Any]:
         """Open the folder with the finished files, or the one of the track."""
         home = self.jam(said.get("track")).home
-        _show(home / "release" if (home / "release").is_dir() else home)
+        rel = home / "release"
+        use_rel = rel.is_dir() and not rel.is_symlink() and rel.resolve().is_relative_to(home.resolve())
+        _show(rel if use_rel else home)
         return {}
 
     WRITES = {"new": new, "go": go, "louder": louder, "switch": switch, "others": others, "hunt": hunt, "closer": closer, "correct": correct, "pick": pick, "say": say, "use": use,
@@ -237,7 +340,16 @@ class JamServer:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
         click = None
         if query.get("bpm"):
-            click = Click(float(query["bpm"]), float(query.get("at_s") or 0.0), int(query["bars"]) if query.get("bars") else None)
+            bpm = float(query["bpm"])
+            at_s = float(query.get("at_s") or 0.0)
+            bars = int(query["bars"]) if query.get("bars") else None
+            if not math.isfinite(bpm) or not 20.0 <= bpm <= 300.0:
+                raise ValueError("bpm must be between 20 and 300")
+            if not math.isfinite(at_s):
+                raise ValueError("at_s must be finite")
+            if bars is not None and not 1 <= bars <= 64:
+                raise ValueError("bars must be between 1 and 64")
+            click = Click(bpm, at_s, bars)
         path = _free(jam.dir / "takes", kind, ".wav")
         body.save(path)
         try:
@@ -288,11 +400,14 @@ def _free(folder: Path, stem: str, suffix: str) -> Path:
 
 def _keep(folder: Path, query: Mapping[str, str], body: _Body) -> tuple[Path, str]:
     """Save a song under a name of its own; returns where, and what it is called."""
-    said = Path(str(query.get("name") or "song").replace("\\", "/")).name
+    raw_name = re.sub(r"[\x00-\x1f\x7f]+", "", str(query.get("name") or "song"))
+    said = Path(raw_name.replace("\\", "/")).name
     kind = Path(said).suffix.lower()
-    path = _free(folder, folder_name(Path(said).stem), kind if re.fullmatch(r"\.[a-z0-9]{1,5}", kind) else "")
+    stem = Path(said).stem.strip()
+    display = (stem if stem not in ("", ".", "..") else "song")[:120]
+    path = _free(folder, folder_name(display), kind if kind in _AUDIO_SUFFIXES else "")
     body.save(path)
-    return path, Path(said).stem
+    return path, display
 
 
 class _Body:
@@ -324,7 +439,7 @@ class _Handler(_ConsoleRequestHandler):
     def _answer(self, work: Callable[[], Any]) -> None:
         try:
             made = work()
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
             said = f"{exc.args[0]!r} is missing" if isinstance(exc, KeyError) else str(exc)
             self._send_json(400, {"ok": False, "error": said})
         except OSError as exc:
@@ -337,17 +452,18 @@ class _Handler(_ConsoleRequestHandler):
             self._send_json(200, {"ok": True, **made})
 
     def do_GET(self) -> None:  # noqa: N802
-        if not self._validate_host_and_origin():
+        if not self._validate_host_and_origin() or not self._validate_fetch_site():
             return
         path, query = self._query()
         jams: JamServer = self.server.console_server  # type: ignore[assignment]
         if path in _PAGES:
-            if self._validate_fetch_site():
-                file, kind = _PAGES[path]
-                text = file.read_text(encoding="utf-8").replace("{{token}}", jams.token)
-                self._send_bytes(200, text.encode(), content_type=kind, extra_headers=(("Content-Security-Policy", _CSP),))
+            file, kind = _PAGES[path]
+            text = file.read_text(encoding="utf-8")
+            if path == "/":
+                text = text.replace("{{token}}", jams.token)
+            self._send_bytes(200, text.encode(), content_type=kind, extra_headers=(("Content-Security-Policy", _CSP),))
             return
-        verb = path.removeprefix("/api/")
+        verb = path[len("/api/"):] if path.startswith("/api/") else ""
         if verb != "sound" and verb not in JamServer.READS:
             self._send_json(404, {"ok": False, "error": "not_found"})
         elif self._validate_token():
@@ -358,26 +474,65 @@ class _Handler(_ConsoleRequestHandler):
 
     def _sound(self, jams: JamServer, query: Mapping[str, str]) -> None:
         try:
-            sound = jams.jam(query.get("track")).sound(str(query.get("name"))).read_bytes()
+            path = jams.jam(query.get("track")).sound(str(query.get("name")))
+            total = path.stat().st_size
+            fh = path.open("rb")
         except (ValueError, OSError) as exc:
             self._send_json(404, {"ok": False, "error": str(exc)})
-        else:
-            self._send_bytes(200, sound, content_type="application/octet-stream")
+            return
+        with fh:
+            if total > _SONG_BYTES:
+                self._send_json(413, {"ok": False, "error": f"that is more than {_SONG_BYTES >> 20} MB"}, close_after=True)
+                return
+            range_hdr = self.headers.get("Range")
+            start, end, status = 0, total - 1, 200
+            extra: list[tuple[str, str]] = [("Accept-Ranges", "bytes")]
+            if range_hdr is not None:
+                parsed = _parse_range(range_hdr, total)
+                if parsed is None:
+                    self._send_bytes(416, b"", content_type="application/octet-stream",
+                                     extra_headers=(("Content-Range", f"bytes */{total}"), ("Accept-Ranges", "bytes")))
+                    return
+                start, end = parsed
+                status = 206
+                extra.append(("Content-Range", f"bytes {start}-{end}/{total}"))
+            length = 0 if total == 0 else (end - start + 1)
+            if start:
+                fh.seek(start)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            for key, value in _SECURITY_HEADERS:
+                self.send_header(key, value)
+            for key, value in extra:
+                self.send_header(key, value)
+            self.end_headers()
+            left = length
+            while left > 0:
+                chunk = fh.read(min(1 << 16, left))
+                if not chunk:
+                    self.close_connection = True
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+            self.wfile.flush()
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self._validate_host_and_origin():
+        if not self._validate_host_and_origin() or not self._validate_fetch_site():
             return
         path, query = self._query()
         jams: JamServer = self.server.console_server  # type: ignore[assignment]
-        verb = path.removeprefix("/api/")
+        verb = path[len("/api/"):] if path.startswith("/api/") else ""
         if verb not in JamServer.WRITES and verb not in JamServer.UPLOADS:
             self._send_json(404, {"ok": False, "error": "not_found"}, close_after=True)
             return
         if not self._validate_token():
             return
         most = JamServer.UPLOADS[verb][1] if verb in JamServer.UPLOADS else _JSON_BYTES
-        length = (self.headers.get("Content-Length") or "").strip()
-        if self.headers.get("Transfer-Encoding") or not length.isascii() or not length.isdigit():
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
+        raw_lengths = self.headers.get_all("Content-Length") or []
+        length = raw_lengths[0].strip() if len(raw_lengths) == 1 else ""
+        if te_headers or not length.isascii() or not length.isdigit():
             self._send_json(411, {"ok": False, "error": "content_length_required"}, close_after=True)
             return
         size = int(length)
@@ -388,6 +543,7 @@ class _Handler(_ConsoleRequestHandler):
         if verb in JamServer.UPLOADS:
             # What an upload that failed left unread must not look like the next request.
             self.close_connection = True
+            self._body_consumed = True
             sent = _Body(self.rfile, size)
             self._answer(lambda: JamServer.UPLOADS[verb][0](jams, query, sent))
             if sent.left:
@@ -396,6 +552,9 @@ class _Handler(_ConsoleRequestHandler):
             return
         body = self.rfile.read(size)
         self._body_consumed = True
+        if len(body) != size:
+            self._send_json(400, {"ok": False, "error": "the request was cut off"}, close_after=True)
+            return
 
         def work() -> dict[str, Any]:
             said = json.loads(body or b"{}")
@@ -408,7 +567,22 @@ class _Handler(_ConsoleRequestHandler):
 
 # --- one server for everybody ---------------------------------------------------------------------
 
+_MINE_LOCK = threading.Lock()
 _MINE: dict[str, JamServer] = {}
+
+
+def _shutdown_all() -> None:
+    with _MINE_LOCK:
+        servers = list(_MINE.values())
+        _MINE.clear()
+    for server in servers:
+        try:
+            server.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001
+            log.debug("jam: server shutdown during exit ignored", exc_info=True)
+
+
+atexit.register(_shutdown_all)
 
 
 def running(folder: Path) -> str | None:
@@ -416,8 +590,15 @@ def running(folder: Path) -> str | None:
     known = state_store.load_state(_STATE)
     if not known or known.get("folder") != str(folder):
         return None
-    url = f"http://{HOST}:{int(known['port'])}/"
-    ask = urllib.request.Request(f"{url}api/tracks", headers={TOKEN_HEADER: str(known["token"])})
+    try:
+        port = int(known["port"])
+        token = _valid_token(known.get("token"))
+        if not token or not 1 <= port <= 65535:
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    url = f"http://{HOST}:{port}/"
+    ask = urllib.request.Request(f"{url}api/tracks", headers={TOKEN_HEADER: token})
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=2.0) as answer:
             return url if json.load(answer).get("folder") == str(folder) else None
@@ -437,16 +618,21 @@ def _start(folder: Path, port: int) -> JamServer:
     threading.Thread(target=_get_ready, name="dnb-jam-ready", daemon=True).start()
     # A page that is still open goes on with the server that comes after its own.
     known = state_store.load_state(_STATE) or {}
-    return JamServer(folder, port=port, token=known.get("token"))
+    reused = _valid_token(known.get("token")) if known.get("folder") == str(folder) else None
+    return JamServer(folder, port=port, token=reused)
 
 
 def page(folder: Path) -> str:
     """The address of the jam's page. Starts a server that lives as long as this program, unless one runs."""
-    if not (url := running(folder)):
-        server = _MINE[str(folder)] = _start(folder, PORT)
-        server.__enter__()
-        url = server.url
-    return url
+    with _MINE_LOCK:
+        if not (url := running(folder)):
+            key = str(folder)
+            if old := _MINE.pop(key, None):
+                old.__exit__(None, None, None)
+            server = _MINE[key] = _start(folder, PORT)
+            server.__enter__()
+            url = server.url
+        return url
 
 
 def serve(folder: Path, *, port: int = PORT, track: str | None = None, browser: bool = True) -> None:

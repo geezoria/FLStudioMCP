@@ -123,10 +123,19 @@ def _end_helper(proc: subprocess.Popen[bytes], wait_sec: float) -> bool:
         return True
     except subprocess.TimeoutExpired:
         log.warning("the FL helper process %s did not exit; ending it", proc.pid)
-        proc.kill()
+        if sys.platform == "win32" and isinstance(proc, subprocess.Popen):
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                from . import fl_render
+
+                fl_render._taskkill_tree(pid, force=True)
+        try:
+            proc.kill()
+        except OSError:
+            log.debug("could not kill FL helper process %s", proc.pid, exc_info=True)
         try:
             proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
             log.warning("the FL helper process %s is still running", proc.pid)
         return False
 
@@ -189,7 +198,7 @@ class _LoadState:
     """What the bridge can tell about a load without reading a channel, which could crash FL meanwhile."""
 
     busy: bool
-    changed: bool
+    changed: bool | None
     undo: tuple[Any, ...]  # entries, position, last
     channels: int
 
@@ -206,12 +215,27 @@ def _load_state(client: Any, fl: RunningFL, path: Path) -> _LoadState | None:
             ) from exc
         log.debug("no load status: %s", exc)
         return None
-    if "undo" not in reply:
+    if not isinstance(reply, dict) or "undo" not in reply:
         raise HandoffError(
             "bridge_outdated",
             "The fLMCP bridge in FL Studio is older than this server. Run `flmcp install`, then restart FL Studio.",
         )
-    return _LoadState(reply["busy"], reply["changed"], tuple(reply["undo"]), reply["channel_count"])
+    undo = reply.get("undo")
+    count = reply.get("channel_count")
+    if (
+        not isinstance(undo, (list, tuple))
+        or len(undo) < 1
+        or type(undo[0]) is not int
+        or type(count) is not int
+    ):
+        return None
+    changed = reply.get("changed")
+    return _LoadState(
+        bool(reply.get("busy")),
+        changed if isinstance(changed, bool) else None,
+        tuple(undo),
+        count,
+    )
 
 
 def _wait_until_loaded(read: Callable[[], _LoadState | None], finished: Callable[[_LoadState], bool],
@@ -286,24 +310,44 @@ def load_instrument(path: Path, client: Any, *, timeout: float = LOAD_TIMEOUT_SE
         channels = client.call("channels.all").get("channels") or []
         if index >= len(channels):
             raise HandoffError("load_not_confirmed", "The new channel disappeared again. Check channel_all.")
-        out.update(name=channels[index].get("name"), channel_count=len(channels))
+        ch = channels[index]
+        out.update(name=ch.get("name"), channel_count=len(channels))
+        fx_track = ch.get("fx_track")
+        if type(fx_track) is int and fx_track >= 0:
+            out["mixer_track"] = fx_track
     else:
         out["still_loading"] = True
+        for title in fl_windows._fl_blocking_dialogs({fl.pid}):
+            if title not in dialogs:
+                dialogs.append(title)
     out["load_sec"] = round(time.monotonic() - started, 2)
     if dialogs:
         out["open_dialogs"] = dialogs
     return out
 
 
-def _cancel_save_prompt(dialogs: list[tuple[int, str]]) -> bool:
+def _cancel_save_prompt(dialogs: list[tuple[int, str]], fl_pid: int) -> bool:
     """Cancel FL's "Save changes?" question. Never answer Yes: it would overwrite the file we just handed over."""
     user32 = fl_windows._user32()
+    if user32 is None:
+        return False
+    live = {
+        (hwnd, pid): (cls, title.strip())
+        for hwnd, cls, title, pid in fl_windows._windows(user32)
+    }
     cancelled = False
     for hwnd, title in dialogs:
+        if title != "Confirm":
+            continue
+        live_info = live.get((hwnd, fl_pid))
+        if live_info is None:
+            continue
+        live_cls, live_title = live_info
+        if live_cls not in fl_windows.MESSAGE_CLASSES or live_title != "Confirm":
+            continue
         buttons = [cls for _, cls, _, _ in fl_windows._windows(user32, hwnd) if cls == fl_windows.BUTTON_CLASS]
-        if title == "Confirm" and len(buttons) == 3:  # Yes / No / Cancel
-            user32.PostMessageW(hwnd, fl_windows.WM_CLOSE, 0, 0)
-            cancelled = True
+        if len(buttons) == 3:  # Yes / No / Cancel
+            cancelled = bool(user32.PostMessageW(hwnd, fl_windows.WM_CLOSE, 0, 0)) or cancelled
     return cancelled
 
 
@@ -334,6 +378,16 @@ def open_project(path: Path, client: Any, *, timeout: float = LOAD_TIMEOUT_SEC) 
         # the load removes. It doesn't mark the project as changed.
         client.call("project.saveUndo", name=_UNDO_MARKER, flags=0)
         before = _state_before(client, fl, path)
+    if before.changed is True:
+        raise HandoffError(
+            "unsaved_changes",
+            f"FL Studio has unsaved changes that opening {path.name} would discard. {_KEEP_CHANGES}",
+        )
+    if before.changed is None:
+        raise HandoffError(
+            "unsaved_state_unknown",
+            "Could not confirm that FL Studio still has no unsaved changes before opening the project.",
+        )
 
     def read() -> _LoadState | None:
         return _load_state(client, fl, path)
@@ -345,7 +399,7 @@ def open_project(path: Path, client: Any, *, timeout: float = LOAD_TIMEOUT_SEC) 
 
     delivery = _deliver(fl, path, history_reset, timeout)
     dialogs = [title for _, title in delivery.dialogs]
-    if delivery.result is None and _cancel_save_prompt(delivery.dialogs):
+    if delivery.result is None and _cancel_save_prompt(delivery.dialogs, fl.pid):
         raise HandoffError(
             "unsaved_changes",
             f"FL Studio asked to save changes, so fLMCP cancelled and left its project as it was. {_KEEP_CHANGES}",
@@ -353,7 +407,7 @@ def open_project(path: Path, client: Any, *, timeout: float = LOAD_TIMEOUT_SEC) 
     # A dialog blocks the load, so there is nothing to wait for behind one.
     # A project counts as changed until its plugins are in.
     loaded = delivery.result is None or bool(dialogs) or _wait_until_loaded(
-        read, lambda state: not state.changed, started + timeout)
+        read, lambda state: state.changed is False, started + timeout)
     out: dict[str, Any] = {
         "ok": True,
         "load_confirmed": True if delivery.result else None,
@@ -361,6 +415,9 @@ def open_project(path: Path, client: Any, *, timeout: float = LOAD_TIMEOUT_SEC) 
     }
     if not loaded:
         out["still_loading"] = True
+        for title in fl_windows._fl_blocking_dialogs({fl.pid}):
+            if title not in dialogs:
+                dialogs.append(title)
     if dialogs:
         out["open_dialogs"] = dialogs
     return out

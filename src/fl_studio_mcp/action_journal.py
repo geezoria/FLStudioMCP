@@ -324,6 +324,15 @@ def _undo_steps(value: Any) -> int:
     return value if type(value) is int and 1 <= value <= _MAX_UNDO_STEPS else 1
 
 
+class _PartialUndoError(RuntimeError):
+    """Raised when a multi-step FL undo stopped partway through."""
+
+    def __init__(self, done: int, total: int, message: str):
+        super().__init__(message)
+        self.done = done
+        self.total = total
+
+
 def _undo_in_fl(client: Any, steps: int) -> Any:
     """Step FL's undo stack back `steps` times and return the last reply."""
     outcome: Any = None
@@ -344,8 +353,12 @@ def _undo_in_fl(client: Any, steps: int) -> Any:
             if not done:
                 return outcome
             # Repeating the rollback would undo older edits too, so say how far it got.
-            raise RuntimeError(f"FL undid {done} of {steps} steps, then failed ({problem}). "
-                               "Undo the rest in FL; don't repeat this rollback.")
+            raise _PartialUndoError(
+                done,
+                steps,
+                f"FL undid {done} of {steps} steps, then failed ({problem}). "
+                "Undo the rest in FL; don't repeat this rollback.",
+            )
     return outcome
 
 
@@ -917,6 +930,7 @@ class ActionJournal:
         claim_uid: str | None = None,
         claim_token: str | None = None,
         release_uid: str | None = None,
+        downgrade_manual_note: str | None = None,
         full_clear: bool = False,
         _claim_result: list[str] | None = None,
     ) -> bool:
@@ -948,6 +962,10 @@ class ActionJournal:
                     if e.uid == release_uid and (claim_token is None or e.rollback_claim == claim_token):
                         e.rollback_in_progress = False
                         e.rollback_claim = None
+                        if downgrade_manual_note is not None:
+                            e.strategy = "manual"
+                            e.undo_steps = 1
+                            e.note = downgrade_manual_note
             if rolled_back_uid is not None:
                 for e in self._entries:
                     if e.uid == rolled_back_uid:
@@ -1075,6 +1093,11 @@ class ActionJournal:
                         local_entry.id = existing.id
                         if existing.rolled_back:
                             local_entry.rolled_back = True
+                        if existing.strategy == "manual" and local_entry.strategy == "fl_undo":
+                            local_entry.strategy = "manual"
+                            local_entry.undo_steps = 1
+                            if existing.note:
+                                local_entry.note = existing.note
                         if existing.rollback_in_progress and not local_entry.rolled_back:
                             local_entry.rollback_in_progress = True
                             if existing.rollback_claim:
@@ -1117,6 +1140,10 @@ class ActionJournal:
                     if claim_token is None or rel.rollback_claim == claim_token:
                         rel.rollback_in_progress = False
                         rel.rollback_claim = None
+                        if downgrade_manual_note is not None:
+                            rel.strategy = "manual"
+                            rel.undo_steps = 1
+                            rel.note = downgrade_manual_note
 
                 if rolled_back_uid is not None and rolled_back_uid in merged_by_uid:
                     rb = merged_by_uid[rolled_back_uid]
@@ -1310,9 +1337,26 @@ class ActionJournal:
             )
         return outcome[-1] if outcome else "io_error"
 
-    def _release_rollback_claim(self, entry_uid: str, claim_token: str) -> None:
+    def _release_rollback_claim(
+        self,
+        entry_uid: str,
+        claim_token: str,
+        *,
+        downgrade_manual_note: str | None = None,
+    ) -> None:
         with self._lock:
-            self._merge_and_save_locked(release_uid=entry_uid, claim_token=claim_token)
+            if downgrade_manual_note is not None:
+                for e in self._entries:
+                    if e.uid == entry_uid:
+                        e.strategy = "manual"
+                        e.undo_steps = 1
+                        e.note = downgrade_manual_note
+                        break
+            self._merge_and_save_locked(
+                release_uid=entry_uid,
+                claim_token=claim_token,
+                downgrade_manual_note=downgrade_manual_note,
+            )
 
     def rollback(
         self,
@@ -1484,6 +1528,20 @@ class ActionJournal:
                     all_ok = False
                 results.append({**step_info, "ok": step_ok, "result": outcome})
                 if not step_ok and not skip_blocked:
+                    stopped_at = entry.id
+                    break
+            except _PartialUndoError as exc:
+                self._release_rollback_claim(
+                    entry.uid,
+                    claim_token,
+                    downgrade_manual_note=(
+                        f"Partially rolled back ({exc.done} of {exc.total} FL undo steps ran); "
+                        f"undo the remaining {exc.total - exc.done} step(s) in FL."
+                    ),
+                )
+                all_ok = False
+                results.append({**step_info, "ok": False, "error": str(exc)})
+                if not skip_blocked:
                     stopped_at = entry.id
                     break
             except Exception as exc:

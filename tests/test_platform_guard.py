@@ -10,7 +10,11 @@ AFFECTED = sys.platform == "win32" and (3, 12) <= sys.version_info[:3] < (3, 13,
 
 
 @pytest.mark.skipif(not AFFECTED, reason="only the affected Python versions on Windows are guarded")
-@pytest.mark.parametrize("first", ["import fl_studio_mcp, platform", "import platform, fl_studio_mcp"])
+@pytest.mark.parametrize("first", [
+    "import fl_studio_mcp, platform",
+    "import platform, fl_studio_mcp",
+    "import _wmi, fl_studio_mcp, platform",
+])
 def test_platform_answers_without_wmi(first: str) -> None:
     code = (
         f"{first}\n"

@@ -110,7 +110,7 @@ def _room(x: Any, seconds: float, *, damp_hz: float = 5000.0, wet_db: float = -1
     )
     ir = noise(seconds, tail, seed=seed, spread=1.0)
     ir = high_cut(low_cut(ir, low_hz), damp_hz, 1)
-    ir *= 1.0 / math.sqrt(float((ir[:, 0] ** 2).sum()))
+    ir *= 1.0 / math.sqrt(float((ir[:, 0] ** 2).sum()) + 1e-12)
     dry = np.pad(stereo(x), ((0, len(ir)), (0, 0)))
     wet = signal.fftconvolve(dry, ir, axes=0)[: len(dry)]
     return dry + wet * db(wet_db)

@@ -12,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from .. import flp_builder
+from ..fx_states import _EQ_DEFAULT_FREQS, _expand_bands, canonical_name
 from .dsp import SR, bell, db, fade, high_cut, low_cut, np, read_audio, shelf, signal, stereo
 from .kit import KitSound
 from .project import _FILTER, _GROUP, _SENDS, _duck_clips, _effects, _headroom, _lifts, _swing
@@ -20,9 +22,21 @@ from .spec import BUSES, LAYERS, STEPS, Hit, Song
 TAIL_S = 1.5
 _TICKS = 24  # per 16th, FL's note grid in our projects
 _CUT_S = 0.003  # a voice cut by the next one fades this fast
-_FADER_K = 2.9974 * 0.8
+_FADER_CURVE = flp_builder._FADER_CURVE
+_FADER_UNITY_DENOM = flp_builder._FADER_UNITY_DENOM
 _BLOCK = 1024
-_LAYER_OF = {"sub": "sub", "growl": "growl", "vocal": "vocal", "music": "music", "lead": "lead", "fx": "fx"}
+_LAYER_OF = {"kick": "drums", "snare": "drums", "tops": "drums", "perc": "drums",
+             "sub": "sub", "growl": "growl", "vocal": "vocal", "music": "music", "lead": "lead", "fx": "fx"}
+
+
+def _fader_gain(level_db: float) -> float:
+    """FL's mixer fader and send gain (matches `flp_builder._db_to_fader_pos`, capping at +5.59 dB)."""
+    pos = flp_builder._db_to_fader_pos(level_db)
+    return math.expm1(_FADER_CURVE * pos) / _FADER_UNITY_DENOM
+
+
+def _choice(value: Any, default: str) -> str:
+    return str(default if value is None else value).strip().lower().replace("_", " ")
 
 
 @dataclass
@@ -76,7 +90,7 @@ def _at_pitch(audio: Any, note: _Note, song: Song, length: int) -> Any:
     pitch = np.full(length, float(note.hit.midi - root))
     level = float(note.hit.midi - root)
     for slide in note.slides:
-        first = round((slide.step - note.hit.step) * song.step_s * SR)
+        first = max(0, round((seconds(song, slide.step) - seconds(song, note.hit.step)) * SR))
         last = min(length, first + max(1, round(slide.length * song.step_s * SR)))
         if first >= length:
             break
@@ -128,19 +142,39 @@ def _pass(x: Any, kind: str, hz: float, order: int) -> Any:
     return low_cut(x, hz, order) if kind == "high pass" else high_cut(x, min(hz, SR * 0.48), order)
 
 
+def _biquad_band(x: Any, kind: str, hz: float, q: float) -> Any:
+    w = 2.0 * math.pi * min(hz, SR * 0.48) / SR
+    alpha = math.sin(w) / (2.0 * q)
+    c = math.cos(w)
+    b = [alpha, 0.0, -alpha] if kind == "band pass" else [1.0, -2.0 * c, 1.0]
+    d = [1.0 + alpha, -2.0 * c, 1.0 - alpha]
+    return signal.lfilter(np.array(b) / d[0], np.array(d) / d[0], x, axis=0)
+
+
 def _eq(x: Any, params: Mapping[str, Any]) -> Any:
-    bands = [dict(b) for b in params.get("bands", ())]
-    bands += [{key: params.get(f"band{n}_{key}") for key in ("type", "freq_hz", "gain_db", "width_pct", "order")}
-              for n in range(1, 8) if params.get(f"band{n}_type")]
-    for band in bands:
-        kind, hz, gain = band.get("type") or "peaking", float(band.get("freq_hz") or 1000.0), float(band.get("gain_db") or 0.0)
+    expanded = _expand_bands("Fruity Parametric EQ 2", params)
+    for n in range(1, 8):
+        raw_type = expanded.get(f"band{n}_type")
+        if not raw_type:
+            continue
+        kind = _choice(raw_type, "off")
+        if kind == "off":
+            continue
+        raw_hz = expanded.get(f"band{n}_freq_hz")
+        hz = float(_EQ_DEFAULT_FREQS[n - 1] if raw_hz is None else raw_hz)
+        gain = float(expanded.get(f"band{n}_gain_db") or 0.0)
+        raw_width = expanded.get(f"band{n}_width_pct")
+        width_pct = 40.0 if raw_width is None else float(raw_width)
+        q = 1.4 / max(0.1, width_pct / 40.0)
         if kind in ("high pass", "low pass"):
-            x = _pass(x, kind, hz, _ORDERS[str(band.get("order") or "2")])
+            x = _pass(x, kind, hz, _ORDERS[_choice(expanded.get(f"band{n}_order"), "2")])
+        elif kind in ("band pass", "notch"):
+            x = _biquad_band(x, kind, hz, q)
         elif kind == "peaking" and gain:
-            x = bell(x, hz, gain, 1.4 / max(0.1, (band.get("width_pct") or 40.0) / 40.0))
+            x = bell(x, hz, gain, q)
         elif kind in ("low shelf", "high shelf") and gain:
             x = shelf(x, hz, gain, high=kind == "high shelf")
-    return x * db(float(params.get("main_level_db") or 0.0))
+    return x * db(float(expanded.get("main_level_db") or 0.0))
 
 
 def _follow(level: Any, attack_ms: float, release_ms: float) -> Any:
@@ -166,8 +200,12 @@ def squash(x: Any, threshold_db: float, ratio: float, attack_ms: float, release_
 
 
 def _reverb(x: Any, params: Mapping[str, Any]) -> Any:
+    dry = x * float(params.get("dry_pct", 100.0)) / 100.0
+    wet_pct = float(params.get("wet_pct", 20.0))
+    if not wet_pct:
+        return dry
     decay = float(params.get("decay_s", 1.5))
-    size = round(SR * decay * 1.1)
+    size = max(1, round(SR * decay * 1.1))
     rng = np.random.default_rng(8)
     t = np.arange(size) / SR
     ir = rng.standard_normal((size, 2)) * (10.0 ** (-3.0 * t / decay))[:, None]
@@ -176,21 +214,24 @@ def _reverb(x: Any, params: Mapping[str, Any]) -> Any:
     blend = np.clip(t / (0.4 * decay), 0.0, 1.0)[:, None]
     ir = ir * (1.0 - blend) + dull * blend
     ir = high_cut(low_cut(ir, float(params.get("low_cut_hz", 150.0)), 1), 1000.0 * float(params.get("high_cut_khz", 9.0)), 1)
-    ir *= _REVERB_GAIN * float(params.get("wet_pct", 20.0)) / 100.0 / math.sqrt(float((ir ** 2).sum()) / 2.0)
+    ir *= _REVERB_GAIN * wet_pct / 100.0 / max(1e-12, math.sqrt(float((ir ** 2).sum()) / 2.0))
     late = round(float(params.get("predelay_ms", 10.0)) / 1000.0 * SR)
     ir = np.pad(ir, ((late, 0), (0, 0)))
     wet = signal.oaconvolve(x, ir, axes=0)[: len(x)]
-    return wet + x * float(params.get("dry_pct", 100.0)) / 100.0
+    return wet + dry
 
 
 _REVERB_GAIN = 0.5
 
 
 def _delay(x: Any, params: Mapping[str, Any], step_s: float) -> Any:
-    gap = round(float(params.get("time_steps", 3.0)) * step_s * SR)
-    feedback = float(params.get("feedback_pct", 35.0)) / 100.0
-    bounce = params.get("type", "stereo") == "ping pong"
     out = x * float(params.get("dry_pct", 100.0)) / 100.0
+    kind = _choice(params.get("type"), "stereo")
+    if kind == "off":
+        return out
+    gap = max(1, round(float(params.get("time_steps", 3.0)) * step_s * SR))
+    feedback = float(params.get("feedback_pct", 35.0)) / 100.0
+    bounce = kind == "ping pong"
     echo = np.repeat(x.mean(axis=1, keepdims=True), 2, axis=1) if bounce else x
     gain = float(params.get("wet_pct", 40.0)) / 100.0
     for n in range(1, 12):
@@ -227,18 +268,21 @@ def _limit(x: Any, params: Mapping[str, Any]) -> Any:
 
 
 def _balance(x: Any, params: Mapping[str, Any]) -> Any:
-    x = x * db(float(params.get("volume_db", 0.0)))
+    x = x * _fader_gain(float(params.get("volume_db", 0.0)))
     if amount := float(params.get("width_pct", 0.0)) / 100.0:
         mid, side = (x[:, 0] + x[:, 1]) * 0.5, (x[:, 0] - x[:, 1]) * 0.5
         wide, narrow = 1.0 + max(0.0, amount), 1.0 + min(0.0, amount)
         x = np.stack([mid + side * wide * narrow, mid - side * wide * narrow], axis=1)
+    invert = _choice(params.get("phase_invert"), "none")
+    if invert in ("left", "right"):
+        x = x * np.array([-1.0, 1.0] if invert == "left" else [1.0, -1.0])
     pan = float(params.get("pan_pct", 0.0)) / 100.0
     return x * np.array([min(1.0, 1.0 - pan), min(1.0, 1.0 + pan)]) if pan else x
 
 
 def _run(chain: Sequence[Mapping[str, Any]], x: Any, song: Song, skipped: list[str]) -> Any:
     for effect in chain:
-        name, params = str(effect["plugin"]), effect.get("params") or {}
+        name, params = canonical_name(str(effect["plugin"])), effect.get("params") or {}
         if name == "Fruity Parametric EQ 2":
             x = _eq(x, params) if effect.get("name") != "Section filter" else x
         elif name == "Fruity Reeverb 2":
@@ -262,7 +306,9 @@ def _run(chain: Sequence[Mapping[str, Any]], x: Any, song: Song, skipped: list[s
 
 def _sweeps(song: Song, bus: str, x: Any) -> Any:
     """Section filters: the cutoff glides evenly in octaves through the section."""
-    layer = _LAYER_OF.get(bus, "drums")
+    layer = _LAYER_OF.get(bus)
+    if layer is None:
+        return x
     for section in song.sections:
         if layer not in section.filters:
             continue
@@ -284,15 +330,17 @@ def _sweeps(song: Song, bus: str, x: Any) -> Any:
 
 
 def _duck(song: Song, size: int) -> Any:
-    """Gain of the ducked bus, sample by sample."""
-    clips = _duck_clips(song, 1.0)
+    """Gain of the ducked bus, sample by sample (includes `mix.bass`)."""
+    bass_db = song.mix.get("bass", 0.0)
+    unity = flp_builder._db_to_fader_pos(bass_db)
+    clips = _duck_clips(song, unity)
     if not clips:
-        return np.ones(size, dtype=np.float32)
+        return np.full(size, _fader_gain(bass_db), dtype=np.float32)
     times, values = zip(*((bar + part, value) for points, bar in clips for part, value in points), strict=True)
     at = np.arange(size) / (song.bar_s * SR)
     # Two points at one time are a jump; `interp` needs them apart.
     apart = np.array(times) + np.arange(len(times)) * 1e-9
-    gain = np.expm1(_FADER_K * np.interp(at, apart, values)) / math.expm1(_FADER_K)
+    gain = np.expm1(_FADER_CURVE * np.interp(at, apart, values)) / _FADER_UNITY_DENOM
     # FL glides over jumps of a mixer fader.
     span = round(0.022 * SR)
     total = np.cumsum(np.concatenate([np.full(span, gain[0]), gain]))
@@ -317,16 +365,18 @@ def mixdown(song: Song, kit: Sequence[KitSound], *, keep: Collection[str] | Mapp
     with ThreadPoolExecutor(max_workers=4) as pool:
         audio = dict(zip(by_name, pool.map(lambda item: read_audio(item.path), by_name.values()), strict=True))
 
-        def bus_audio(bus: str) -> Any:
+        def bus_audio(bus: str) -> tuple[Any, list[str]]:
+            bus_skipped: list[str] = []
             x = _play(song, groups, audio, headroom, bus, size)
-            x = _run(chains.get(bus, ()), x, song, skipped)
-            return (_sweeps(song, bus, x) * db(song.mix.get(bus, 0.0))).astype(np.float32)
+            x = _run(chains.get(bus, ()), x, song, bus_skipped)
+            return (_sweeps(song, bus, x) * _fader_gain(song.mix.get(bus, 0.0))).astype(np.float32), bus_skipped
 
         used = [bus for bus in BUSES if any(item.sound.bus == bus for item in kit)]
         total = np.zeros((size, 2), dtype=np.float32)
         sums = {name: np.zeros((size, 2), dtype=np.float32) for name in ("drums", "bass", "reverb", "delay")}
         kept: dict[str, Any] = {}
         ducking = _duck(song, size)[:, None]
+        drums_gain = _fader_gain(song.mix.get("drums", 0.0))
 
         def hold(bus: str, x: Any) -> None:
             name = keep[bus] if isinstance(keep, Mapping) else bus
@@ -335,19 +385,24 @@ def mixdown(song: Song, kit: Sequence[KitSound], *, keep: Collection[str] | Mapp
         def send(bus: str, x: Any) -> None:
             for effect, level in {**_SENDS.get(bus, {}), **song.sends.get(bus, {})}.items():
                 if level > -60.0:
-                    sums[effect] += x * db(level)
+                    sums[effect] += x * _fader_gain(level)
 
-        for bus, x in zip(used, pool.map(bus_audio, used), strict=True):
+        for bus, (x, bus_skipped) in zip(used, pool.map(bus_audio, used), strict=True):
+            for name in bus_skipped:
+                if name not in skipped:
+                    skipped.append(name)
             send(bus, x)
             if bus in keep:
-                hold(bus, x * ducking if _GROUP.get(bus) == "bass" else x)
+                group_name = _GROUP.get(bus)
+                hold(bus, x * ducking if group_name == "bass" else x * drums_gain if group_name == "drums" else x)
             target = sums[_GROUP[bus]] if bus in _GROUP else total
             target += x
-    sums["bass"] *= ducking
     for group in ("drums", "bass", "reverb", "delay"):
         x = sums[group]
-        if group in ("drums", "bass") or np.any(x):
-            x = _run(chains.get(group, ()), x, song, skipped) * db(song.mix.get(group, 0.0) if group != "bass" else 0.0)
+        if group == "bass":
+            x = _run(chains.get("bass", ()), x, song, skipped) * ducking
+        elif group == "drums" or np.any(x):
+            x = _run(chains.get(group, ()), x, song, skipped) * _fader_gain(song.mix.get(group, 0.0))
         if group in ("drums", "bass"):
             send(group, x)
         if group in keep:
@@ -355,5 +410,5 @@ def mixdown(song: Song, kit: Sequence[KitSound], *, keep: Collection[str] | Mapp
         total += x.astype(np.float32)
     x = total.astype(float)
     if master:
-        x = _run(chains.get("master", ()), x, song, skipped) * db(song.mix.get("master", 0.0))
-    return Mixdown(stereo(x), kept, skipped)
+        x = _run(chains.get("master", ()), x, song, skipped) * _fader_gain(song.mix.get("master", 0.0))
+    return Mixdown(stereo(x), kept, list(dict.fromkeys(skipped)))

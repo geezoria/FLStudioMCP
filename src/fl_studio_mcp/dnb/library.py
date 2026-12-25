@@ -65,14 +65,28 @@ def packs() -> list[Path]:
     """The sample folders of the installed FL Studio versions, the preferred one first."""
     from ..factory_patches import _discover_fl_install_roots
 
-    return [root / _PACKS for root in _discover_fl_install_roots() if (root / _PACKS).is_dir()]
+    found: list[Path] = []
+    for root in _discover_fl_install_roots():
+        candidate = root / _PACKS
+        try:
+            if candidate.is_dir():
+                found.append(candidate)
+        except OSError:
+            continue
+    return found
 
 
 def locate(sample: str, where: str = "sample") -> Path:
     """The file a spec's `sample` means; errors start with `where`."""
+    if not isinstance(sample, str) or "\x00" in sample:
+        raise ValueError(f"{where}: invalid sample path {sample!r}")
     if not sample.startswith(FACTORY):
-        file = Path(sample).expanduser().resolve()
-        if not file.is_file():
+        try:
+            file = Path(sample).expanduser().resolve()
+            exists = file.is_file()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{where}: there is no file {sample}: {exc}") from None
+        if not exists:
             raise ValueError(f"{where}: there is no file {file}")
         return file
     name = sample[len(FACTORY):].strip().replace("\\", "/")
@@ -83,17 +97,39 @@ def locate(sample: str, where: str = "sample") -> Path:
     if not folders:
         raise ValueError(f"{where}: FL Studio's sample library was not found here, so {name!r} is not available")
     for folder in folders:
+        try:
+            root = folder.resolve()
+        except OSError:
+            continue
         for file in (folder / name, folder / f"{name}.wav"):
-            if file.is_file():
-                return file
+            try:
+                resolved = file.resolve()
+                if resolved.is_relative_to(root) and resolved.is_file():
+                    return file
+            except OSError:
+                continue
     raise ValueError(f"{where}: FL Studio's sample library has no {name!r}{_similar(folders, relative)}")
 
 
 def _similar(folders: Iterable[Path], wanted: PurePosixPath) -> str:
     """What the folder of a missing sample has instead, closest names first."""
-    here = [folder / wanted.parent for folder in folders if (folder / wanted.parent).is_dir()]
-    names = {item.stem if item.is_file() else f"{item.name}/": None for folder in here for item in sorted(folder.iterdir())
-             if item.is_dir() or item.suffix.lower() == ".wav"}
+    names: dict[str, None] = {}
+    for folder in folders:
+        target = folder / wanted.parent
+        try:
+            if not target.is_dir():
+                continue
+            entries = sorted(target.iterdir())
+        except OSError:
+            continue
+        for item in entries:
+            try:
+                if item.is_dir():
+                    names[f"{item.name}/"] = None
+                elif item.suffix.lower() == ".wav" and item.is_file():
+                    names[item.stem] = None
+            except OSError:
+                continue
     close = difflib.get_close_matches(wanted.name, names, 6, 0.4) or list(names)[:12]
     return f"; {wanted.parent} has {', '.join(close)}" if close else ""
 

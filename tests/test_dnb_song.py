@@ -287,7 +287,7 @@ def test_weights_are_read_without_torch_and_nothing_else_is(saved):
 def test_a_model_is_fetched_once_and_only_as_it_was(tmp_path, monkeypatch):
     asked, stages = [], []
     monkeypatch.setattr(unmix, "models_dir", lambda: tmp_path / "models")
-    monkeypatch.setattr(models.urllib.request, "urlopen", lambda url, timeout: asked.append(url) or io.BytesIO(packed(TENSOR)))
+    monkeypatch.setattr(models.urllib.request.OpenerDirector, "open", lambda self, url, timeout: asked.append(url) or io.BytesIO(packed(TENSOR)))
     good = models.Model("the model, 1 kB", "https://example.org/a", hashlib.sha256(packed(TENSOR)).hexdigest(), "a.pt", lambda saved: saved.sum())
     assert good.net(stages.append) == 10 and good.net(stages.append) == 10 and stages == ["getting the model, 1 kB, once"] and len(asked) == 1
     again = dataclasses.replace(good, _net=None)
@@ -298,6 +298,135 @@ def test_a_model_is_fetched_once_and_only_as_it_was(tmp_path, monkeypatch):
 
 def test_songs_are_read_without_the_models(tmp_path):
     assert beats.MODEL.net() is None and chords.MODEL.net() is None and beats.hear(np.zeros(listen.RATE)) is None
+
+
+def test_cached_model_hash_is_verified_before_loading(tmp_path, monkeypatch):
+    monkeypatch.setattr(unmix, "models_dir", lambda: tmp_path / "models")
+    cached = tmp_path / "models" / "a.pt"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(packed(TENSOR))
+    built = []
+    # Corrupt the cached file on disk: it must be rejected before read/build, with no network call.
+    cached.write_bytes(packed(TENSOR) + b"tampered")
+    called = []
+    monkeypatch.setattr(models.urllib.request.OpenerDirector, "open", lambda self, url, timeout: called.append(url) or io.BytesIO(packed(TENSOR)))
+    model = models.Model("tampered", "https://example.org/a", hashlib.sha256(packed(TENSOR)).hexdigest(), "a.pt", lambda saved: built.append(saved) or 1)
+    assert model.net() is None and not built and not called
+
+
+def test_model_download_requires_https_and_handles_stream_errors(tmp_path, monkeypatch):
+    import http.client
+
+    monkeypatch.setattr(unmix, "models_dir", lambda: tmp_path / "models")
+    asked = []
+    monkeypatch.setattr(models.urllib.request.OpenerDirector, "open", lambda self, url, timeout: asked.append(url) or io.BytesIO(packed(TENSOR)))
+    for bad_url in ("http://example.org/a", "file:///etc/passwd", "ftp://example.org/a"):
+        m = models.Model("bad", bad_url, hashlib.sha256(packed(TENSOR)).hexdigest(), "bad.pt", lambda s: s)
+        assert m.net() is None
+    assert not asked
+
+    # Redirect to non-https is rejected too.
+    with pytest.raises(ValueError, match="non-https"):
+        models._HttpsOnlyRedirectHandler().redirect_request(None, None, 302, "Found", {}, "http://example.org/downgraded")
+
+    # Mid-stream IncompleteRead is caught cleanly (it is not an OSError) and leaves no .part file.
+    class Dropping:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(models.urllib.request.OpenerDirector, "open", lambda self, url, timeout: Dropping())
+    m2 = models.Model("drop", "https://example.org/b", "0" * 64, "d.pt", lambda s: s)
+    assert m2.net() is None and not list((tmp_path / "models").glob("*"))
+
+
+def test_concurrent_model_loads_fetch_once(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(unmix, "models_dir", lambda: tmp_path / "models")
+    data = packed(TENSOR)
+    hits = []
+    lock = threading.Lock()
+
+    def fake_open(self, url, timeout):
+        with lock:
+            hits.append(url)
+        return io.BytesIO(data)
+
+    monkeypatch.setattr(models.urllib.request.OpenerDirector, "open", fake_open)
+    sha = hashlib.sha256(data).hexdigest()
+    # Two separate Model instances pointing at the same file simulate concurrent callers.
+    instances = [models.Model("m", "https://example.org/m", sha, "shared.pt", lambda s: float(s.sum())) for _ in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda m: m.net(), instances))
+    assert results == [10.0] * 4 and len(hits) == 1
+    assert [p.name for p in (tmp_path / "models").iterdir()] == ["shared.pt"]
+
+
+def test_models_read_rejects_unsafe_pickles_and_truncated_files():
+    # Object dtype, arbitrary codecs, path-traversal persistent key, out-of-bounds tensor shape.
+    bad_pickles = [
+        b"cnumpy\ndtype\n(S'O'\ntR.",
+        b"c_codecs\nencode\n(S'hello'\nS'rot_13'\ntR.",
+        b"ctorch._utils\n_rebuild_tensor_v2\n((S'storage'\nctorch\nFloatStorage\nS'../0'\nS'cpu'\nI5\ntQI0\n(I2\nI2\nt(I2\nI1\ntI00\nNtR.",
+        b"ctorch._utils\n_rebuild_tensor_v2\n((S'storage'\nctorch\nFloatStorage\nS'0'\nS'cpu'\nI5\ntQI4\n(I2\nI2\nt(I2\nI1\ntI00\nNtR.",
+    ]
+    for payload in bad_pickles:
+        with pytest.raises(pickle.UnpicklingError):
+            models.read(packed(payload))
+
+    # Truncated old-format file with huge storage count fails with ValueError, not OverflowError/OOM.
+    head = b"".join(pickle.dumps(part, 2) for part in (119547037146038801333356, 1001, {"little_endian": True}))
+    huge = head + TENSOR + pickle.dumps(["0"], 2) + (10**15).to_bytes(8, "little")
+    with pytest.raises(ValueError, match="truncated"):
+        models.read(huge)
+
+
+def test_beats_count_rejects_bools_and_silence_across_tempo_modes():
+    for wrong in ({"beats": True}, {"tempo": True}, {"shift": False}):
+        with pytest.raises(ValueError):
+            Count(**wrong)
+    silent = np.full((500, 2), -9.0)
+    for tempo in (-1, 0, 1):
+        with pytest.raises(ValueError, match="no steady beat"):
+            beats.count(silent, Count(tempo=tempo))
+    with pytest.raises(ValueError, match="no steady beat"):
+        beats.count(np.empty((0, 2)))
+    with pytest.raises(ValueError, match="no steady beat"):
+        beats.count(np.full((100, 2), np.nan))
+
+
+def test_beats_and_chords_hear_edge_inputs(monkeypatch):
+    monkeypatch.setattr(beats.MODEL, "_net", lambda picture: picture[:, :2].copy())
+    monkeypatch.setattr(chords.MODEL, "_net", lambda pictures: pictures[..., :25])
+    assert beats.hear(np.array([], dtype=np.float32)).shape == (0, 2)
+    assert chords.hear(np.array([], dtype=np.float32)).shape == (0, 25)
+    with pytest.raises(ValueError, match="non-finite"):
+        beats.hear(np.array([0.0, np.nan, 0.0]))
+    with pytest.raises(ValueError, match="non-finite"):
+        chords.hear(np.array([0.0, np.inf, 0.0]))
+
+
+def test_song_listened_handles_bad_audio_and_mismatched_stems(pop):
+    mix, voice, _ = pop
+    with pytest.raises(ValueError, match="non-finite"):
+        song.listened(np.array([np.nan] * (5 * listen.RATE)))
+    # Mismatched bass/music lengths and silent vocal stem must not crash.
+    heard = song.listened(mix, {"bass": mix[:-17], "music": mix[:-3], "vocals": np.zeros(100)})
+    sheet = song.written(heard)
+    assert sheet["bars"] >= 16 and sheet["notes"] == []
+    # Notes outside MIDI range and right at the end of starts are handled safely.
+    grid = song._on_grid(
+        [listen.Sung(0.0, 0.2, 130.0, 0.9, 0.0), listen.Sung(1.9999999999999998, 2.1, -5.0, 0.9, 0.0)],
+        np.array([0.0, 0.5, 1.0, 1.5, 2.0]), np.array([0, 1, 2, 3]), 4.0, 0.0,
+    )
+    assert all(0 <= n["midi"] <= 127 for n in grid)
 
 
 @pytest.mark.skipif(not all((REAL / model.file).is_file() for model in (beats.MODEL, chords.MODEL)), reason="the models were never fetched here")

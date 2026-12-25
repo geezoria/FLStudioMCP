@@ -24,10 +24,16 @@ _OCTAVES, _SEMI = 6, 24  # from C1 in quarter tones
 _REACH = 1024  # samples a quarter tone of the highest octave is heard in, at most
 _CHUNK = 108  # frames it hears at once, ten seconds
 _HEADS = 4
+_BATCH = 32  # chunks per forward pass, keeping peak memory bounded on long songs
 
 
 def _picture(x: Any) -> Any:
     """How loud every quarter tone is, `(frames, 144)`: a constant-Q transform, the same for every octave of a signal halved again and again."""
+    x = np.asarray(x)
+    if not len(x):
+        return np.empty((0, _OCTAVES * _SEMI), dtype=np.float32)
+    if not np.all(np.isfinite(x)):
+        raise ValueError("audio contains non-finite samples")
     ratio = 2.0 ** (2.0 / _SEMI)
     sharp = (ratio + 1.0) / (ratio - 1.0)
     turns = 440.0 * 2.0 ** (np.arange(_SEMI) / _SEMI + 15.0 / 12.0) / RATE  # C6 and up, in turns a sample
@@ -97,7 +103,10 @@ def hear(x: Any, say: Callable[[str], None] = lambda text: None) -> Any | None:
     picture = _picture(x)
     # Pieces overlap by half and only their middles count, so no frame is heard at the edge of one.
     step, total = _CHUNK // 2, len(picture)
-    starts = range(-step // 2, total, step)
+    if not total:
+        return np.empty((0, 25), dtype=np.float32)
+    starts = list(range(-step // 2, total, step))
     quiet = np.pad(picture, ((step, 2 * _CHUNK), (0, 0)), mode="edge")
-    out = net(np.stack([quiet[start + step:start + step + _CHUNK] for start in starts]))
+    pieces = [net(np.stack([quiet[start + step:start + step + _CHUNK] for start in starts[i:i + _BATCH]])) for i in range(0, len(starts), _BATCH)]
+    out = np.concatenate(pieces, axis=0)
     return out[:, step // 2:step // 2 + step].reshape(-1, 25)[:total]

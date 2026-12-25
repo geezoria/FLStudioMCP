@@ -320,7 +320,7 @@ You can also skip the page and ask in plain words:
 | "Let me hear it first" | `dnb_preview(idea={...})` mixes and measures it, FL can stay open; then `dnb_build(spec_path=...)` |
 | "Make a track from this hummed melody" | `dnb_listen("hum.wav")`, then `dnb_idea(style="roller", theme=...)` |
 | "Flip this song" | `dnb_listen("song.mp3", kind="song")`, then the same |
-| "Make the second drop start in half time" | `dnb_idea(..., second="half time")`, or `dnb_jam_change` with the same argument |
+| "Make the second drop start in half time" | `dnb_idea(..., second="half time")`, or `dnb_jam_change(..., rewrite={"second": "half time"})` |
 | "Let the bass say *yo* and *wai*" | `dnb_build(idea={..., "words": ["yo", "wai"]})` |
 | "Second drop without growl on the first bar, growl 2 dB down" | `dnb_build(spec_path=..., changes={...})` renders only what changed |
 | "Study this tune" | `dnb_analyze(path="tune.wav")`, then `dnb_build(spec_path=...)` |
@@ -339,7 +339,6 @@ chords). Taking a voice out of a song needs a separator, which is about 3 GB wit
 to install it and never does so unasked. If you publish a track with somebody else's song or voice in it, you need
 their permission. The preview measures balance, loudness,
 punch and how much silence a drop leaves between its hits; whether a tune is good is for your ears.
-Releasing a track built on someone else's song needs the rights to it.
 
 ## How it compares
 

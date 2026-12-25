@@ -30,25 +30,35 @@ def around(center: Place, room: Mapping[str, tuple[float, float]], reach: float,
     """
     rng = random.Random(seed)
     axes = [axis for axis, (low, high) in room.items() if high - low > 0.1]
-    if not axes:
+    if not axes or count <= 0:
         return []
-    throws = []
-    for _ in range(_THROWS):
+    throws: list[dict[str, float]] = []
+    for _ in range(_THROWS * 3):
+        if len(throws) >= _THROWS:
+            break
         turned = rng.sample(axes, min(rng.randint(1, _AT_ONCE), len(axes)))
         way = [rng.gauss(0, 1) for _ in turned]
         size = reach * rng.uniform(0.7, 1.2) / (math.hypot(*way) or 1.0)
         there = dict(center)
         for axis, step in zip(turned, way, strict=True):
             low, high = room[axis]
-            there[axis] = max(min(low, center[axis]), min(max(high, center[axis]), center[axis] + step * size))
-        throws.append(there)
+            cur = center.get(axis, 0.0)
+            lo_bound, hi_bound = min(low, cur), max(high, cur)
+            nxt = max(lo_bound, min(hi_bound, cur + step * size))
+            # If the center already sits on a wall and the step pushes into it, step into the room instead.
+            if abs(nxt - cur) < 1e-9:
+                nxt = max(lo_bound, min(hi_bound, cur - step * size))
+            there[axis] = nxt
+        if any(abs(there.get(axis, 0.0) - center.get(axis, 0.0)) > 1e-4 for axis in axes):
+            throws.append(there)
     known, out = [center, *tried], []
-    for i in range(count):
+    for i in range(min(count, len(throws))):
         def worth(there: Place) -> float:
-            fresh = min(math.dist([there[axis] for axis in axes], [one[axis] for axis in axes]) for one in known)
+            fresh = min(math.dist([there.get(axis, 0.0) for axis in axes], [one.get(axis, center.get(axis, 0.0)) for axis in axes]) for one in known)
             if liked is None or i == count - 1:
                 return fresh
-            return fresh - _PULL * sum((there[axis] - best) ** 2 for axis, best in liked.items() if axis in there)
+            away = sum((there[axis] - best) ** 2 for axis, best in liked.items() if axis in there)
+            return fresh / (1.0 + _PULL * away)
 
         best = max(throws, key=worth)
         throws.remove(best)

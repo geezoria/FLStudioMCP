@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -178,3 +179,145 @@ def test_a_mix_exported_from_fl_is_mastered(home, tmp_path):
     sf.write(str(tmp_path / "mine.wav"), loud_noise(2.0), 48000)
     found = release.release(SPEC, home, mix=tmp_path / "mine.wav")
     assert {file["mixed_by"] for file in found["files"]} == {"your export"} and found["files"][0]["facts"]["length_s"] == pytest.approx(1.8, abs=0.3)
+
+
+def test_master_handles_mono_silence_and_rejects_non_finite(tmp_path):
+    # 1D mono works through true_peaks, limit, trim, write, check.
+    t = np.arange(SR) / SR
+    mono = (0.5 * np.sin(2 * np.pi * 220 * t) * np.minimum(1.0, (1.0 - t) * 5)).astype(float)
+    trimmed = master.trim(mono)
+    limited = master.limit(trimmed, -1.0)
+    assert limited.ndim == 1 and true_peak_db(limited) <= -0.9
+    mono_wav = master.write(tmp_path / "mono.wav", limited)
+    assert master.check(mono_wav, -1.0)["facts"]["true_peak_dbtp"] <= -0.9
+
+    # Silent WAV does not crash master.check with TypeError.
+    silent = master.write(tmp_path / "silent.wav", np.zeros((SR, 2)))
+    checked = master.check(silent, -1.0)
+    assert "silent" in " ".join(checked["wrong"])
+
+    # Non-finite audio and ceiling are rejected.
+    bad = np.ones((100, 2))
+    bad[10, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        master.limit(bad, -1.0)
+    with pytest.raises(ValueError, match="non-finite"):
+        master.trim(bad)
+    with pytest.raises(ValueError, match="finite number"):
+        master.limit(np.ones((100, 2)) * 0.2, float("nan"))
+
+
+def test_release_failed_run_leaves_existing_release_untouched(tmp_path, monkeypatch):
+    folder = tmp_path / "Out"
+    project.build(load(SPEC), tmp_path, spec=SPEC)
+    first = release.release(SPEC, folder, stems=False, use_fl=False)
+    sentinel = folder / "release" / "Out (club).wav"
+    before = sentinel.read_bytes()
+
+    calls = [0]
+    real_write = master.write
+
+    def fail_on_second(path, x, tags=None):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise OSError("disk full")
+        return real_write(path, x, tags)
+
+    monkeypatch.setattr(master, "write", fail_on_second)
+    with pytest.raises(OSError, match="disk full"):
+        release.release(SPEC, folder, stems=False, use_fl=False)
+    assert sentinel.read_bytes() == before and first["ok"]
+    assert not list(folder.glob(".release-*"))
+
+
+def test_release_stems_never_clip_and_sum_to_mix(tmp_path, monkeypatch):
+    from fl_studio_mcp.dnb.mixdown import Mixdown
+
+    spec = {**SPEC, "title": "SumCheck", "master": {"drive_db": -23.0}}
+    project.build(load(spec), tmp_path, spec=spec)
+    found = release.release(spec, tmp_path / "SumCheck", stems=True, use_fl=False)
+    stems = [dsp.read_audio(f["path"]) for f in found["files"] if "stem," in f["what"]]
+    assert len(stems) >= 2
+    assert all(float(np.abs(s).max()) <= dsp.db(-2.9) for s in stems)
+    # Streaming at drive_db=-23 clamps to -24 instead of raising ValueError.
+    assert any("(streaming).wav" in f["path"] for f in found["files"])
+
+    # Phase-cancelling stems where each stem peaks higher than the summed mix must stay unclipped and sum back to the mix.
+    t = np.arange(SR // 2) / SR
+    wave = np.repeat(np.sin(2 * np.pi * 100 * t)[:, None], 2, axis=1)
+    drums_a, bass_a = wave * 1.5, -wave * 1.4
+    summed = drums_a + bass_a
+    monkeypatch.setattr(release, "mixdown", lambda *_a, **_k: Mixdown(summed, {"Drums": drums_a, "Bass": bass_a}))
+    maker = release._Maker(load(spec), spec, tmp_path / "SumCheck", tmp_path / "stems_out", False, lambda _: None, None)
+    written = maker.stems("SumCheck")
+    loaded = [dsp.read_audio(f["path"]) for f in written]
+    assert len(loaded) == 2
+    assert max(float(np.abs(x).max()) for x in loaded) <= dsp.db(-2.95)
+    expected_gain = dsp.db(release._STEM_PEAK_DB) / 1.5
+    assert np.allclose(loaded[0] + loaded[1], summed * expected_gain, atol=1e-4)
+
+
+def test_release_vocal_only_skips_empty_instrumental_and_respects_cancel(tmp_path):
+    import threading
+
+    vocal_only = {
+        "title": "VoxOnly", "bpm": 174, "key": "F minor",
+        "sounds": {"hey": {"voice": "shout"}},
+        "patterns": {"vocal": {"a": "hey . . ."}},
+        "sections": [{"name": "Drop", "bars": 2, "vocal": "a"}],
+    }
+    home = tmp_path / "VoxOnly"
+    found = release.release(vocal_only, home, stems=False, use_fl=False)
+    assert not any("instrumental" in f["path"] for f in found["files"])
+
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        release.release(vocal_only, tmp_path / "Cancelled", stems=False, use_fl=False, cancel=stop)
+    assert not (tmp_path / "Cancelled" / "release").exists()
+
+
+def test_release_replaces_only_its_own_files(tmp_path, monkeypatch):
+    home = tmp_path / "Out"
+    folder = home / "release"
+    (folder / "stems").mkdir(parents=True)
+    for name in ("cover.jpg", "Out (instrumental).wav", "stems/Out - Vocals.wav", "stems/mine.wav", "Out (club).wav"):
+        (folder / name).write_bytes(b"old")
+    real = os.replace
+
+    def busy(source, target):
+        if Path(target) == folder / "Out (club).wav":
+            raise PermissionError(13, "a player has it open", str(target))
+        real(source, target)
+
+    monkeypatch.setattr(os, "replace", busy)
+    spec = {**SPEC, "sections": [{"name": "Drop", "bars": 2, "drums": "a", "sub": "a"}]}
+    found = release.release(spec, home, stems=True, use_fl=False)
+    assert (folder / "cover.jpg").read_bytes() == (folder / "stems" / "mine.wav").read_bytes() == b"old"
+    assert not (folder / "Out (instrumental).wav").exists() and not (folder / "stems" / "Out - Vocals.wav").exists()
+    paths = [Path(entry["path"]) for entry in found["files"]]
+    assert folder / "Out (club) 2.wav" in paths and all(path.stat().st_size > 1000 for path in paths)
+    assert not list(home.glob(".release-*"))
+
+
+def test_release_cancelled_fl_render_never_falls_back_to_mixdown(tmp_path, monkeypatch):
+    from fl_studio_mcp import fl_render
+    from fl_studio_mcp.job_manager import JobCancelledError
+    from fl_studio_mcp.tools.dnb import _CancelFlag
+
+    cancelled = [False]
+    mixed = []
+
+    def check():
+        if cancelled[0]:
+            raise JobCancelledError("stopped")
+
+    def fake_render(flp, wav, *, cancel_event=None, **_kw):
+        cancelled[0] = True
+        return {"ok": False, "cancelled": True, "error": "Render cancelled"}
+
+    monkeypatch.setattr(fl_render, "render", fake_render)
+    monkeypatch.setattr(release, "mixdown", lambda *_a, **_k: mixed.append(True))
+    with pytest.raises(JobCancelledError, match="stopped"):
+        release.release(SPEC, tmp_path / "Out", stems=False, cancel=_CancelFlag(check))
+    assert not mixed and not (tmp_path / "Out" / "release").exists()

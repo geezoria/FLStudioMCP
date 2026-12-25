@@ -51,8 +51,11 @@ def ensure_audio_deps(need_mic: bool = False, required: Sequence[str] = ("numpy"
     Tools call this first and surface the message as a structured error so the
     user gets the install hint instead of a raw ImportError traceback.
     """
+    mods = [required] if isinstance(required, str) else list(required)
+    if need_mic:
+        mods.append("sounddevice")
     missing = []
-    for mod in (*required, *(["sounddevice"] if need_mic else [])):
+    for mod in dict.fromkeys(mods):
         try:
             __import__(mod)
         except Exception:

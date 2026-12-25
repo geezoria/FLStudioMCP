@@ -51,7 +51,7 @@ def _kind(song: Song, i: int) -> str:
 
 def _runs(parts: Sequence[tuple[str, int, int]]) -> list[_Run]:
     out = []
-    for kind, group in groupby(parts, key=lambda part: part[0]):
+    for kind, group in groupby((p for p in parts if p[2] > 0), key=lambda part: part[0]):
         them = list(group)
         out.append(_Run(kind, them[0][1], sum(bars for _, _, bars in them)))
     return out
@@ -68,6 +68,8 @@ def bars_for(song: Song, names: Sequence[str] | None, track: Mapping[str, Any], 
 
     The second drop is held against the second drop. `first`: from this bar on instead, whatever is there.
     """
+    if int(track["bars"]) <= 0:
+        raise ValueError(f"track must have at least 1 bar, got {track['bars']!r}")
     chosen = [i for i, section in enumerate(song.sections) if names is None or section.name in names]
     if first is not None:
         count = sum(song.sections[i].bars for i in chosen)
@@ -106,8 +108,13 @@ def stretches(bars: Sequence[int]) -> list[dict[str, int]]:
 
 def loop(file: str | Path, track: Mapping[str, Any], bars: Sequence[int], bpm: float) -> tuple[Any, float]:
     """These bars of the track one after the other, and how long they are in seconds. Its end goes on in its start."""
+    if track["bpm"] <= 0 or bpm <= 0:
+        raise ValueError("bpm must be positive")
+    if not bars:
+        return np.zeros((0, 2)), 0.0
     bar_s = 240.0 / track["bpm"]
-    size, join = round(len(bars) * bar_s * SR), round(_JOIN_S * SR)
+    size = round(len(bars) * bar_s * SR)
+    join = min(round(_JOIN_S * SR), size // 2)
     out, at = np.zeros((size, 2)), 0
     for stretch in stretches(bars):
         start = round((track["start_s"] + stretch["first"] * bar_s) * SR) - join
@@ -115,9 +122,15 @@ def loop(file: str | Path, track: Mapping[str, Any], bars: Sequence[int], bpm: f
         there = round(at * bar_s * SR) - join
         piece = _cut(file, start, stop - there)
         # Every piece comes in over the end of the one before; the first over the end of the last.
-        piece[:join] *= np.linspace(0.0, 1.0, join)[:, None]
-        piece[-join:] *= np.linspace(1.0, 0.0, join)[:, None]
-        out[np.arange(there, stop) % size] += piece
+        if join:
+            piece[:join] *= np.linspace(0.0, 1.0, join)[:, None]
+            piece[-join:] *= np.linspace(1.0, 0.0, join)[:, None]
+        if there < 0:
+            # Split the wrap-around so a single-stretch loop accumulates both fade-in and fade-out at the seam.
+            out[size + there:size] += piece[:-there]
+            out[0:stop] += piece[-there:]
+        else:
+            out[there:stop] += piece
         at += stretch["bars"]
     if abs(bpm / track["bpm"] - 1.0) > _NEAR:
         return out, size / SR
@@ -134,7 +147,9 @@ def _cut(file: str | Path, start: int, count: int) -> Any:
     if skip < count:
         try:
             found = read_audio(file, (start + skip) / SR, (count - skip) / SR)[:count - skip]
-        except ValueError:
-            return out  # It ends before that.
+        except ValueError as exc:
+            if "has no usable audio" in str(exc):
+                return out  # It ends before that.
+            raise
         out[skip:skip + len(found)] = found
     return out

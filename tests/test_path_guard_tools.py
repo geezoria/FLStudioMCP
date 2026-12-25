@@ -1319,3 +1319,38 @@ def test_patch_graft_sample_path_blocked_in_build_queue_and_tx_preview_commit(
     # Safe FL macro and allowed-dir sample_path pass _guard_tx_paths cleanly.
     project_tools._guard_tx_paths(tx_safe, mode="read")
     project_tools._guard_tx_paths(tx_safe_in, mode="write")
+
+
+def test_relative_fst_traversal_from_deep_cwd_cannot_escape_plugin_db(
+    all_tools: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relative `..` .fst path that stays inside FLMCP_ALLOWED_DIRS relative to CWD must not
+    escape FL's Plugin database root or read an outside file via fst_content_kind."""
+    from fl_studio_mcp import fl_handoff, paths
+
+    allowed = tmp_path / "allowed"
+    deep_cwd = allowed / "a" / "b" / "c"
+    fl_db = tmp_path / "fl_user" / "Plugin database"
+    outside = tmp_path / "secret.fst"
+    deep_cwd.mkdir(parents=True)
+    fl_db.mkdir(parents=True)
+    outside.write_bytes(b"FLhd" + b"\x06\x00\x00\x00\x30\x00\x01\x00\x60\x00FLdt\x00\x00\x00\x00")
+
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+    monkeypatch.setattr(paths, "plugin_database_dir", lambda: fl_db)
+    monkeypatch.setattr(plugin_database, "_factory_plugin_db_dirs", lambda: [])
+    monkeypatch.setattr(fl_handoff, "is_supported", lambda: True)
+    monkeypatch.chdir(deep_cwd)
+
+    opened: list[Path] = []
+    orig_kind = plugin_database.fst_content_kind
+
+    def spy_kind(p: Path) -> str | None:
+        opened.append(p)
+        return orig_kind(p)
+
+    monkeypatch.setattr(plugin_database, "fst_content_kind", spy_kind)
+
+    with pytest.raises(ValueError, match="preset not found"):
+        all_tools["channel_load_instrument"](plugin="../../secret.fst")
+    assert opened == []
