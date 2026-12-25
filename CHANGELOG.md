@@ -13,6 +13,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- **Lost action journal entries on macOS (`state_store.py`).** When several fLMCP processes wrote to the journal at once, one could misjudge whether the disk ignores letter case, because another process replaced the file during the check. It then used a different lock from the others and could overwrite their entries. The check now looks at folders, which aren't replaced.
 - **The Session Console starts at once on Macs with slow reverse DNS.** Its local web server looked up
   the computer's full name first, which could take 35 s.
 

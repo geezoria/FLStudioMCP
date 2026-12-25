@@ -610,3 +610,28 @@ def test_multiprocess_takes_per_take_merge_inside_shared_batch(tmp_path: Path) -
     statuses = {t["take_id"]: t["status"] for t in final_store.get_batch(bid)["takes"]}
     assert statuses == {t1: "discarded", t2: "kept", t3: "discarded", t4: "pending"}
     _assert_no_home_leak(tmp_path)
+
+
+def test_case_probe_is_not_fooled_by_a_file_replaced_mid_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A peer replacing the journal during the letter-case check must not change the answer (or the lock name)."""
+    folder = tmp_path / "State"
+    folder.mkdir()
+    if not (tmp_path / "sTATE").exists():
+        pytest.skip("needs a case-insensitive disk")
+    journal = folder / "action_journal.json"
+    journal.write_text("old", encoding="utf-8")
+    real_samefile = os.path.samefile
+
+    def samefile_with_busy_peer(a: str | Path, b: str | Path) -> bool:
+        if Path(a).name.lower() != journal.name:
+            return real_samefile(a, b)
+        before = os.stat(a)
+        fresh = folder / "peer.tmp"
+        fresh.write_text("new", encoding="utf-8")
+        os.replace(fresh, journal)
+        return os.path.samestat(before, os.stat(b))
+
+    monkeypatch.setattr(os.path, "samefile", samefile_with_busy_peer)
+    assert state_store._probe_case_insensitive_dir(journal, os.stat(folder).st_dev) is True
