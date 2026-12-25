@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -1196,6 +1197,7 @@ def t_v20_platform_console_sse_push_and_pin_isolation(tmp: Path) -> dict[str, An
             out: list[tuple[float, dict[str, Any]]],
             ev_ready: threading.Event,
             ev_done: threading.Event,
+            is_last: Callable[[dict[str, Any]], bool],
         ) -> None:
             try:
                 q = urllib.parse.urlencode({"project_path": str(path)})
@@ -1210,7 +1212,7 @@ def t_v20_platform_console_sse_push_and_pin_isolation(tmp: Path) -> dict[str, An
                             out.append((time.perf_counter(), json.loads(line.split(":", 1)[1].strip())))
                             if len(out) == 1:
                                 ev_ready.set()
-                            elif len(out) >= 2:
+                            elif is_last(out[-1][1]):
                                 ev_done.set()
                                 break
             except Exception as exc:  # noqa: BLE001
@@ -1218,8 +1220,13 @@ def t_v20_platform_console_sse_push_and_pin_isolation(tmp: Path) -> dict[str, An
                 ev_ready.set()
                 ev_done.set()
 
-        ta = threading.Thread(target=_sub, args=(proj_a, frames_a, ready_a, done_a), daemon=True)
-        tb = threading.Thread(target=_sub, args=(proj_b, frames_b, ready_b, done_b), daemon=True)
+        # The server's own watcher may push another frame with the old tempo before the update, so
+        # ProjA reads on until the new tempo arrives. ProjB only needs one more frame.
+        def _has_new_bpm(frame: dict[str, Any]) -> bool:
+            return frame["project"]["bpm"] == 136.0
+
+        ta = threading.Thread(target=_sub, args=(proj_a, frames_a, ready_a, done_a, _has_new_bpm), daemon=True)
+        tb = threading.Thread(target=_sub, args=(proj_b, frames_b, ready_b, done_b, lambda _: True), daemon=True)
         ta.start()
         tb.start()
         _check(ready_a.wait(timeout=3.0) and ready_b.wait(timeout=3.0), f"SSE connect timed out: {errs}")
@@ -1228,13 +1235,13 @@ def t_v20_platform_console_sse_push_and_pin_isolation(tmp: Path) -> dict[str, An
         bpm_a[0] = 136.0
         t_push = time.perf_counter()
         srv.notify_state_changed("tempo_update", payload=provider(str(proj_a.resolve())))
-        _check(done_a.wait(timeout=2.0) and done_b.wait(timeout=2.0), f"SSE push timed out: {errs}")
+        _check(done_a.wait(timeout=2.0), f"ProjA did not receive updated BPM: {[f for _, f in frames_a]}")
+        _check(done_b.wait(timeout=2.0) and not errs, f"SSE push timed out: {errs}")
         ta.join(timeout=2.0)
         tb.join(timeout=2.0)
 
-        push_ms = (frames_a[1][0] - t_push) * 1000.0
+        push_ms = (frames_a[-1][0] - t_push) * 1000.0
         _check(push_ms < 200.0, f"SSE push latency >= 200 ms: {push_ms:.2f} ms")
-        _check(frames_a[1][1]["project"]["bpm"] == 136.0, f"ProjA did not receive updated BPM: {frames_a[1][1]}")
         _check(all(Path(f["project"]["path"]).resolve() == proj_a.resolve() for _, f in frames_a),
                "ProjA stream leaked wrong project")
         _check(all(Path(f["project"]["path"]).resolve() == proj_b.resolve() for _, f in frames_b),
