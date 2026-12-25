@@ -576,6 +576,7 @@ def test_bulk_accepts_capturing_and_non_capturing_fixed_group_quantifiers(monkey
     assert [row["name"] for row in result["matched"]] == ["ABAB Bus"]
 
 
+@pytest.mark.timing
 def test_bulk_linear_matcher_matches_python_regex_and_stays_fast():
     import re
     import time

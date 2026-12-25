@@ -71,6 +71,7 @@ polyphonic = [
 ]
 dev = [
     "pytest>=7.0",
+    "pytest-xdist>=3.5",
     "scipy>=1.9",
     "soundfile>=0.12",
     "numpy>=1.23",
@@ -110,6 +111,9 @@ exclude = ["docs/demo.gif"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "timing: asserts a wall-clock budget; CI runs these alone, after the parallel tests",
+]
 
 [tool.ruff]
 line-length = 100

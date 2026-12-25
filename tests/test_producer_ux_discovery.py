@@ -12,10 +12,21 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from anyio import run
 from mcp.client import Client
 
-from fl_studio_mcp import action_journal, bridge_client, cli, fl_render, loudness, project_memory
+from fl_studio_mcp import (
+    action_journal,
+    bridge_client,
+    cli,
+    fl_render,
+    job_manager,
+    loudness,
+    project_memory,
+    session_console,
+    variations,
+)
 from fl_studio_mcp.server import build_app
 from fl_studio_mcp.tools import (
     channels as ch_tools,
@@ -455,6 +466,7 @@ def test_all_15_prompts_teach_compact_syntax_and_fix_build_kit_tx_id():
     run(exercise)
 
 
+@pytest.mark.timing
 def test_fl_instance_count_native_win32_fast_ttl_cache_and_mock_compat(monkeypatch):
     # 1. Real Windows call latency (native Toolhelp32 + 1s TTL cache; no 550 ms tasklist spawn!)
     cli._fl_count_cache = None
@@ -510,6 +522,13 @@ def test_session_console_payload_trimmed_under_3kb_and_journal_truncates_errors(
     project_memory.save_memory(mem, flp_path=flp)
     raw_mem_bytes = len(json.dumps(mem))
     assert raw_mem_bytes > 12_000
+
+    # These are process-wide and part of the payload: start clean whatever ran before.
+    monkeypatch.setattr(action_journal, "_DEFAULT_JOURNAL", action_journal.ActionJournal())
+    monkeypatch.setattr(variations, "get_takes_store", variations.TakesStore)
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    session_console.clear_telemetry()
+    job_manager.reset_job_manager(wait=True)
 
     class _Offline:
         def is_connected(self) -> bool:

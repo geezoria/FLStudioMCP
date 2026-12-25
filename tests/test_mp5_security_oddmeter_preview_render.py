@@ -356,6 +356,7 @@ def test_sec_f3_oversized_flp_never_calls_read_bytes(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timing
 def test_sec_f4_build_tempo_map_200_clips_x_50_curved_points_fast_and_capped() -> None:
     """200 tempo clips x 50 curved points runs in < 100 ms and respects _MAX_TEMPO_KNOTS & horizon."""
     points_50 = [

@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # pytest-xdist already uses every core; numpy threads on top of that only fight over them.
+  OPENBLAS_NUM_THREADS: 1
+  OMP_NUM_THREADS: 1
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -22,25 +27,35 @@ jobs:
       - run: uvx ruff check .
 
   test:
-    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    name: test (${{ matrix.os }}, py${{ matrix.python }})${{ matrix.os == 'windows-latest' && format(' {0}/2', matrix.shard) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
         python: ["3.10", "3.12", "3.13"]
+        shard: [1, 2]
+        exclude:  # Windows takes about twice as long, so only its tests are split in two
+          - os: ubuntu-latest
+            shard: 2
+    env:
+      FLMCP_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'windows-latest' && 2 || 1 }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
+          activate-environment: true
+          # A cold install takes 3-6 s, so saving and restoring a cache would cost more.
+          enable-cache: false
       - name: Install
-        run: python -m pip install -e ".[dev]"
+        run: uv pip install -e ".[dev]"
       - name: Byte-compile FL-side scripts (FL bundles Python 3.12)
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -n auto --dist loadfile -m "not timing"
+      - name: Tests with a wall-clock budget (one at a time)
+        run: python -m pytest -m timing
       - name: docs/TOOLS.md is in sync with the tool registry
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/gen_tools_doc.py --check
@@ -67,16 +82,20 @@ jobs:
         python: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
+          activate-environment: true
+          # A cold install takes 3-6 s, so saving and restoring a cache would cost more.
+          enable-cache: false
       - name: Install
-        run: python -m pip install -e ".[dev]"
+        run: uv pip install -e ".[dev]"
       - name: Byte-compile FL-side scripts (FL bundles Python 3.12)
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -n auto --dist loadfile -m "not timing"
+      - name: Tests with a wall-clock budget (one at a time)
+        run: python -m pytest -m timing
       - name: FLBench (100/100)
         if: matrix.python == '3.12'
         run: python scripts/run_flbench.py --strict
