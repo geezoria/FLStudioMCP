@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   # A merge often puts a tree on main that its pull request has just tested. Look for that run and
-  # skip the test matrix when there is one. Any doubt or API error means the tests run.
+  # skip the tests it covered when there is one. Any doubt or API error means the tests run.
   tested:
     name: Already tested on the pull request?
     if: github.event_name == 'push'
@@ -59,7 +59,7 @@ jobs:
           }
           if run=$(find_run); then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "These files passed CI in $run, so the test matrix is skipped." >> "$GITHUB_STEP_SUMMARY"
+            echo "These files passed CI in $run, so only the macOS versions it left out are tested." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No finished pull request run covers these files: running the tests." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -120,7 +120,7 @@ jobs:
     name: test (macos-latest, py${{ matrix.python }})
     runs-on: macos-latest
     needs: tested
-    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -128,7 +128,9 @@ jobs:
       # queued Apple Silicon runs behind a single serial runner) with bounded timeout.
       max-parallel: 3
       matrix:
-        python: ["3.10", "3.12", "3.13"]
+        # GitHub has few macOS runners and jobs can queue for a long time, so pull requests test one
+        # Python version. main tests the others, or all three when its files are new to CI.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || needs.tested.outputs.skip == 'true' && '["3.10", "3.13"]' || '["3.10", "3.12", "3.13"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
