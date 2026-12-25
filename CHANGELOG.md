@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster factory preset lookups (`factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`).** Ranked preset lists are cached until the plugin's preset folders change, and the new `list_factory_presets_multi` answers several queries about one plugin with a single check of the disk. The preset search behind beat sketches and MIDI-to-FLP uses about 8x less CPU once warm and picks the same presets.
+
 ### Fixed
 
 - **The Session Console starts at once on Macs with slow reverse DNS.** Its local web server looked up

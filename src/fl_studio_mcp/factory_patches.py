@@ -474,6 +474,7 @@ def clear_cache() -> None:
     _list_preset_records_cached.cache_clear()
     _list_direct_fsts_cached.cache_clear()
     _list_plugin_db_fsts_cached.cache_clear()
+    _score_preset_records.cache_clear()
 
 
 def _generator_search_roots(roots: Sequence[Path]) -> list[Path]:
@@ -504,6 +505,36 @@ def _generator_search_roots(roots: Sequence[Path]) -> list[Path]:
     return _dedupe_existing_dirs(out)
 
 
+@functools.lru_cache(maxsize=256)
+def _query_terms(text: str) -> tuple[tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...], bool]:
+    """`((token, primary keywords, secondary keywords), ...)` of a query, and whether it asks for SFX."""
+    tokens = re.findall(r"[a-z0-9]+", text.casefold())
+    terms: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+    for tok in tokens:
+        kw_list = CHARACTER_FOLDER_KEYWORDS.get(tok)
+        if kw_list:
+            primary = tuple(dict.fromkeys((tok, *kw_list[:3])))
+            terms.append((tok, primary, tuple(k for k in kw_list[3:] if k not in primary)))
+        else:
+            terms.append((tok, (tok,), ()))
+    return tuple(terms), bool(set(tokens) & _SFX_REQUEST_TOKENS)
+
+
+@functools.lru_cache(maxsize=16384)
+def _preset_terms(rel_lower: str, fname_lower: str) -> tuple[tuple[str, ...], str, frozenset[str], str, frozenset[str]]:
+    """`(folder segments, joined folders, folder tokens, stem, stem tokens)` of a preset path."""
+    folder_segments = tuple(rel_lower.split("/")[:-1])
+    folder_joined = " ".join(folder_segments)
+    stem = fname_lower[:-4] if fname_lower.endswith(".fst") else fname_lower
+    return (
+        folder_segments,
+        folder_joined,
+        frozenset(re.findall(r"[a-z0-9]+", folder_joined)),
+        stem,
+        frozenset(re.findall(r"[a-z0-9]+", stem)),
+    )
+
+
 def _score_preset_for_character(
     rel_lower: str,
     fname_lower: str,
@@ -516,29 +547,16 @@ def _score_preset_for_character(
     category folder matches, clean non-SFX/non-weird presets, native categories over
     artist banks, and shallower folder depth.
     """
-    raw_tokens = re.findall(r"[a-z0-9]+", _coerce_text(character).casefold())
-    if not raw_tokens:
+    terms, want_sfx = _query_terms(_coerce_text(character))
+    if not terms:
         return 0
-    if fname_lower == "empty.fst" and "empty" not in raw_tokens:
+    if fname_lower == "empty.fst" and all(tok != "empty" for tok, _primary, _secondary in terms):
         return 0
 
-    parts = rel_lower.split("/")
-    folder_segments = parts[:-1]
-    folder_joined = " ".join(folder_segments)
-    folder_tokens = set(re.findall(r"[a-z0-9]+", folder_joined))
-    stem = fname_lower[:-4] if fname_lower.endswith(".fst") else fname_lower
-    stem_tokens = set(re.findall(r"[a-z0-9]+", stem))
+    folder_segments, folder_joined, folder_tokens, stem, stem_tokens = _preset_terms(rel_lower, fname_lower)
 
     total_score = 0
-    for tok in raw_tokens:
-        kw_list = CHARACTER_FOLDER_KEYWORDS.get(tok)
-        if kw_list:
-            primary = tuple(dict.fromkeys((tok, *kw_list[:3])))
-            secondary = tuple(k for k in kw_list[3:] if k not in primary)
-        else:
-            primary = (tok,)
-            secondary = ()
-
+    for tok, primary, secondary in terms:
         folder_score = 0
         # Folder match (strongest signal across categorized FL factory subtrees).
         if any(seg in primary for seg in folder_segments):
@@ -581,7 +599,6 @@ def _score_preset_for_character(
     if total_score <= 0:
         return 0
 
-    want_sfx = bool(set(raw_tokens) & _SFX_REQUEST_TOKENS)
     if not want_sfx:
         if "sound fx" in folder_joined or bool(folder_tokens & _UNWANTED_FOLDER_TOKENS):
             total_score -= 90
@@ -596,6 +613,20 @@ def _score_preset_for_character(
     # Prefer shallower canonical folders slightly on otherwise equal matches.
     total_score -= max(0, depth - 1)
     return max(0, total_score)
+
+
+@functools.lru_cache(maxsize=256)
+def _score_preset_records(
+    plugin_dir: Path,
+    mtime_sig: tuple[tuple[str, int], ...],
+    character: str,
+) -> tuple[tuple[int, tuple[str, str, str, str, int, Path]], ...]:
+    """`(score, record)` of every preset in one plugin folder that matches `character`."""
+    return tuple(
+        (score, rec)
+        for rec in _list_preset_records_cached(plugin_dir, mtime_sig)
+        if (score := _score_preset_for_character(rec[1], rec[2], rec[4], character)) > 0
+    )
 
 
 def _rank_plugin_folder_fsts(
@@ -870,15 +901,30 @@ def list_factory_presets(
     When `character` is provided, returns matching presets sorted by relevance (descending),
     folder depth (ascending), and relative path (alphabetical).
     """
-    if limit <= 0:
-        return []
+    return list_factory_presets_multi(plugin, [character], limit=limit, preset_roots=preset_roots)[0]
+
+
+def list_factory_presets_multi(
+    plugin: Any,
+    characters: Sequence[Any],
+    *,
+    limit: int = 20,
+    preset_roots: Sequence[Path] | None = None,
+) -> list[list[dict[str, Any]]]:
+    """One `list_factory_presets` result per entry of `characters`, checking the disk for changes once.
+
+    Finding FL and walking a plugin's preset folders costs more than ranking them, so use this for
+    several queries about one plugin.
+    """
+    empty: list[list[dict[str, Any]]] = [[] for _ in characters]
+    if limit <= 0 or not characters:
+        return empty
     canonical, compact = _normalize_plugin_name(plugin)
     if not canonical or not compact:
-        return []
+        return empty
 
     canon_lower = canonical.casefold()
     raw_lower = _coerce_text(plugin).casefold()
-    char_clean = _coerce_text(character)
 
     for attempt in range(2):
         if preset_roots is not None:
@@ -886,10 +932,7 @@ def list_factory_presets(
         else:
             gen_roots = _generator_search_roots(find_fl_install_data_dirs())
 
-        seen: set[Path] = set()
-        scored_rows: list[tuple[int, int, str, dict[str, Any]]] = []
-        unfiltered_rows: list[dict[str, Any]] = []
-
+        trees: list[tuple[Path, tuple[tuple[str, int], ...]]] = []
         for gen_root in gen_roots:
             folders = _list_plugin_folders(gen_root)
             matched_dirs: list[Path] = [
@@ -897,71 +940,71 @@ def list_factory_presets(
             ]
             if not matched_dirs:
                 matched_dirs = [path for _exact, comp, path in folders if comp == compact]
-            for plugin_dir in matched_dirs:
-                records = _list_preset_records(plugin_dir)
-                if char_clean:
-                    for rel_posix, rel_lower, fname_lower, category, depth, path in records:
-                        if path in seen:
-                            continue
-                        score = _score_preset_for_character(rel_lower, fname_lower, depth, char_clean)
-                        if score <= 0:
-                            continue
-                        seen.add(path)
-                        scored_rows.append((
-                            -score,
-                            depth,
-                            rel_lower,
-                            {
-                                "plugin": canonical,
-                                "name": path.stem,
-                                "category": category,
-                                "relative_path": rel_posix,
-                                "path": str(path),
-                                "score": score,
-                            },
-                        ))
-                else:
-                    fsts = tuple((rel_lower, fname_lower, depth, path) for _rp, rel_lower, fname_lower, _cat, depth, path in records)
-                    by_path = {path: (rel_posix, category) for rel_posix, _rl, _fl, category, _d, path in records}
-                    for path in _rank_plugin_folder_fsts(canonical, fsts):
-                        if path in seen:
-                            continue
-                        seen.add(path)
-                        rel_posix, category = by_path[path]
-                        unfiltered_rows.append({
-                            "plugin": canonical,
-                            "name": path.stem,
-                            "category": category,
-                            "relative_path": rel_posix,
-                            "path": str(path),
-                            "score": 0,
-                        })
+            trees.extend((plugin_dir, _tree_dir_mtime_sig(plugin_dir)) for plugin_dir in matched_dirs)
 
-        if char_clean:
-            scored_rows.sort(key=lambda item: (item[0], item[1], item[2]))
-            selected = [item[3] for item in scored_rows[: int(limit)]]
-        else:
-            if not unfiltered_rows:
-                for path in _standalone_fst_candidates(compact, preset_roots=preset_roots):
-                    if path in seen:
-                        continue
-                    seen.add(path)
-                    unfiltered_rows.append({
-                        "plugin": canonical,
-                        "name": path.stem,
-                        "category": "",
-                        "relative_path": path.name,
-                        "path": str(path),
-                        "score": 0,
-                    })
-            selected = unfiltered_rows[: int(limit)]
-
-        if attempt == 0 and any(not Path(row["path"]).is_file() for row in selected):
+        results = [
+            _select_presets(canonical, compact, trees, _coerce_text(character), int(limit), preset_roots)
+            for character in characters
+        ]
+        on_disk = {row["path"]: Path(row["path"]).is_file() for rows in results for row in rows}
+        if attempt == 0 and not all(on_disk.values()):
             clear_cache()
             continue
-        return [row for row in selected if Path(row["path"]).is_file()]
+        return [[row for row in rows if on_disk[row["path"]]] for rows in results]
 
-    return []
+    return empty
+
+
+def _select_presets(
+    canonical: str,
+    compact: str,
+    trees: Sequence[tuple[Path, tuple[tuple[str, int], ...]]],
+    char_clean: str,
+    limit: int,
+    preset_roots: Sequence[Path] | None,
+) -> list[dict[str, Any]]:
+    """The first `limit` presets in `trees`: ranked by `char_clean`, or in default order when it is empty."""
+
+    def _row(path: Path, rel_posix: str, category: str, score: int) -> dict[str, Any]:
+        return {
+            "plugin": canonical,
+            "name": path.stem,
+            "category": category,
+            "relative_path": rel_posix,
+            "path": str(path),
+            "score": score,
+        }
+
+    seen: set[Path] = set()
+    if char_clean:
+        hits: list[tuple[int, int, str, Path, str, str]] = []
+        for plugin_dir, mtime_sig in trees:
+            for score, record in _score_preset_records(plugin_dir, mtime_sig, char_clean):
+                rel_posix, rel_lower, _fname_lower, category, depth, path = record
+                if path not in seen:
+                    seen.add(path)
+                    hits.append((-score, depth, rel_lower, path, rel_posix, category))
+        hits.sort(key=lambda item: item[:3])
+        return [
+            _row(path, rel_posix, category, -neg_score)
+            for neg_score, _depth, _rel, path, rel_posix, category in hits[:limit]
+        ]
+
+    rows: list[dict[str, Any]] = []
+    for plugin_dir, mtime_sig in trees:
+        records = _list_preset_records_cached(plugin_dir, mtime_sig)
+        fsts = tuple((rel_lower, fname_lower, depth, path) for _rp, rel_lower, fname_lower, _cat, depth, path in records)
+        by_path = {path: (rel_posix, category) for rel_posix, _rl, _fl, category, _d, path in records}
+        for path in _rank_plugin_folder_fsts(canonical, fsts):
+            if path not in seen:
+                seen.add(path)
+                rows.append(_row(path, *by_path[path], 0))
+    if not rows:
+        for path in _standalone_fst_candidates(compact, preset_roots=preset_roots):
+            if path not in seen:
+                seen.add(path)
+                rows.append(_row(path, path.name, "", 0))
+    return rows[:limit]
 
 
 def resolve_factory_generator_fst(
@@ -1165,6 +1208,7 @@ __all__ = [
     "clear_cache",
     "find_fl_install_data_dirs",
     "list_factory_presets",
+    "list_factory_presets_multi",
     "load_factory_generator_graft",
     "resolve_factory_generator_fst",
 ]
