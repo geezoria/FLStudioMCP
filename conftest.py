@@ -7,9 +7,22 @@ closed job manager or the filled journal that another one left behind.
 
 from __future__ import annotations
 
+import os
 import sys
 
 import pytest
+
+
+def pytest_collection_modifyitems(config, items):
+    """Run one part of the suite when `FLMCP_TEST_SHARD` says so: `2/3` is the second of three parts."""
+    part, _, parts = os.environ.get("FLMCP_TEST_SHARD", "1/1").partition("/")
+    index, count = int(part) - 1, int(parts)
+    if not 0 <= index < count:
+        raise pytest.UsageError(f"FLMCP_TEST_SHARD={part}/{parts} is not a part of the suite")
+    files = sorted({item.path for item in items})
+    mine = set(files[index::count])
+    config.hook.pytest_deselected(items=[item for item in items if item.path not in mine])
+    items[:] = [item for item in items if item.path in mine]
 
 
 @pytest.fixture(scope="module", autouse=True)
