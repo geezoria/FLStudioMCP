@@ -11,7 +11,7 @@ Run the `meta.introspect` bridge action (`fl_introspect` tool) inside FL to get
 the ground truth for *your* build — `general.getVersion()` is the API version.
 
 Bundled Python: **3.12.1** in both FL 2025 and FL 2026. Highest documented API
-version: **45** (FL 26.1.4).
+version: **45** (FL 26.1.4). FL 26.2.3 (build 5893) reports **46**.
 
 ## Sandbox (FL 2025+)
 
@@ -47,10 +47,13 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 | showPicker | ui | `(mode, category=-1)` | 41 | 26.1; mode 0 plugin picker, 1 project picker |
 | getSwing / setSwing | channels | `() -> float` / `(value)` | 42 | 26.1; the manual calls them getShuffle/setShuffle, the binary exports getSwing/setSwing. Verified: Channel rack global swing, no index, clamped to 0..1 |
 | clonePattern | patterns | `(index=-1, destIndex=-1)` | 43 | `destIndex` added in 26.1.1. Verified: the copy goes to the next free pattern (or `destIndex`) and becomes the selected pattern |
-| clearPattern | patterns | `(index=-1)` | 44 | 26.1.3. An earlier check saw it open a modal Confirm dialog that blocks the script (and FL's UI thread) until the user answers. On 26.1.7 it cleared notes and steps at once, with no dialog |
+| clearPattern | patterns | `(index=-1)` | 44 | 26.1.3. An earlier check saw it open a modal Confirm dialog that blocks the script until the user answers. On 26.1.7 it cleared notes and steps at once, with no dialog |
 | duplicatePatternData | patterns | `(index)` | 45 | 26.1.4. Repeats content inside the pattern. A 16-step pattern became 32 steps on 26.1.7. |
 | getSlotCount | mixer | `(index) -> int` | 45 | 26.2 (build 5858, change #23057; `general.getVersion()` stayed 45). **Verified live + binary (`METH_VARARGS`, `"i"`):** returns the current allocated FX slot count for mixer track `index` (10 by default, dynamically up to 25 per track; verified simultaneous `10 / 12 / 11`, `slot = 10` UI slot 11 with `REC_Plug_Mute` and `get/setPluginMixLevel`). `plugins.isValid(track, slot, False)` raises `RuntimeError: Index out of range` when `slot >= getSlotCount(track)`. |
 | getPluginMuteState / setPluginMuteState | mixer | `(index, plugIndex)` / `(index, plugIndex, value)` | – | 2025.2; new `REC_Plug_Mute`. Arity verified; value semantics not yet (empty slots report 1, and setting 0 sticks) |
+| getPlayingNotes | channels | ? | – | Seen on 26.2.3 (API 46). Docstring: "Get (note, velocity) pairs currently playing on channel". Not tried yet |
+| setNoteFeedback | channels | ? | – | Seen on 26.2.3 (API 46). Docstring: "Enable/disable playing note feedback for channel". Not tried yet |
+| getInputCount / getInputName / getTrackInput / setTrackInput | mixer | ? | – | Seen on 26.2.3 (API 46). Audio inputs of mixer tracks, by their docstrings. Not tried yet |
 | releaseCC | device | ? | – | 2025.2; lets automation control a CC again |
 | flrMidiNote / flrMidiCC | device | ? | – | 2025.2; FL Studio Remote |
 | fillEachNSteps | channels | `(index, interval, useGlobalIndex=True)` | – | 2025.2. Interval 4 filled steps 0, 4, 8 and 12 in a 16-step pattern. |
@@ -112,6 +115,17 @@ result with a hint.
   closes it and cancels the arm. `record()` followed by `start()` in one
   callback also cancels the arm. Disarming shows no prompt. No API reads or sets
   the recording filter.
+* **A second FL passes its file on (Windows, 26.2.3, verified).** While FL is
+  open, `FL64.exe <file>` hands the file to the running FL and exits with code 0,
+  whatever comes of it. A generator `.fst` becomes a new last channel, an effect
+  `.fst` lands on the selected mixer track, and an `.flp` replaces the open
+  project. The new channel is called "Generator" until its plugin has loaded, and
+  FL adds the undo step at the end. When a project loads, FL first resets the undo
+  history to one entry and loads the plugins after that. `OnProjectLoad` isn't
+  called. See `fl_handoff.py`.
+* **Undo goes to the focused plugin (26.2.3, verified).** With a Sytrus window in
+  front, `general.undoUp()` left the project's history alone. After the focus moved to
+  an FL window it worked. The history moves 0.1–0.4 s after the callback ends.
 
 ## Saved mixer FX slots in FL 2026.2
 

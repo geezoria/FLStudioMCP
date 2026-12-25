@@ -19,7 +19,7 @@ from pydantic.fields import FieldInfo
 
 from ..action_journal import ActionJournal
 from . import (
-    arrangement, audio, automation, channels, generators, meta, mixer, patterns,
+    arrangement, audio, automation, channels, dnb, generators, meta, mixer, patterns,
     piano_roll, playlist, plugins, project, transport, ui, voice,
 )
 from ._compact import (
@@ -52,9 +52,19 @@ GROUPS = (
     ("audio", "Live loopback capture, 4-stem separation, offline remix FLPs, sample indexing, analysis and DnB workflows", audio),
 )
 
+# Extensions are toolsets for one kind of work. They stay out of every preset and of the search
+# results until somebody names them, so they cost nothing to anyone who doesn't need them.
+EXTENSIONS = (
+    ("dnb", "Drum & bass tracks from an idea, a hummed melody or beat, or a song, tuned together on a shared page (jam) and built as FL projects", dnb),
+)
+_EXTENSION_WORDS = {
+    "dnb": re.compile(
+        r"\b(d ?(n|&|'n') ?b|drum ?(and|n|&|'n') ?bass|jungle|neuro(funk)?|liquid|rollers?|jump[ -]?up|ragga|foghorn|growls?|jam)\b", re.I),
+}
+
 PRESETS = {
     "compact": "11 domain router tools + 4 discovery tools = 15 tools (~7k tokens, >90% smaller; default)",
-    "all": "Every supported flat tool group (291 individual typed tools)",
+    "all": "Every supported flat tool group (292 individual typed tools)",
     "unsupported": "Opt in to legacy placeholders for actions the public API cannot perform",
     "mix": "Playback, mixer and plugin controls, live listening, checkpoints and reference mastering",
     "core": "Bridge tools, transport and essential project operations",
@@ -77,7 +87,7 @@ LEAN_TOOLS = {
     "transport_play", "transport_stop", "transport_status", "transport_set_position",
     "transport_set_tempo", "transport_set_loop_mode", "transport_set_time_signature",
     "pattern_current", "pattern_list", "pattern_create", "pattern_select",
-    "channel_all", "channel_info", "channel_select", "channel_set_volume",
+    "channel_all", "channel_info", "channel_load_instrument", "channel_select", "channel_set_volume",
     "channel_get_step_sequence", "channel_set_step_sequence",
     "mixer_all_tracks", "mixer_track_info", "mixer_set_volume",
     "piano_roll_status", "piano_roll_read", "piano_roll_add_notes", "piano_roll_add_chord",
@@ -316,6 +326,10 @@ _PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
     "strum": ("strum", "chord", "script", "vfx", "humanize"),
     "dnb": ("dnb", "drum", "bass", "flip", "groove", "remix"),
     "drum and bass": ("dnb", "drum", "bass", "flip", "groove", "remix"),
+    "jump up": ("dnb", "growl", "drum", "bass"),
+    "ragga": ("dnb", "growl", "bass"),
+    "foghorn": ("dnb", "bass", "sound"),
+    "growl": ("growl", "dnb", "bass", "sound", "design"),
     "lfo": ("automate", "formula", "vfx", "script", "envelope"),
     "vfx": ("vfx", "script", "generate", "install"),
     "patcher": ("vfx", "script", "generate", "list"),
@@ -607,6 +621,8 @@ _OFFLINE_AND_LIVE_FL_TOOLS = frozenset({
     "audio_transcribe_drums", "audio_acapella_match", "audio_build_kit",
     "audio_list_loopback_devices", "audio_capture_live",
     "gen_list_dnb_styles", "gen_emit_dnb_groove", "song_to_dnb_flip",
+    "dnb_idea", "dnb_preview", "dnb_build", "dnb_analyze", "dnb_compare", "dnb_sound", "dnb_release",
+    "dnb_listen", "dnb_jam", "dnb_jam_change",
     "voice_list_devices", "voice_open_gui", "voice_record_and_transcribe", "voice_transcribe_file",
     # Offline & dual-mode plugin tools (live parameter/patch tools stay `live_fl_required`)
     "plugin_patch_mine_index", "plugin_patch_mine_search", "plugin_search",
@@ -697,6 +713,16 @@ def _accept_single_toolset_names(mcp: Any) -> None:
     except Exception:
         log.debug("could not relax fl_enable_toolsets argument validation", exc_info=True)
 
+
+_INSTRUMENT_TERMS = frozenset({
+    "instrument", "synth", "vst", "generator", "piano", "sampler", "serum", "vital", "sytrus", "flex", "fpc",
+    "harmor", "kontakt", "omnisphere",
+})
+_NOT_AN_INSTRUMENT_TERMS = frozenset({
+    "effect", "fx", "reverb", "delay", "eq", "compressor", "limiter", "chain", "preset", "patch", "param", "knob",
+    "roll", "note", "chord", "melody", "bassline", "arp", "riff", "midi", "pattern", "clip", "automation", "lfo",
+    "script", "sample", "oneshot", "audio", "stem", "flp", "editor", "window", "acid", "303",
+})
 
 # Curated intent boosts: word-boundary triggers -> boosted canonical tools.
 _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
@@ -963,7 +989,29 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
             "gen_emit_dnb_groove": 13.5,
             "audio_remix_to_flp": 12.5,
             "gen_list_dnb_styles": 10.0,
+            "dnb_build": 12.0,
+            "dnb_idea": 11.5,
         },
+    ),
+    (
+        ("jump up", "ragga", "foghorn", "neuro"),
+        {"dnb_idea": 16.0, "dnb_build": 15.5, "dnb_sound": 12.0, "gen_emit_dnb_groove": 9.0},
+    ),
+    (
+        ("growl", "talking bass"),
+        {"dnb_sound": 22.0, "dnb_build": 8.0},
+    ),
+    (
+        ("jam", "together"),
+        {"dnb_jam": 24.0, "dnb_jam_change": 14.0},
+    ),
+    (
+        ("hum", "sing", "beatbox"),
+        {"dnb_listen": 16.0},
+    ),
+    (
+        ("release", "finish"),
+        {"dnb_release": 14.0},
     ),
     (
         ("lfo", "vfx", "pyscript", "euclidean", "patcher", "lfo controller", "trance gate", "snare roll"),
@@ -1643,6 +1691,20 @@ class _SearchIndex:
             intent_boosts["plugin_design_to_target"] = intent_boosts.get("plugin_design_to_target", 0.0) + 26.0
             intent_boosts["plugin_shape_sound"] = intent_boosts.get("plugin_shape_sound", 0.0) + 18.0
 
+        if "dnb" in q_match_set or "drum and bass" in corrected_phrase:
+            if q_match_set & {"compare", "versus", "vs"}:
+                intent_boosts["dnb_compare"] = intent_boosts.get("dnb_compare", 0.0) + 40.0
+            # "recreate" would be corrected to "create", so look at the words as typed.
+            elif (q_match_set | set(raw_tokens)) & {"reference", "analyze", "analysis", "recreate", "transcribe"}:
+                intent_boosts["dnb_analyze"] = intent_boosts.get("dnb_analyze", 0.0) + 40.0
+            elif (q_match_set | set(raw_tokens)) & {"release", "finish", "master", "mp3", "stems"}:
+                intent_boosts["dnb_release"] = intent_boosts.get("dnb_release", 0.0) + 40.0
+            elif q_match_set & {"preview", "listen", "hear", "audition"}:
+                intent_boosts["dnb_preview"] = intent_boosts.get("dnb_preview", 0.0) + 40.0
+            elif not q_match_set & {"flip", "remix", "stem", "groove", "pattern"}:
+                intent_boosts["dnb_build"] = intent_boosts.get("dnb_build", 0.0) + 14.0
+                intent_boosts["dnb_idea"] = intent_boosts.get("dnb_idea", 0.0) + 12.0
+
         if (
             (q_match_set & {"drum", "breakbeat", "break"})
             and (q_match_set & {"midi", "transcribe", "extract"})
@@ -1655,6 +1717,14 @@ class _SearchIndex:
         ):
             intent_boosts["plugin_patch_mine_search"] = intent_boosts.get("plugin_patch_mine_search", 0.0) + 34.0
             intent_boosts["plugin_patch_mine_index"] = intent_boosts.get("plugin_patch_mine_index", 0.0) + 24.0
+
+        # "add a bass synth" / "load Serum" ask for a new channel; "add a bass synth pattern" doesn't.
+        if (
+            q_match_set & {"add", "load", "insert", "open", "new"}
+            and q_match_set & _INSTRUMENT_TERMS
+            and not q_match_set & _NOT_AN_INSTRUMENT_TERMS
+        ):
+            intent_boosts["channel_load_instrument"] = intent_boosts.get("channel_load_instrument", 0.0) + 34.0
 
         if (q_match_set & {"hum", "sing", "voice", "whistle"}) and (
             q_match_set & {"midi", "transcribe", "file"}
@@ -1906,8 +1976,12 @@ _MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{[^{}]+\}$")
 
 
 def _env_names(key: str) -> set[str]:
+    return _names(os.environ.get(key, ""))
+
+
+def _names(raw: str) -> set[str]:
     out: set[str] = set()
-    for raw_part in os.environ.get(key, "").split(","):
+    for raw_part in raw.split(","):
         token = raw_part.strip()
         if not token or _MCPB_PLACEHOLDER_RE.fullmatch(token):
             continue
@@ -1915,13 +1989,24 @@ def _env_names(key: str) -> set[str]:
     return out
 
 
+def _how_to_enable(extension: str) -> str:
+    return f"fl_enable_toolsets(enable=['{extension}'])"
+
+
+def extension_guides(toolsets: str | None) -> str:
+    """How to use the extensions that `toolsets` (default: `FLMCP_TOOLSETS`) turns on, for the server's instructions."""
+    requested = _env_names("FLMCP_TOOLSETS") if toolsets is None else _names(toolsets)
+    return "".join(f"{module.GUIDE}\n\n" for name, _, module in EXTENSIONS if name in requested)
+
+
 def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
     requested = _env_names("FLMCP_TOOLSETS") or {"compact"}
     disabled = _env_names("FLMCP_DISABLE_TOOLS")
     groups: dict[str, dict[str, Any]] = {
         name: {"description": description, "enabled_tools": [], "tool_count": 0}
-        for name, description, _ in GROUPS
+        for name, description, _ in (*GROUPS, *EXTENSIONS)
     }
+    extensions = {name for name, _, _ in EXTENSIONS}
     catalog: dict[str, ToolSpec] = {}
     enabled_set: set[str] = set()
     compact_routers: list[str] = []
@@ -1939,7 +2024,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             return True
         full_groups = selection | ({"meta", "transport"} if "core" in selection else set())
         included = (
-            "all" in selection
+            ("all" in selection and group not in extensions)
             or group in full_groups
             or ("core" in selection and name in CORE_PROJECT_TOOLS)
             or ("lean" in selection and (group == "generators" or name in LEAN_TOOLS))
@@ -1988,6 +2073,9 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                    "enabled_count": len(details["enabled_tools"])}
             for name, details in groups.items()
         }
+        extra = {name: group_map.pop(name) for name in sorted(extensions)}
+        for name, _, module in EXTENSIONS:
+            extra[name]["how"] = module.GUIDE if extra[name]["enabled_tools"] else _how_to_enable(name)
         if compact_routers:
             group_map["compact"] = {
                 "description": "Compact domain router tools wrapping the full catalog",
@@ -2000,24 +2088,29 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             "unsupported_tools": sorted(UNSUPPORTED),
             "presets": PRESETS,
             "groups": group_map,
+            "extensions": extra,
             "disabled_tools": sorted(disabled & (known_tools | set(COMPACT_ROUTER_NAMES))),
-            "enabled_tool_count": sum(d["enabled_count"] for d in group_map.values()),
+            "enabled_tool_count": sum(d["enabled_count"] for d in (*group_map.values(), *extra.values())),
             "configuration": (
                 "Defaults to 'compact' (11 domain routers + 4 discovery tools = 15 tools, ~7k tokens). "
                 "Set FLMCP_TOOLSETS to a comma-separated list of groups or presets (e.g. 'all', 'mix', "
                 "'lean', 'core', 'mixer,piano_roll'), or call fl_enable_toolsets at runtime. Selections "
-                "combine. Use all,unsupported to include legacy placeholders. fl_ping, fl_list_toolsets, "
+                "combine. Use all,unsupported to include legacy placeholders. Extensions are off in every "
+                "preset until named, e.g. compact,dnb. fl_ping, fl_list_toolsets, "
                 "fl_search_tools and fl_enable_toolsets are included in every selection. "
                 "FLMCP_DISABLE_TOOLS excludes comma-separated tool names from any selection."
             ),
         }
 
-    search_index_cache: list[_SearchIndex] = []
+    search_index_cache: dict[int, _SearchIndex] = {}
 
-    def _get_search_index() -> _SearchIndex:
-        if not search_index_cache or len(search_index_cache[0].docs) != len(catalog):
-            search_index_cache[:] = [_SearchIndex(catalog)]
-        return search_index_cache[0]
+    def _get_search_index(left_out: set[str]) -> _SearchIndex:
+        # Without the extensions nobody asked for, so they don't weigh on the other results.
+        docs = {name: spec for name, spec in catalog.items() if spec.group not in left_out}
+        if len(docs) not in search_index_cache:
+            search_index_cache.clear()
+            search_index_cache[len(docs)] = _SearchIndex(docs)
+        return search_index_cache[len(docs)]
 
     def search_tools(
         query: str = "",
@@ -2031,6 +2124,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             raise ValueError("limit must be at least 1")
         if group is not None and group not in groups:
             raise ValueError(f"Unknown tool group {group!r}. Choose from {', '.join(sorted(groups))}")
+        left_out = {name for name in extensions if name != group and not groups[name]["enabled_tools"]}
         # Unsupported placeholders become searchable once the session enabled them.
         include_unsupported = include_unsupported or "unsupported" in requested
         router_map = (
@@ -2047,9 +2141,9 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         candidates = [
             spec for spec in catalog.values()
             if (include_unsupported or spec.name not in UNSUPPORTED or spec.name in enabled_set)
-            and (group is None or spec.group == group)
+            and (spec.group not in left_out if group is None else spec.group == group)
         ]
-        scored = _get_search_index().search(query, candidates)
+        scored = _get_search_index(left_out).search(query, candidates)
         untruncated = bool(full_schema) or limit <= 2
         total = len(scored)
         plugins_vfx_alias_active = "fl_plugins" in compact_routers and "fl_plugins" not in disabled
@@ -2104,6 +2198,8 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 row["call_now"] = call_now
             if blocked:
                 row["blocked_by_env"] = True
+            elif spec.group in extensions and call_now is None:
+                row["enable"] = _how_to_enable(spec.group)
             if include_params:
                 row["args"] = compact_args_schema(
                     spec,
@@ -2112,12 +2208,17 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     include_descriptions=bool(full_schema),
                 )
             matches.append(row)
-        return {
+        found: dict[str, Any] = {
             "total_matches": total,
             "returned": len(matches),
             "compact_active": bool(compact_routers),
             "tools": matches,
         }
+        if fitting := [name for name in sorted(left_out) if _EXTENSION_WORDS[name].search(query)]:
+            found["extensions"] = [
+                {"name": name, "description": groups[name]["description"], "enable": _how_to_enable(name)} for name in fitting
+            ]
+        return found
 
     def _expand_targets(names: list[str]) -> tuple[set[str], bool, set[str]]:
         """Resolve groups, presets, router names or tool names into (tools, compact flag, routers)."""
@@ -2251,15 +2352,17 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     active_routers=lambda: compact_routers,
                 )
 
+        guides = [module.GUIDE for name, _, module in EXTENSIONS if any(catalog[t].group == name for t in added if t in catalog)]
         return {
             "ok": True,
             "added": added,
             "removed": removed,
             "changed": bool(added or removed),
             "enabled_tool_count": len(enabled_set) + len(compact_routers),
+            **({"how_to_use": " ".join(guides)} if guides else {}),
         }
 
-    for group, _, module in GROUPS:
+    for group, _, module in (*GROUPS, *EXTENSIONS):
         tools = ToolRegistrar(mcp, partial(include, group), group=group, on_spec=on_spec)
         if group == "meta":
             module.register(

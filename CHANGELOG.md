@@ -5,6 +5,46 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **Instruments load into the open project on Windows (`channel_load_instrument`, `fl_handoff.py`).** The tool takes an instrument or preset name from FL's Plugin database, or a path to an instrument `.fst`, and adds it to the Channel Rack as a new last channel. It can also name the channel and route it to a mixer track. FL's scripting API has no call for this. Running `FL64.exe <file>` while FL is open passes the file to the running FL, and fLMCP confirms the new channel through the bridge. Checked on FL 26.2.3 with stock plugins and presets. Effect presets are refused, because FL would put them on the selected mixer track.
+- **Saved projects open in the running FL on Windows (`project_sync_handoff(mode="reload_after_edit")` and the `flp_*` reopen options).** Until now this needed FL closed or *File > Recent files* by hand. It refuses while FL has unsaved changes, records, shows a dialog or runs twice, and it never answers *Yes* to FL's "Save changes?" question.
+- **Extensions: groups of tools that are off until you ask for them (`EXTENSIONS` in `tools/_toolsets.py`).** No preset turns one on, not even `all`, and while it is off its tools aren't listed or searched and none of its code runs. Turn one on with `flmcp install --with <name>`, `FLMCP_TOOLSETS=compact,<name>` or `fl_enable_toolsets`. The default surface stays at 15 tools.
+- **The Jam: make a track together with your AI, part by part (`flmcp jam`, extension `dnb`).** A page on your own computer (`dnb/jam_server.py`, `dnb/ui/`) and the agent's tools work on the same track:
+  - The page loops any section, turns layers up, down and off, compares versions and undoes every change. It records humming, mouth beats and growls from the microphone, shows and plays the notes it heard, and lets you correct them. A song dropped on it gives its tempo, key, chords and tune, and the parts worth building on.
+  - Songs are read with two small open networks that run in numpy (`dnb/beats.py`, `dnb/chords.py`), downloaded with the first song and checked by their hash. They hear 4/4 and 3/4 and bars that are cut short. On 888 labelled GTZAN clips the bar lines are right in 80 % (50 % before), and chords on GuitarSet in 84 % of the time. Key, beats per bar, half or double time and the first beat can be corrected on the page or with `dnb_listen(correct=...)`. Without the networks it still works, less precisely.
+  - A track can sing. A recorded voice, or the voice of a song, is pinned to the beat (`dnb/singing.py`) and becomes a hook, a shout and chops; the track takes its key. Taking a song apart uses `audio-separator` (extra `[stems]`, or one click on the page, about 3 GB), which is never installed unasked.
+  - *Find the sound*, *More like this* and *Three other takes* look for a sound or a part by ear, in rounds. What you pick is kept in `taste.json` in the tracks' folder and steers later offers, with something different always among them. The page shows it, and you can edit it or switch it off.
+  - A finished track can be the reference: both play the same moment equally loud, and the differences come with changes to apply.
+  - `dnb_listen` turns a recording or a song into a `theme`: melody, chords, bass line, beat or growl in the track's tempo and key.
+  - `dnb_jam` opens the page and tells the agent what is new: notes left on a part, takes, picks. With `wait_s` it listens for the next note.
+  - `dnb_jam_change` changes the track, or offers up to six versions to choose from by ear. It measures what changed before and after.
+  - `flmcp jam --wait` prints the next note as JSON, for agents that can run a command in the background.
+- **Drum & bass track builder (`dnb/`, `tools/dnb.py`, extension `dnb`).** Seven tools around one JSON track spec:
+  - `dnb_idea` writes an original track from a style (`jump_up`, `ragga`, `roller`, `foghorn`), a seed, a key and a form. Its drops are drums, a sub riff and one bass that answers it, with silence between the hits; pads, horn calls and voices play around them. `reroll` changes single parts, `words` makes the bass talk, `sounds` says whether vocal shots from the library FL Studio installs may play. `theme` builds the track on a melody, chords, a bass line, a beat or a voice you bring. `second` says what the second drop does (`bass first`, `half time`, `false start`, `rolling`, `same`), and fills and turns don't repeat within a track.
+  - `dnb_preview` mixes a spec in about half a minute without FL Studio, measures every section and says what to change: balance, loudness, punch, and drops that never rest (`gaps_db`). A later build reuses its sounds.
+  - `dnb_build` turns a spec into a finished FL project and opens it: drums, sub, basses, pads, voices and effects on Sampler channels (synthesized, or samples and instruments from FL's library), named patterns, playlist, sidechain and filter automation, buses, sends and a mastered mixer made of FL's own effects. Rebuilding renders only the changed sounds and keeps a copy of a project you edited in FL.
+  - `dnb_analyze` writes a finished track down as a spec: tempo, key, sections, drum patterns, sub line, growl rhythm, chords and levels. With separated `stems` the growls and shouts copy the rhythm and the movement of the reference's voices.
+  - `dnb_compare` measures a preview or a render against a reference by section and band and returns `changes` for the next build.
+  - `dnb_sound` renders one sound. A growl can copy the movement of a recording or of the microphone.
+  - `dnb_release` finishes a track: a club master, a quieter one for streaming, an MP3, an instrumental and stems. It measures the finished files and lists anything that would get them sent back.
+- **Mixer chains in real units (`fx_states.py`, `mixer_chains` of `project_flp_build`).** A track can take a list such as `[{"plugin": "Fruity Limiter", "params": {"gain_db": 3}}]` instead of a preset file. Covers eleven stock effects.
+- **Volume envelopes for offline Sampler channels (`envelope` in `channels`).** Attack, hold, decay and release in ms, sustain 0..1.
+- **`project_undo` and `project_redo` report `history_moved`.** `False` means FL's history didn't move, usually because nothing was left to undo or redo.
+
+### Fixed
+
+- **Audio tools no longer fail at random with "The handle is invalid" on a busy Windows PC.** Python 3.12.0 to 3.13.3 has a bug in the WMI query behind `platform.machine()`, which `soundfile` calls when it loads. When WMI answered too late, Python closed a handle that Windows needs to load DLLs, and SciPy didn't import until the server restarted. fLMCP now keeps `platform` off WMI on these versions.
+- **FL no longer crashes when a tool runs while a project or a plugin is loading (`_must_wait` in the bridge).** On Windows FL runs the bridge on its MIDI input thread, and reading a channel that the UI thread is still loading took FL down. Commands now wait until FL is ready. If that takes too long, or FL shows a dialog, the error says that the command did not run and names the dialog.
+- **Undo works while a plugin window has the focus.** A plugin with its own undo history, such as Sytrus, took the undo meant for the project. The bridge now moves the focus out of the plugin first.
+- **Rolling back an action undoes all of its steps (`action_journal.py`).** Tools that make several FL undo steps report `undo_steps`, and the rollback undoes that many. It reports a failure when FL's history didn't move, where it used to claim success.
+- **Sync status recognizes projects that have a song title (`project_sync.py`).** FL's window title shows the title from Project info instead of the file name, so such a project was reported as `different_project`.
+- **Channel `volume_db` in built projects and the preview's channel levels match FL.** Both used the mixer fader's curve. Measured against FL's own render, channels follow another one.
+- **Built projects no longer open FL's Song info window.**
+- **`project_render` starts FL again when it crashes during a render.** FL 26.2.3 now and then crashes in its own audio engine on a project it renders fine the next time. The result's `note` says that it happened.
+- **`project_render` no longer hangs on a message box.** The command-line FL waits for a click when it shows one, for example about a trial plugin. fLMCP now closes it and reports its text in `note`.
+- **The save hand-off checks FL's real unsaved-changes flag and the file on disk.** It called a bridge action that doesn't exist. It now returns `save_not_detected` when the save didn't change the file.
+
 ## [2.0.0] — 2026-12-20
 
 Major Production Intelligence release delivering **291 flat capabilities** behind **15 compact tools** (`95.07%` schema reduction), **10 live resources**, **15 guided prompts**, **FLBench 100/100 (20 categories)**, and **AgentEval 30/30** — verified across **Windows 11 (`FL Studio 26.2 [build 5858]`, `183/183` live checks)** and **Apple Silicon macOS (`OsxFL 26.2.1`, `3,395/3,395` pytest with `0` warnings)**, plus a 3-provider multi-lens production hardening pass.

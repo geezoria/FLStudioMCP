@@ -32,10 +32,11 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
-from . import fl_windows, flp_transaction, path_guard, state_store
+from . import fl_windows, flp_parser, flp_transaction, path_guard, state_store
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,10 @@ SYNC_STATES: tuple[str, ...] = (
 DEFAULT_MAX_PROJECTS = 128
 MAX_SAVE_WAIT_SEC = 60.0
 DEFAULT_MACOS_REOPEN_CONFIRM_SEC = 3.0
+# A clean restart would refuse for the same reason as the hand-off, so don't suggest it.
+_UNSAFE_TO_RESTART = frozenset(
+    {"unsaved_changes", "unsaved_state_unknown", "recording", "dialog_open", "multiple_fl_instances"}
+)
 _CHUNK_SIZE = 1 << 20
 _MAX_TOMBSTONES = 512
 
@@ -202,20 +207,18 @@ def _build_reload_guidance(path: Path, *, fl_running: bool) -> dict[str, Any]:
         )
     elif sys.platform == "win32":
         if fl_running:
-            can_trigger_directly = False
-            requires_manual = True
-            method = "manual_recent_files" if in_mru else "manual_file_open"
-            if in_mru and pos is not None:
-                guidance = (
-                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
-                    f"Reopen '{filename}' via File > Recent files (item #{pos} in FL's MRU list)."
-                )
-            else:
-                guidance = (
-                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
-                    f"Reopen '{filename}' via File > Recent files -> {filename} (or File > Open '{path}'), "
-                    f"then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
-                )
+            can_trigger_directly = True
+            requires_manual = False
+            method = "hand_to_running_fl"
+            manual_step = (
+                f"File > Recent files (item #{pos} in FL's MRU list)" if in_mru and pos is not None
+                else f"File > Recent files -> {filename} (or File > Open '{path}')"
+            )
+            guidance = (
+                f"reopen_project_in_fl() can open '{filename}' in the running FL Studio while FL has no unsaved "
+                f"changes. Otherwise reopen it via {manual_step}, then call sync_handoff(mode='mark_reloaded') "
+                f"or click 'Mark Reloaded' in Session Console."
+            )
         else:
             can_trigger_directly = True
             requires_manual = False
@@ -330,6 +333,31 @@ def _archive_disk_preimage(path: Path, *, label: str) -> dict[str, Any]:
         "archive_path": str(archive_path),
         "sha256": sha,
     }
+
+
+@lru_cache(maxsize=32)
+def _song_title(path: str, sha256: str) -> str | None:  # `sha256` keys the cache: a new save is read again
+    """The title from File > Project info saved in an `.flp`, or None."""
+    try:
+        return flp_parser.song_title(path)
+    except (OSError, ValueError) as exc:
+        log.debug("Could not read the song title of %s: %s", path, exc)
+        return None
+
+
+def _title_names_project(fl_title: str | None, path: Path, sha256: str | None) -> bool:
+    """Whether FL's window title can belong to `path`; True when it names no project at all.
+
+    FL shows the song title in place of the file name when the project has one.
+    """
+    stem, _ = _parse_title_info(fl_title)
+    if stem is None or stem.casefold() == _pure_path(path).stem.casefold():
+        return True
+    if not stem or sha256 is None or ".flp" in str(fl_title).casefold():
+        return False
+    song = _song_title(str(path), sha256)
+    # The same clean-up as FL's title, so a song called "Mix *" still matches itself.
+    return bool(song) and (_parse_title_info(song)[0] or "").casefold() == stem.casefold()
 
 
 def file_fingerprint(flp_path: str | Path) -> dict[str, Any]:
@@ -1098,7 +1126,6 @@ class ProjectSyncTracker:
         path = _guard_project_path(flp_path)
         pure = _pure_path(path)
         pname = pure.name
-        pstem = pure.stem
         fp = dict(_fingerprint) if isinstance(_fingerprint, dict) else file_fingerprint(path)
         key = _project_key(path)
 
@@ -1122,18 +1149,14 @@ class ProjectSyncTracker:
         )
         commit_summary = str(rec.get("commit_summary") or "")
 
-        title_stem, title_dirty = _parse_title_info(eff_title) if running else (None, False)
+        _, title_dirty = _parse_title_info(eff_title) if running else (None, False)
         is_dirty = bool(title_dirty or has_unsaved_edits is True)
-        different_project = bool(
-            running and title_stem is not None and title_stem.casefold() != pstem.casefold()
-        )
+        different_project = running and not _title_names_project(eff_title, path, disk_sha)
         hash_differs = bool(fp["exists"] and live_sha is not None and disk_sha != live_sha)
         committed_ahead = bool(fp["exists"] and rec.get("disk_ahead"))
         is_disk_ahead = hash_differs or committed_ahead
 
-        can_auto_reopen = bool(
-            fp["exists"] and (sys.platform == "darwin" or (sys.platform == "win32" and not running))
-        )
+        can_auto_reopen = bool(fp["exists"] and sys.platform in ("darwin", "win32"))
         reload_guidance: dict[str, Any] | None = None
 
         if not fp["exists"]:
@@ -1200,7 +1223,7 @@ class ProjectSyncTracker:
                 hint = (
                     f"Disk revision of '{pname}' is ahead of FL Studio"
                     + (f" ({commit_summary})" if commit_summary else "")
-                    + f". On Windows while FL is running, reopen via File -> Recent files -> {pname}, "
+                    + f". Reopen '{pname}' in FL Studio, "
                     "then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
                 )
         elif is_dirty:
@@ -1287,7 +1310,6 @@ class ProjectSyncTracker:
         path = _guard_project_path(flp_path)
         pure = _pure_path(path)
         pname = pure.name
-        pstem = pure.stem
         eff_running = True if (fl_running is None and fl_title is not None) else fl_running
         before = file_fingerprint(path)
         before_key = (before["exists"], before["sha256"], before["mtime_ns"])
@@ -1317,13 +1339,10 @@ class ProjectSyncTracker:
                     "disk without force=True."
                 ),
             }
-        pre_title_stem, _ = (
-            _parse_title_info(pre_sync.get("fl_title")) if pre_sync.get("fl_running") else (None, False)
-        )
         if pre_sync["state"] == "different_project" or (
             pre_sync.get("fl_running")
-            and pre_title_stem
-            and pre_title_stem.casefold() != pstem.casefold()
+            and _parse_title_info(pre_sync.get("fl_title"))[0]
+            and not _title_names_project(pre_sync.get("fl_title"), path, before["sha256"])
         ):
             return {
                 "ok": False,
@@ -1495,6 +1514,24 @@ class ProjectSyncTracker:
 
         if not changed:
             post_sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
+            if has_unsaved_edits is True and post_sync["state"] == "in_sync":
+                # Several files can share a song title, so FL may have saved another one.
+                return {
+                    "ok": False,
+                    "saved_to_disk": False,
+                    "changed": False,
+                    "error": "save_not_detected",
+                    "project_path": str(path),
+                    "project_name": pname,
+                    "baseline_sha256": post_sync.get("live_sha256"),
+                    "save_result": save_result if isinstance(save_result, dict) else {"ok": True},
+                    "sync": post_sync,
+                    "hint": (
+                        f"FL Studio had unsaved edits, but '{pname}' did not change on disk within {eff_wait:g}s. "
+                        "FL may have saved another file (window title: "
+                        f"{post_sync.get('fl_title')!r}). Check which project is open, or use File > Save as."
+                    ),
+                }
             if (
                 post_sync["state"] in ("disk_ahead", "diverged", "fl_dirty", "different_project")
                 or post_sync.get("fl_running") is False
@@ -1589,7 +1626,7 @@ class ProjectSyncTracker:
         reopen_fn: Callable[[Path], Any] | None = None,
         allow_restart: bool = False,
     ) -> dict[str, Any]:
-        """Reopen ``flp_path`` in FL Studio when safe, or return crisp Windows manual-reload steps."""
+        """Reopen ``flp_path`` in FL Studio when safe, or return manual reload steps."""
         path = _guard_project_path(flp_path)
         pname = _pure_path(path).name
         running = _is_fl_running() if fl_running is None else bool(fl_running)
@@ -1607,13 +1644,16 @@ class ProjectSyncTracker:
                 "hint": f"Project file not found on disk: {path}",
             }
 
-        can_reopen = (sys.platform == "darwin") or (sys.platform == "win32" and not running)
+        # A running Windows FL takes the file itself, but only while it has no unsaved changes.
+        live_handoff = sys.platform == "win32" and running and not allow_restart
+        refusal: dict[str, Any] | None = None
+        can_reopen = sys.platform == "darwin" or (sys.platform == "win32" and not running) or live_handoff
         if can_reopen:
-            requested_confirm = False
+            requested_confirm = live_handoff
             try:
                 if reopen_fn is not None:
                     res = reopen_fn(path)
-                elif sys.platform == "darwin" and running:
+                elif running:
                     requested_confirm = True
                     fn = fl_windows.reopen_project_in_fl
                     try:
@@ -1658,7 +1698,7 @@ class ProjectSyncTracker:
                             "sync": sync,
                             "hint": (
                                 f"Requested FL Studio to reopen '{pname}', but FL has not confirmed the load "
-                                f"within {DEFAULT_MACOS_REOPEN_CONFIRM_SEC:g}s (it may be waiting on a save prompt). "
+                                "in time (it may still be loading or waiting on a dialog). "
                                 f"Confirm '{pname}' is open in FL Studio, then call "
                                 "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
                             ),
@@ -1689,18 +1729,20 @@ class ProjectSyncTracker:
                 or f"Could not automatically reopen '{pname}'. Open it via File -> Recent files -> "
                 f"{pname}, then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
             )
-            return {
-                "ok": False,
-                "reloaded": False,
-                "manual_reload_required": True,
-                "error": str(err),
-                "project_path": str(path),
-                "project_name": pname,
-                "reopen_result": res if isinstance(res, dict) else {"ok": False},
-                "reload_guidance": guidance,
-                "sync": sync,
-                "hint": str(hint),
-            }
+            if not live_handoff:
+                return {
+                    "ok": False,
+                    "reloaded": False,
+                    "manual_reload_required": True,
+                    "error": str(err),
+                    "project_path": str(path),
+                    "project_name": pname,
+                    "reopen_result": res if isinstance(res, dict) else {"ok": False},
+                    "reload_guidance": guidance,
+                    "sync": sync,
+                    "hint": str(hint),
+                }
+            refusal = {**(res if isinstance(res, dict) else {}), "ok": False, "error": str(err)}
 
         # Opt-in Windows safe clean-restart path (refuses if FL has unsaved edits or modal dialogs).
         if sys.platform == "win32" and running and allow_restart:
@@ -1781,7 +1823,7 @@ class ProjectSyncTracker:
                 ),
             }
 
-        # Windows while FL Studio is running, or platforms without auto-reopen: never spawn a duplicate instance.
+        # The running FL refused the file, or the platform has no way to reopen a project.
         guidance = _build_reload_guidance(path, fl_running=running)
         sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
         _, title_dirty = _parse_title_info(sync.get("fl_title")) if running else (None, False)
@@ -1792,12 +1834,14 @@ class ProjectSyncTracker:
             "Call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in the Session Console.",
         ]
         if sys.platform == "win32":
+            reason = str((refusal or {}).get("hint") or "").strip()
             hint = (
-                f"FL Studio is running on Windows (auto-launch would spawn a duplicate instance). "
-                f"Reopen '{pname}' via File -> Recent files -> {pname}, then call "
-                "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
+                f"{reason} " if reason else f"FL Studio didn't take '{pname}'. "
+            ) + (
+                f"If you reopen '{pname}' yourself via File -> Recent files -> {pname}, call "
+                "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console afterwards."
             )
-            if not fl_dirty:
+            if not fl_dirty and (refusal or {}).get("error") not in _UNSAFE_TO_RESTART:
                 hint += (
                     " Alternatively, pass allow_restart=True for a clean automatic relaunch "
                     "while FL Studio has no unsaved edits."
@@ -1815,6 +1859,7 @@ class ProjectSyncTracker:
             "project_path": str(path),
             "project_name": pname,
             "steps": steps,
+            **({"reopen_result": refusal} if refusal else {}),
             "reload_guidance": guidance,
             "sync": sync,
             "hint": hint,

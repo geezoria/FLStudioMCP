@@ -3,6 +3,7 @@
     flmcp                 run the MCP server over stdio (what MCP clients launch)
     flmcp --http          run the MCP server over localhost Streamable HTTP
     flmcp console         open the standalone Session Console in a local browser
+    flmcp jam             work on a drum & bass track together with your AI app
     flmcp install         copy the bridge scripts into FL Studio, enable the
                           controller and register the server with MCP clients
     flmcp doctor          check every link of the chain and say what to fix
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +45,9 @@ LEGACY_SERVER_NAMES = ("fl-studio-mcp",)
 BRIDGE_SCRIPT = "device_FLStudioMCP.py"
 PIANO_ROLL_SCRIPT = "ComposeWithLLM.pyscript"
 DEFAULT_MIDI_PORT = "fLMCP"
+# The names in tools/_toolsets.py, which would load every tool.
+EXTENSIONS = ("dnb",)
+_TOOLSETS_ENV = "FLMCP_TOOLSETS"
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +443,8 @@ def known_clients() -> list[Client]:
 
 def _entry(command: str, args: list[str], client: str,
            env: dict[str, str] | None = None,
-           existing: dict[str, Any] | None = None) -> dict[str, Any]:
+           existing: dict[str, Any] | None = None,
+           extensions: Sequence[str] = ()) -> dict[str, Any]:
     """Build the ``flmcp`` client entry, keeping what the user already configured.
 
     Only the installer-owned fields (``command``, ``args``, ``type`` for VS Code and
@@ -447,7 +453,6 @@ def _entry(command: str, args: list[str], client: str,
     """
     entry: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
     entry["command"] = command
-    entry["args"] = args
     if client == "vscode":
         entry = {"type": "stdio", **{k: v for k, v in entry.items() if k != "type"}}
     merged: dict[str, Any] = {}
@@ -456,11 +461,31 @@ def _entry(command: str, args: list[str], client: str,
         merged.update(old_env)
     if env:
         merged.update(env)
+    if extensions:
+        merged[_TOOLSETS_ENV] = _toolsets_with(merged.get(_TOOLSETS_ENV), extensions)
     if merged:
         entry["env"] = merged
     else:
         entry.pop("env", None)
+    entry["args"] = _args_for(args, merged.get(_TOOLSETS_ENV))
     return entry
+
+
+def _toolset_names(toolsets: Any) -> list[str]:
+    return [name.strip() for name in str(toolsets or "").split(",") if name.strip()]
+
+
+def _toolsets_with(toolsets: Any, extensions: Sequence[str]) -> str:
+    """A client's `FLMCP_TOOLSETS` with the extensions added to what it selects already."""
+    names = _toolset_names(toolsets) or ["compact"]
+    return ",".join([*names, *(name for name in extensions if name not in names)])
+
+
+def _args_for(args: list[str], toolsets: Any) -> list[str]:
+    """How uvx starts a server whose toolsets name an extension: with the packages of the audio extra."""
+    if args == ["flmcp-studio"] and set(EXTENSIONS).intersection(_toolset_names(toolsets)):
+        return ["--from", "flmcp-studio[audio]", *args]
+    return args
 
 
 def _port_env(port: str | None) -> dict[str, str]:
@@ -489,10 +514,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def write_client_config(client: Client, command: str, args: list[str],
-                        env: dict[str, str] | None = None) -> str:
+                        env: dict[str, str] | None = None, extensions: Sequence[str] = ()) -> str:
     if client.key == "codex":
         from .codex_config import update
-        return update(client.path, command, args)
+        return update(client.path, command, _args_for(args, ",".join(extensions)))
     data: dict[str, Any] = {}
     if client.path.exists():
         raw = client.path.read_text("utf-8-sig").strip()
@@ -520,7 +545,7 @@ def write_client_config(client: Client, command: str, args: list[str],
         old = servers.pop(legacy, None)
         if existing is None and isinstance(old, dict) and isinstance(old.get("env"), dict):
             existing = {"env": old["env"]}
-    servers[SERVER_NAME] = _entry(command, args, client.key, env, existing)
+    servers[SERVER_NAME] = _entry(command, args, client.key, env, existing, extensions)
     _atomic_write_text(client.path, json.dumps(data, indent=2) + "\n")
     return f"{client.label}: registered in {client.path}"
 
@@ -557,17 +582,21 @@ def _claude_code_existing_env() -> dict[str, str]:
     return {str(k): str(v) for k, v in env.items() if isinstance(v, (str, int, float))}
 
 
-def register_claude_code(command: str, args: list[str], env: dict[str, str] | None = None) -> str:
+def register_claude_code(command: str, args: list[str], env: dict[str, str] | None = None,
+                         extensions: Sequence[str] = ()) -> str:
     claude = shutil.which("claude")
     if not claude:
         return "Claude Code: `claude` CLI not found - skipped"
     merged_env = {**_claude_code_existing_env(), **(env or {})}
+    if extensions:
+        merged_env[_TOOLSETS_ENV] = _toolsets_with(merged_env.get(_TOOLSETS_ENV), extensions)
     subprocess.run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME],
                    capture_output=True, text=True)
     env_flags: list[str] = []
     for key, value in merged_env.items():
         env_flags += ["-e", f"{key}={value}"]
-    res = subprocess.run([claude, "mcp", "add", "--scope", "user", *env_flags, SERVER_NAME, "--", command, *args],
+    res = subprocess.run([claude, "mcp", "add", "--scope", "user", *env_flags, SERVER_NAME, "--", command,
+                          *_args_for(args, merged_env.get(_TOOLSETS_ENV))],
                          capture_output=True, text=True)
     if res.returncode == 0:
         return "Claude Code: registered (user scope)"
@@ -659,6 +688,7 @@ def install_fl_files() -> list[str]:
 def cmd_install(a: argparse.Namespace) -> int:
     _ensure_safe_console_streams()
     print(f"fLMCP {__version__} - installing\n")
+    extensions = list(dict.fromkeys(getattr(a, "with_extension", None) or ()))
     settings = paths.settings_dir()
     if not paths._clean_env_path("FLMCP_BRIDGE_DIR") and not settings.is_dir():
         _warn(f"FL Studio user data folder not found: {settings}")
@@ -709,7 +739,7 @@ def cmd_install(a: argparse.Namespace) -> int:
         for client in known_clients():
             if client.key in targets and (client.path.parent.exists() or a.client):
                 try:
-                    message = write_client_config(client, command, args, client_env)
+                    message = write_client_config(client, command, args, client_env, extensions)
                 except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
                     _warn(f"{client.label}: skipped {client.path} ({type(exc).__name__}: {exc}); "
                           "left untouched")
@@ -719,16 +749,26 @@ def cmd_install(a: argparse.Namespace) -> int:
                 else:
                     _warn(message)
         if "claude-code" in targets:
-            _info(register_claude_code(command, args, client_env))
+            _info(register_claude_code(command, args, client_env, extensions))
         if client_env:
             _info(f"Custom MIDI port: clients got FLMCP_MIDI_PORT={client_env['FLMCP_MIDI_PORT']!r}. "
                   "Codex's config.toml is not given env; add it under [mcp_servers.flmcp.env] if you use it.")
+        if extensions:
+            _info(f"Turned on: {', '.join(extensions)}. Codex's config.toml is not given env; for Codex add "
+                  f'{_TOOLSETS_ENV} = "{_toolsets_with(None, extensions)}" under [mcp_servers.flmcp.env].')
     else:
-        port_env = _port_env(a.port)
-        if port_env:
+        client_env = _port_env(a.port)
+        if extensions:
+            client_env[_TOOLSETS_ENV] = _toolsets_with(None, extensions)
+        if client_env:
             print("\nMCP clients skipped (--no-clients). Add this to your client's flmcp entry:")
-            for key, value in port_env.items():
+            for key, value in client_env.items():
                 print(f"  env: {key}={value}")
+    if extensions and server_command(a.command)[0] != "uvx":
+        from .dnb.shelf import missing_packages
+
+        if missing := missing_packages(mic=True):
+            _warn(missing)
 
     if getattr(a, "index_patches", False):
         print("\nPatch Mine")
@@ -1397,6 +1437,35 @@ def cmd_console(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_jam(a: argparse.Namespace) -> int:
+    from .dnb import shelf
+
+    folder = (Path(a.folder).expanduser() if a.folder else shelf.default_folder()).resolve()
+    if a.wait is None:
+        if missing := shelf.missing_packages():
+            print(f"error: {missing}", file=sys.stderr)
+            return 2
+        from .dnb import jam_server
+
+        jam_server.serve(folder, port=a.port, track=a.track, browser=not a.no_browser)
+        return 0
+
+    from .dnb.jam import Jam
+
+    try:
+        track = a.track or next((row["name"] for row in shelf.tracks(folder)), None)
+        if track is None:
+            raise ValueError(f"there is no track in {folder}")
+        news = Jam(folder / shelf.folder_name(track)).news(mark=False, seconds=a.wait)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    print(json.dumps({"track": track, **news}, ensure_ascii=False, indent=1))
+    return 0
+
+
 def _add_serve_flags(target: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
     d_bool: Any = argparse.SUPPRESS if suppress_defaults else False
     d_none: Any = argparse.SUPPRESS if suppress_defaults else None
@@ -1470,6 +1539,17 @@ def main(argv: list[str] | None = None) -> int | None:
                    help="do not open the browser automatically")
     p.set_defaults(func=cmd_console)
 
+    p = sub.add_parser("jam", help="work on a drum & bass track together with your AI app, in a local browser")
+    p.add_argument("track", nargs="?", help="track to open (default: the list of tracks)")
+    p.add_argument("--folder", help="folder with the tracks (default: 'fLMCP DnB' among FL Studio's projects)")
+    p.add_argument("--port", type=int, default=17400,
+                   help="loopback port on 127.0.0.1 (default: 17400, or another one if it is taken)")
+    p.add_argument("--no-browser", action="store_true", help="do not open the browser automatically")
+    p.add_argument("--wait", metavar="SECONDS", type=float, nargs="?", const=600.0,
+                   help="for agents: open nothing, wait until the person writes or picks something (at most 600 s "
+                        "unless given), print the news as JSON and exit. Without a track: the one touched last")
+    p.set_defaults(func=cmd_jam)
+
     p = sub.add_parser("install", help="install FL scripts and register MCP clients")
     p.add_argument("--client", action="append",
                    choices=["claude-desktop", "claude-code", "cursor", "vscode", "codex"],
@@ -1480,6 +1560,8 @@ def main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--port", default=DEFAULT_MIDI_PORT, help="MIDI port name (default: fLMCP)")
     p.add_argument("--command", choices=["auto", "python", "uvx"], default="auto",
                    help="how clients launch the server")
+    p.add_argument("--with", dest="with_extension", action="append", choices=EXTENSIONS, metavar="EXTENSION",
+                   help="turn on an extension for these clients: dnb (drum & bass tracks and the jam)")
     p.add_argument("--index-patches", action="store_true",
                    help="bootstrap the Patch Mine index with FL Studio's factory presets")
     p.set_defaults(func=cmd_install)

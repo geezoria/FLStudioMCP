@@ -49,6 +49,8 @@ BRIDGE_VERSION = "2.0.0"
 PROTOCOL = 2
 MAX_COMMAND_BYTES = 16 * 1024 * 1024
 MAX_BATCH_ACTIONS = 32
+# The only actions that run while FL loads a project or a plugin; see _must_wait().
+_SAFE_WHILE_BUSY = frozenset(("meta.ping", "meta.info", "project.loadStatus"))
 MAX_LOG_BYTES = 64 * 1024
 WAKE_STATUS = 0xBF
 WAKE_CONTROLLER = 119
@@ -166,6 +168,7 @@ _started_at = time.monotonic()
 _idle_calls = 0
 _midi_wakes = 0
 _last_id = 0
+_waiting_id = None  # the command _must_wait() is holding back
 _last_heartbeat = float("-inf")
 _last_command = None
 
@@ -287,6 +290,12 @@ def _pattern_length(index):
     return _safe(fn, index) if callable(fn) else None
 
 
+def _fl_is_busy():
+    """True while FL loads a project or a plugin, or waits in a modal dialog."""
+    fn = getattr(general, "safeToEdit", None)
+    return callable(fn) and _safe(fn) in (0, False)
+
+
 def _plugin_is_valid(idx, slot, ug):
     fn = getattr(plugins, "isValid", None)
     return bool(_safe(fn, idx, slot, ug)) if callable(fn) else False
@@ -334,6 +343,8 @@ def _write_json(path, data):
 
 
 def _heartbeat_sync_telemetry():
+    if _fl_is_busy():
+        return {"changed_flag": None}  # a project that is still loading counts as changed
     changed_flag = (
         _safe(general.getChangedFlag)
         if general is not None and hasattr(general, "getChangedFlag")
@@ -361,6 +372,7 @@ def _bridge_status():
         "midi_wakes": _midi_wakes,
         "automation": _auto_state,
         "last_project_load": _LAST_PROJECT_LOAD,
+        "busy": _fl_is_busy(),
     }
 
 
@@ -384,6 +396,7 @@ def _write_heartbeat(*, force=False, stopped=False):
             **_heartbeat_status(),
             "pid": _safe(lambda: os.getpid()),
             "last_id": _last_id,
+            "waiting_id": _waiting_id,
             "ts": 0 if stopped else time.time(),
         })
         _last_heartbeat = now
@@ -408,8 +421,20 @@ def _action_response(request, *, include_traceback=True):
         return response
 
 
+def _must_wait(request):
+    """Whether to hold a command back until FL is done loading or its dialog is answered.
+
+    On Windows, FL runs this script on its MIDI input thread. While the UI thread
+    loads a project or a plugin, a call that reads a channel or a plugin can hit an
+    object that isn't complete, and FL crashes.
+    """
+    items = request["batch"] if isinstance(request.get("batch"), list) else [request]
+    return (any(not isinstance(item, dict) or item.get("action") not in _SAFE_WHILE_BUSY for item in items)
+            and _fl_is_busy())
+
+
 def _poll_command():
-    global _last_id, _pending_response
+    global _last_command, _last_id, _pending_response, _waiting_id
     request = _read_command()
     request_id = request.get("id")
     if type(request_id) is not int or request_id <= _last_id:
@@ -417,6 +442,13 @@ def _poll_command():
     target = request.get("target_nonce")
     if isinstance(target, str) and target and target != _SESSION_NONCE:
         return  # aimed at another (e.g. pre-restart) controller instance
+    if _must_wait(request):
+        _last_command = None  # read it again on the next tick
+        if _waiting_id != request_id:
+            _waiting_id = request_id  # tells the server that the command hasn't run
+            _write_heartbeat(force=True)
+        return
+    _waiting_id = None
     _last_id = request_id  # Record before dispatch, even if writing the response fails.
     start = time.monotonic()
     if request.get("protocol") != PROTOCOL:
@@ -472,7 +504,7 @@ def _run_bridge_tick():
 
 
 # ----------------------------------------------------------------------------
-# Handlers — executed on FL's main thread
+# Handlers — on Windows these run on FL's MIDI input thread, not its UI thread
 # ----------------------------------------------------------------------------
 
 def _execute(action, params):
@@ -550,13 +582,10 @@ def _position_unit(unit):
     return {"ms": 0, "seconds": 1, "ticks": 2, "bars": 3, "steps": 4}.get(unit, 3)
 
 
-def _song_transport():
-    """Make transport.* act on the song, not on a focused plugin.
+def _unfocus_plugin():
+    """Move focus from a plugin window to the Playlist, so that FL gets the next command.
 
-    FL routes start/stop/record to a focused plugin window that has its own
-    transport (Edison, Slicex...). Verified on FL 26.1.7: with Edison focused,
-    transport.stop() left the song playing. Moving focus to the Playlist first
-    fixes it. Returns the plugin name that lost focus, or None."""
+    Returns the name of the plugin that lost focus, or None."""
     if not (hasattr(ui, "getFocused") and hasattr(ui, "setFocused")):
         return None
     wids = [getattr(midi, n) for n in ("widPlugin", "widPluginEffect", "widPluginGenerator")
@@ -566,6 +595,16 @@ def _song_transport():
     name = _safe(ui.getFocusedPluginName) if hasattr(ui, "getFocusedPluginName") else None
     _safe(ui.setFocused, getattr(midi, "widPlaylist", 2))
     return name or "plugin"
+
+
+def _song_transport():
+    """Make transport.* act on the song, not on a focused plugin.
+
+    FL routes start/stop/record to a focused plugin window that has its own
+    transport (Edison, Slicex...). Verified on FL 26.1.7: with Edison focused,
+    transport.stop() left the song playing. Moving focus to the Playlist first
+    fixes it. Returns the plugin name that lost focus, or None."""
+    return _unfocus_plugin()
 
 
 def _with_refocus(result, refocused):
@@ -2793,7 +2832,7 @@ def h_arr_play_time(_):
 #
 # Automation is recorded live: arm + play the transport, then write parameter
 # values at the right musical times so FL captures an automation clip. The naive
-# approach (time.sleep between points) would block FL's main thread inside
+# approach (time.sleep between points) would block FL inside
 # OnIdle and FREEZE the whole UI for the duration. Instead we schedule each
 # point as an absolute monotonic deadline and apply it from a callback without
 # sleeping — FL stays fully responsive while the clip records.
@@ -3155,8 +3194,17 @@ def h_project_save_as(p):
 
 
 def h_project_load_status(_):
-    """What FL reported in the last OnProjectLoad callback (None before any load)."""
-    return {"ok": True, "last_project_load": _LAST_PROJECT_LOAD}
+    """Whether FL is still loading, what tells a finished load, and the last OnProjectLoad.
+
+    Runs while FL loads (_SAFE_WHILE_BUSY), so it must not read a channel or a plugin."""
+    return {
+        "ok": True,
+        "last_project_load": _LAST_PROJECT_LOAD,
+        "busy": _fl_is_busy(),
+        "changed": h_project_changed_flag({}).get("changed"),
+        "undo": [general.getUndoHistoryCount(), general.getUndoHistoryPos(), general.getUndoHistoryLast()],
+        "channel_count": channels.channelCount(True),
+    }
 
 
 def h_project_changed_flag(_):
@@ -3171,14 +3219,21 @@ def h_project_changed_flag(_):
     return {"ok": True, "changed": bool(flag), "flag": flag}
 
 
+def _step_undo_history(step):
+    # A focused plugin with its own undo (Sytrus) takes the command instead of FL.
+    refocused = _unfocus_plugin()
+    # FL steps after this callback, so the server compares the history with this one.
+    before = h_project_undo_history({})
+    step()
+    return _with_refocus({"ok": True, "history_before": before}, refocused)
+
+
 def h_project_undo(_):
-    general.undoUp()
-    return {"ok": True}
+    return _step_undo_history(general.undoUp)
 
 
 def h_project_redo(_):
-    general.undoDown()
-    return {"ok": True}
+    return _step_undo_history(general.undoDown)
 
 
 def h_project_undo_history(_):
@@ -3820,11 +3875,11 @@ _HANDLERS = {
 
 def OnInit():
     global _started_at, _idle_calls, _midi_wakes, _last_id, _pending_response
-    global _auto_state, _auto_since, _last_heartbeat, _SESSION_NONCE
+    global _auto_state, _auto_since, _last_heartbeat, _SESSION_NONCE, _waiting_id
     try:
         _started_at = time.monotonic()
         _idle_calls = _midi_wakes = 0
-        _pending_response = None
+        _pending_response = _waiting_id = None
         del _auto_jobs[:]
         _auto_state = None
         _auto_since = 0.0

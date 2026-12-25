@@ -23,12 +23,12 @@ real units, live peak metering, and CLI render + BS.1770 loudness analysis; noth
 was clicked by hand.</sub>
 
 - **15 focused tools by default (`compact` mode, ~7k tokens — 94%+ smaller schema footprint)**
-  covering all **291 capabilities** across 11 domain routers (including dedicated `fl_flp`
+  covering all **292 capabilities** across 11 domain routers (including dedicated `fl_flp`
   for offline `.flp` compiling/preview/transactions/sync) + 4 discovery tools, with zero-round-trip
   `args` schemas in `fl_search_tools`, canonical parameter aliasing + self-healing
   validation errors, MCP tool annotations, native `ImageContent`/`AudioContent`/`ResourceLink`
   media attachments, `ctx.report_progress`, `ctx.elicit`, non-blocking background jobs,
-  and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 291 individual typed
+  and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 292 individual typed
   tools). Also ships **10 resources** (7 live `fl://*` views + `fl://profile` +
   `fl://telemetry` + **Session Console 4.0** `ui://flmcp/session-console`) and **15 guided
   prompts** with argument completions.
@@ -49,9 +49,12 @@ was clicked by hand.</sub>
   under `.flmcp/versions/` (`project_versions`, `project_version_diff`, `project_version_rollback`),
   and track project roles/decisions in persistent `<Song>.flmcp.json` memory.
 - **Toolsets, FLBench & Agent Evals:** `compact` stays at 15 tools (flat presets `core`, `lean`,
-  `mix`, `all` 291), **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`) passes
+  `mix`, `all` 292), **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`) passes
   **100/100** tasks across 20 categories without FL Studio running, and
   `scripts/eval_agent_trajectories.py` verifies **30/30** end-to-end producer trajectories.
+- **Optional extension, off by default:** make whole drum & bass tracks with your AI. Hum a melody,
+  beatbox a rhythm or bring a song, tune the track part by part on a shared page, and open it as
+  an editable FL project. See [Drum & bass and the Jam](#extension-drum--bass-and-the-jam).
 
 > fLMCP is an independent community project, not affiliated with or endorsed by
 > Image-Line.
@@ -223,7 +226,7 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 | `meta` | 21 | ping/health with live capability discovery, `fl_setup` (`check`/`fix`/`install_bridge`/`update_bridge`/`self_test` w/ active ASIO audio loopback), reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **zero-round-trip `fl_search_tools` with arg schemas**, **persistent session history & scoped rollback**, **background jobs & takes management**, **Session Console 4.0 w/ Live Mixer, Reference Match & Setup Health**, **FLBench offline engine self-test & benchmark (100 tasks, 20 categories)** |
 | `transport` | 17 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub, **Step Edit mode + MIDI note passthrough** |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
-| `channels` | 26 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
+| `channels` | 27 | **load instruments & `.fst` presets into the open project (Windows)**, channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
 | `mixer` | 53 | volume / pan / mute / solo / arm, faders in dB, sends, **EQ in Hz/dB**, **load effects & `.fst` presets**, FX slots (up to 25 on FL 2026.2+), peak meters, **live loopback listening, closed-loop multi-track convergence (`converge_mix`), 7-band reference matching (`match_reference`, `auto_match_reference`) & auto-unmasking (`auto_unmask`)**, **7-band Parametric EQ 2 + Limiter fitter (`fit_eq2_master`)**, **section dynamics & contrast (`analyze_sections`)**, **mix diagnosis & auto-fix**, scoped checkpoints + delete/prune, gain staging, **19 musical FX intents**, **11 stock FX chains**, **sidechain & parallel send macros**, bulk & auto-organize |
 | `plugins` | 24 | FPC pad map, search installed plugins & **user/factory `.fst` presets**, **Patch Mine (`.fst`/`.flp` binary state index & search)**, **universal semantic synth/FX control mapping**, **closed-loop audio-guided sound design (`design_to_target`) & 12 sound-design intents with live audition**, **patch snapshot/mutate/morph**, parameters get / set / search, **set parameters in real units** ("-6 dB", "2.5 kHz"), presets, editor windows |
 | `piano_roll` | 20 | add or filter-edit notes, native slide and portamento, chords, quantize, transpose, humanize, timeline selection, **pure-Python `.mid` and native FL `.fsc` score import/export**, **FL 2026 VFX & Piano Roll Script Studio (`fl_script_list`/`generate`/`install`)** |
@@ -249,12 +252,12 @@ are global and 0-based, pattern numbers are 1-based, mixer track 0 is Master.
 ### Toolsets
 
 By default fLMCP starts in **`compact`** mode (11 domain router tools including `fl_flp` + 4 discovery tools =
-**15 tools, ~7k tokens — 94.0% smaller** covering all 291 actions) so every MCP client stays fast and well
+**15 tools, ~7k tokens — 94.0% smaller** covering all 292 actions) so every MCP client stays fast and well
 within tool/context limits. Choose flat groups or presets at startup with environment variables:
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 15 tools, ~7k tokens), `core`, `lean`, `mix`, `all` (291 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
+| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 15 tools, ~7k tokens), `core`, `lean`, `mix`, `all` (292 flat typed tools). Add the `dnb` extension to any of them (`compact,dnb`), or `unsupported` for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools or routers. |
 | `FLMCP_ALLOWED_DIRS` | `D:\Projects;D:\Samples` | Optional filesystem workspace allowlist enforced by `path_guard` across file tools (`FLMCP_ALLOW_SETUP_WRITE=0` blocks setup disk/registry writes). |
 | `FLMCP_STATE_DIR` | `~/.flmcp/state` | Durable state directory for pending transactions, takes, job history and action journal (`FLMCP_PERSIST_STATE=0` disables disk persistence). |
@@ -270,6 +273,74 @@ what is enabled, and `fl_enable_toolsets` activates or removes groups dynamicall
 "flmcp": { "command": "uvx", "args": ["flmcp-studio"], "env": { "FLMCP_TOOLSETS": "all" } }
 ```
 
+### Extension: drum & bass and the Jam
+
+An extension is a group of tools that stays off until you ask for it. It adds nothing to the
+default 15 tools, and none of its code runs before you turn it on. There is one so far, `dnb`:
+it makes whole drum & bass tracks as editable FL projects, from your ideas, your voice or a song.
+
+| Turn it on | How |
+| --- | --- |
+| For good | `uvx --from "flmcp-studio[audio]" flmcp install --with dnb`, then restart the AI app |
+| For one session | *"enable the dnb extension"* (`fl_enable_toolsets(enable=["dnb"])`; the audio packages must be installed) |
+| By hand | `"FLMCP_TOOLSETS": "compact,dnb"` in the client's `env` |
+
+**The Jam** is where you and your AI work on a track together, part by part. *"Let's jam on
+Low Harbour"* opens a page in your browser, or start it yourself with `flmcp jam`
+(`uvx --from "flmcp-studio[audio]" flmcp jam`):
+
+- Loop any section, turn layers up, down or off, and compare versions. Every change can be undone.
+- Hum a melody, a bass line or growls into the microphone, or beatbox a rhythm, with or without a
+  click. The page shows the notes it heard, plays them, and lets you correct them before they become part
+  of the track.
+- Drop a song on the page. It finds the tempo, bars, key, chords and tune, offers the parts that carry
+  the song, and writes the track from the one you pick. If it counted wrong, one click on *half time*,
+  *double time*, *3/4* or the right key fixes it.
+- Let the track sing. Record your own voice, or take the voice out of a song with one click: it is
+  pinned to the beat, the track takes its key, and it becomes a hook, a shout and chops.
+- Look for a sound by ear. *Find the sound* plays variations of a growl, a drum or a pad, and you say
+  which one is closer until it is right. *More like this* and *Three other takes* do the same for a whole part.
+  The Jam remembers what you pick and leans that way in the next track. You can read and
+  edit that memory, or switch it off.
+- Hold the track against a finished one. You hear the same moment of both in turns, equally loud, with
+  a list of what differs and a button that applies it.
+- Leave a note on a part, such as *"the bass is too busy here"*, then tell your AI to look at the
+  jam. It changes the track, or puts two or three versions on the page for you to choose from by ear.
+
+The page and the AI work on the same files, and the page is served only on your own computer.
+When it sounds right, *"build it"* writes the FL project, and *"release it"* makes the files to send
+out: a loud master for clubs, a quieter one for streaming, an MP3, an instrumental and stems, all
+measured before you get them.
+
+You can also skip the page and ask in plain words:
+
+| You say | What runs |
+| --- | --- |
+| "Make a dark roller" | `dnb_build(idea={"style": "roller", "seed": 3})` |
+| "Let me hear it first" | `dnb_preview(idea={...})` mixes and measures it, FL can stay open; then `dnb_build(spec_path=...)` |
+| "Make a track from this hummed melody" | `dnb_listen("hum.wav")`, then `dnb_idea(style="roller", theme=...)` |
+| "Flip this song" | `dnb_listen("song.mp3", kind="song")`, then the same |
+| "Make the second drop start in half time" | `dnb_idea(..., second="half time")`, or `dnb_jam_change` with the same argument |
+| "Let the bass say *yo* and *wai*" | `dnb_build(idea={..., "words": ["yo", "wai"]})` |
+| "Second drop without growl on the first bar, growl 2 dB down" | `dnb_build(spec_path=..., changes={...})` renders only what changed |
+| "Study this tune" | `dnb_analyze(path="tune.wav")`, then `dnb_build(spec_path=...)` |
+| "How close am I?" | `dnb_preview(spec_path=...)` or, with FL closed, `dnb_build(..., render=True)`; then `dnb_compare(spec_path=...)` |
+| "Make it ready to send out" | `dnb_release("Low Harbour")` |
+
+`dnb_idea(guide=True)` returns the whole format behind a track. Tracks land in
+`FL Studio/Projects/fLMCP DnB/<title>/` with the project, the spec and the rendered
+sounds. The tools need the `[audio]` extra and use no third-party plugins. The engine
+makes every sound of an idea except the vocal shots, which come from the library FL Studio
+installs; `sounds="synth"` leaves them out.
+
+Expect a few wrong notes from humming, and more from a finished song; taking its voice out first
+helps a lot. The first song you bring downloads two small open models (8 MB for beats, 12 MB for
+chords). Taking a voice out of a song needs a separator, which is about 3 GB with its model: the page offers
+to install it and never does so unasked. If you publish a track with somebody else's song or voice in it, you need
+their permission. The preview measures balance, loudness,
+punch and how much silence a drop leaves between its hits; whether a tune is good is for your ears.
+Releasing a track built on someone else's song needs the rights to it.
+
 ## How it compares
 
 There are several FL Studio MCP servers, and each takes a different approach.
@@ -278,7 +349,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 15 compact tools by default (~7k tokens) covering 291 actions in 15 groups (`all` 291) + zero-round-trip search schemas + dynamic loading + Session Console 4.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 15 compact tools by default (~7k tokens) covering 292 actions in 15 groups (`all` 292) + zero-round-trip search schemas + dynamic loading + Session Console 4.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
@@ -358,7 +429,7 @@ MP3 decoding needs `ffmpeg` on `PATH`.
    ▲                   │                                       │  FL Studio
    │                   └─(optional) MIDI CC wake via loopMIDI / IAC ─┤  device_FLStudioMCP.py
    │                                                           │  OnIdle / OnMidiMsg
-   └──────────── result ◄── mcp_response.json ◄── executes FL API on FL's main thread
+   └──────────── result ◄── mcp_response.json ◄── calls the FL API
                             mcp_heartbeat.json (≈1 s, liveness + versions)
 
  Piano roll:  server stages fLMCP_request.json → Tools menu → ComposeWithLLM.pyscript
@@ -408,7 +479,8 @@ the bridge heartbeat, a live ping and version mismatches. `flmcp doctor --fix` r
 | --- | --- |
 | `bridge offline` / no heartbeat | FL isn't running or the controller isn't enabled. Close FL and re-run `uvx flmcp-studio install`, or set it by hand: *Options → MIDI Settings → Input*, Controller type **fLMCP Bridge**. Check *View → Script output* for `[fLMCP]` lines. |
 | Calls time out or run twice | Doctor warns about several FL instances: they share the bridge folder and race for commands. Close all but one. |
-| Calls time out while FL shows a dialog | A modal dialog (save prompt, plugin error, "Confirm") blocks FL's UI thread and the bridge with it. Close the dialog. |
+| `not run, because FL is showing a dialog` | A modal dialog (save prompt, plugin error, "Confirm") blocks edits. Answer or close it, then retry. |
+| `not run, because FL was busy` | FL was still loading a project or a plugin. Retry in a moment. |
 | Doctor says the script is outdated | `uvx flmcp-studio install`, then restart FL (or *MIDI Settings → Update scripts*). |
 | Commands are slow (~0.5–1 s) | Install loopMIDI and re-run `flmcp install` so the MIDI wake port exists. |
 | Piano-roll edits don't apply | Pass `channel` so the tool opens that piano roll, and close any FL dialog. The result's `note` says why the script didn't run. As a last resort run *Tools → Scripts → ComposeWithLLM* in the piano roll yourself. |

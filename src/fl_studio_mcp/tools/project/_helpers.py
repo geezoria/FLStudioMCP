@@ -27,7 +27,8 @@ from ...protocol import RPCError
 
 log = logging.getLogger(__name__)
 
-# How long a reopen waits for FL's OnProjectLoad before reporting `reloaded=None`.
+# How long a reopen waits for FL to confirm the load before reporting `reloaded=None`.
+# With FL running on Windows it waits at least `fl_handoff.LOAD_TIMEOUT_SEC`.
 REOPEN_CONFIRM_SEC = 15.0
 
 _FL_MACRO_PATH_RE = re.compile(r"^%(?:FLStudio[A-Za-z0-9_]*|Data)%(.*)$", re.IGNORECASE | re.DOTALL)
@@ -337,7 +338,7 @@ def _reopen_fn(reopen: bool) -> Any:
         return None
 
     def reopen_and_confirm(path: str) -> Any:
-        # `reloaded` is only reported True once FL's OnProjectLoad confirms the load.
+        # `reloaded` is only reported True once FL confirms the load.
         return reopen_fn(path, confirm_load_sec=_pkg().REOPEN_CONFIRM_SEC)
 
     return reopen_and_confirm

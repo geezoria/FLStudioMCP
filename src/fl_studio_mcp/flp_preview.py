@@ -64,6 +64,9 @@ _FADER_CURVE = 2.9974
 _FADER_UNITY = 0.8
 _FADER_UNITY_DENOM = math.exp(_FADER_CURVE * _FADER_UNITY) - 1.0
 
+# FL Studio channel volume law, measured in FL 26.2.3 (0.5 = -11 dB, 1.0 = 0 dB, 1.28 = +5.2 dB).
+_CHANNEL_CURVE = 1.8733
+
 # FL Studio channel rack default volume in ev 219 (10000 / 12800 ~= 0.78125).
 _CHAN_VOL_DEFAULT_RAW = 10000
 _CHAN_VOL_MAX_RAW = 12800
@@ -212,6 +215,11 @@ def _fl_fader_gain(pos: float) -> float:
     if v <= 1e-7:
         return 0.0
     return (math.exp(_FADER_CURVE * v) - 1.0) / _FADER_UNITY_DENOM
+
+
+def _fl_channel_gain(volume: float) -> float:
+    """Convert a channel rack volume (0..1.28; 1.0 = FL's default) to linear gain."""
+    return math.expm1(_CHANNEL_CURVE * max(0.0, float(volume))) / math.expm1(_CHANNEL_CURVE)
 
 
 def _pan_gains(pan: float) -> tuple[float, float]:
@@ -4659,7 +4667,7 @@ def render_flp_preview(
                             gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
                             ch_buf *= _expand_blocks_to_samples(gains, cn)[:, None]
                         elif abs(float(ch["volume"]) - 1.0) > 1e-4:
-                            ch_buf *= np.float32(ch["volume"])
+                            ch_buf *= np.float32(_fl_channel_gain(ch["volume"]))
 
                         if cm["pan_lane"]:
                             blk = _eval_lane_blocks(

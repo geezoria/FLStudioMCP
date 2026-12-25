@@ -65,6 +65,15 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "audio_extract_structure",
     "audio_musical_critique",
     "voice_transcribe_file",
+    # DnB specs, analysis, sounds and jams (`dnb_build` and `dnb_release` may render through FL)
+    "dnb_idea",
+    "dnb_preview",
+    "dnb_analyze",
+    "dnb_compare",
+    "dnb_sound",
+    "dnb_listen",
+    "dnb_jam",
+    "dnb_jam_change",
     # Local Patch Mine SQLite / preset disk indexing & search
     "plugin_patch_mine_index",
     "plugin_patch_mine_search",
@@ -672,8 +681,8 @@ def build_app(
             "setters (`set_volume_db`, Hz/dB `set_eq_band`, `set_param_value`). Save mixer snapshots "
             "with `fl_mixer(action='checkpoint_save')`, audit history/undo via `fl_project(action='history'/'rollback')`, "
             "and verify writes by reading back.\n\n"
-            "Offline `.flp` & API boundaries: live scripts cannot place/delete Playlist clips or load "
-            "Channel Rack instruments. Use `fl_flp` offline for 1-call beat sketching (`flp_sketch_beat`), "
+            "Offline `.flp` & API boundaries: live tools cannot place/delete Playlist clips. "
+            "`fl_channels(action='load_instrument')` adds an instrument (Windows only). Use `fl_flp` offline for 1-call beat sketching (`flp_sketch_beat`), "
             "headless audio audition (`flp_preview`), compilation (`flp_build`, `flp_arrange`, "
             "`flp_add_automation` with rhythmic `curve_preset`, `project_midi_to_flp`, `arrange_song`), "
             "versioned transactions (`tx_begin` -> `tx_queue` -> `tx_preview` -> `tx_commit`; confirm "
@@ -685,6 +694,7 @@ def build_app(
             "`mixer_balance`, `fit_eq2_master`, `converge_mix`), kits/stems (`audio_build_kit`, "
             "`separate_stems`, `remix_to_flp`), and semantic synth sculpting (`plugin_semantic_map` / "
             "`plugin_shape_sound`, `patch_mine_search`).\n\n"
+            f"{_toolsets.extension_guides(toolsets)}"
             "Session & diagnostics: repair or live self-test via "
             "`fl_project(action='setup', args={'action': 'self_test', 'test_audio_loopback': True})` "
             "(flat: `fl_setup(action='self_test', test_audio_loopback=True)`); manage background jobs "

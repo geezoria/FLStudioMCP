@@ -4,8 +4,8 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **291 capabilities**, or `FLMCP_TOOLSETS=all` for all **291** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **15 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
-| Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **292 capabilities**, or `FLMCP_TOOLSETS=all` for all **292** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **15 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
+| Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, calls the FL API, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete / edit notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
 
@@ -15,8 +15,9 @@ FL Studio 2025 and 2026 run controller scripts in a **sandboxed
 sub-interpreter**. The earlier 0.3 bridge opened a TCP socket on a background
 thread, which no longer works: `threading`, `socket` and most of `os`
 (`remove`, `replace`, `stat`, `mkdir`) fail or are missing. Built-in `open()`
-still works. Controller callbacks (`OnIdle`, `OnMidiMsg`, `OnRefresh`, …) all
-run on FL's main thread, which is where FL API calls belong anyway.
+still works. FL runs one controller callback at a time. On Windows `OnMidiMsg`
+runs on FL's MIDI input thread, not on its UI thread (see
+[While FL is loading](#while-fl-is-loading)).
 
 So the server and the bridge exchange small JSON files in the bridge's script
 folder (`Settings/Hardware/fLMCP Bridge/`, override with `FLMCP_BRIDGE_DIR`):
@@ -78,13 +79,27 @@ MCP tools/call or resources/read
                       4. MIDI wake: CC 119 / ch 16 → loopMIDI (Windows) or CoreMIDI (macOS)
                       5. poll mcp_response.json every 8 ms until id matches or timeout
                                       │
-FL Studio main thread ────────────────┼───────────────────────────────────────────
+FL Studio ────────────────────────────┼───────────────────────────────────────────
    OnMidiMsg (wake CC) ─┐             ▼
    OnIdle ──────────────┴─► _run_bridge_tick (re-entrancy guarded)
                               read command → dispatch "group.name" to h_group_name(params)
                               → write mcp_response.json → refresh heartbeat
                               → step pending automation recordings
 ```
+
+### While FL is loading
+
+On Windows, bridge commands run on FL's MIDI input thread while the UI thread loads
+a project or a plugin. Reading a channel or a plugin in that moment can hit an object
+that isn't complete and crash FL. `general.safeToEdit()` is 0 for exactly that time,
+and while a modal dialog is open, so the bridge then leaves every command unread
+except `meta.ping`, `meta.info` and `project.loadStatus`. The client's next wakes run
+it as soon as FL is ready.
+
+Meanwhile the heartbeat carries `busy` and the `waiting_id` of the command. The client
+uses them to say that the command did *not* run, and why: at once when a dialog is
+open, else at its timeout. `project.loadStatus` returns only numbers and flags, so
+`fl_handoff.py` can follow a load with it.
 
 The split `fl_state_lock` keeps mutable FL Studio state (bridge IPC, Piano Roll
 queue files, and window focus) strictly serialized while allowing heavy offline
@@ -211,8 +226,8 @@ and 80-byte playlist rows.
 - `tools/_toolsets.py` & `tools/_compact.py` — `FLMCP_TOOLSETS` /
   `FLMCP_DISABLE_TOOLS` selection. Default `compact` mode exposes **15 tools**
   (4 discovery tools `fl_ping`, `fl_list_toolsets`, `fl_search_tools`,
-  `fl_enable_toolsets` + 11 domain routers covering all **291 capabilities**).
-  Flat presets (`core` 56, `lean` 64, `mix` 85, `all` 291) or individual groups
+  `fl_enable_toolsets` + 11 domain routers covering all **292 capabilities**).
+  Flat presets (`core` 56, `lean` 65, `mix` 85, `all` 292) or individual groups
   can be chosen at startup or loaded dynamically via `fl_enable_toolsets`
   (`tools/list_changed`).
 - `prompts.py` — **15 guided prompts** (`make_beat`, `write_chord_progression`,
@@ -320,6 +335,58 @@ and mostly with FL closed.
   Merges `session_console.latest_telemetry()` (also exposed as JSON via `fl://telemetry`).
 - **Durable Server State & Filesystem Sandbox** (`state_store.py`, `path_guard.py`, `action_journal.py`) — persists pending FLP transactions, variation takes, background job history (marking interrupted jobs after a restart), and the Action Journal under `~/.flmcp/state/` (`FLMCP_STATE_DIR` / `FLMCP_PERSIST_STATE`); `path_guard` blocks sensitive OS/credential directories by default and enforces opt-in `FLMCP_ALLOWED_DIRS` workspace boundaries across all file-touching tools.
 - **Semantic Plugin Ontology & Character-Aware Factory Presets** (`plugin_semantics.py`, `factory_patches.py`) — maps 35 canonical sound-design controls and 12 musical macros across 33+ FL stock and top 3rd-party VST profiles (filtering wrapper `MIDI CC #` noise, exposed via `plugin_semantic_map` and `plugin_shape_sound`), and ranks FL Studio's installed factory `.fst` generator presets by musical character/role (`Sytrus`, `FLEX`, `3x Osc`, `FPC`, etc.) so `flp_build` and `midi_to_flp` graft real playable `ev 213` states out of the box (with explicit silence warnings when no `.fst` is available on disk).
+- **Extensions** (`EXTENSIONS` in `tools/_toolsets.py`) — a tool group for one kind of
+  user, off in every preset (`all` included) until `FLMCP_TOOLSETS` or `fl_enable_toolsets`
+  names it. While it is off, its tools are missing from the listing, the search index and the
+  routers; a search that matches it only gets a hint that it exists. The module's `GUIDE` is
+  shown when it is turned on. An extension must not import heavy packages, open a port or
+  start a thread before one of its tools runs (`tests/test_extensions.py`).
+- **Drum & bass track builder** (extension `dnb`: `dnb/` package, `tools/dnb.py`) — everything
+  revolves around one JSON track spec: `dnb_idea`/`dnb_analyze` → spec →
+  `dnb_preview` → changes → `dnb_build` → `.flp` → `dnb_compare` → `dnb_release`. `spec.py` checks
+  it and expands it into hits per bar (pure Python); `compose.py` writes original
+  specs from a style and a seed (a drop is drums, a sub riff and one bass that answers it),
+  with chords and riffs over them from `theory.py` and the sounds that play them from
+  `band.py`; `library.py` finds the samples and
+  multisampled instruments FL Studio installs (`factory:` names, never copied into the
+  repository) and `samples.py` plays, pitches, stretches and chops them; `voices.py`, `formants.py` and `dsp.py`
+  synthesize the sounds (growls are a harmonic source through moving vowel
+  formants, so `say` and `like` can shape them); `kit.py` renders them to WAV and
+  reuses the unchanged ones (`kit.json` holds their fingerprints); `project.py`
+  maps the song onto Sampler channels, patterns, automation clips, mixer buses and
+  native effects through `flp_builder`; `mixdown.py` computes the same mix without FL
+  (measured within about 0.5 dB per band of FL's render) and `preview.py` measures it
+  section by section, including how far the mids fall between the hits (`analysis.beat_gaps`:
+  16-25 dB in the released drop it was tuned on, 10-14 dB in ones that sounded crowded); `reference.py` transcribes a finished
+  track (from separated stems it makes one `like` growl per kind of eighth note);
+  `compare.py` measures two renders against each other and turns the
+  differences into spec changes; `release.py` renders the project (through FL when it can) and
+  `master.py` brings it to the level and true peak of each release file. numpy and scipy are imported only when a sound is
+  rendered or audio is read.
+- **Jam** (extension `dnb`: `dnb/jam.py`, `dnb/jam_server.py`, `dnb/ui/`, `tools/dnb_jam.py`) —
+  the user's page and the agent's tools edit one track through files in the track's folder:
+  the spec, its versions, takes, songs, offers and notes. `Jam` is the only writer, `rev`
+  counts the changes, and both sides wait on it, so the server, `flmcp jam` and several agents
+  can share a session. `listen.py` hears pitch and hits, `fit.py` finds the tempo, bar line and
+  scale and puts them on 16ths, `take.py` combines the two, `song.py` reads a finished song
+  (tempo, bars, key, chords, tune, the parts that come back), `theme.py` turns any of these into the
+  `theme` that `compose.py` writes from, and `edit.py` limits a rewrite to chosen
+  sections and layers. `song.py` counts with `beats.py` (Beat This! small) and names chords with
+  `chords.py` (BTC), both re-implemented in numpy; `models.py` downloads their weights once, checks
+  the SHA-256 and unpickles only tensors. The user's corrections (`right` in a song's entry) go into the
+  reading and are not patched onto its result. `vocals.py` finds the sung lines, hook, shout and chops
+  of a voice, `singing.py` pins them to the grid and shifts them (WSOLA in numpy), and `unmix.py` runs
+  `audio-separator` as a separate program, in a short temporary folder because its file names outgrow
+  Windows paths. `hunt.py` offers sounds in rounds along the axes of `tones.py`,
+  `taste.py` keeps what was picked in `taste.json` next to the tracks, and `beside.py` lines a
+  reference up with the track. Long work runs in `Jam._job`, one job per thing, and the page polls it. The page is plain HTML, CSS and JavaScript without a build step. Its
+  server listens on 127.0.0.1, checks the `Host` and `Origin` headers and hands the page a
+  token that every other request must carry; it starts with `flmcp jam` or the first `dnb_jam` call.
+- **Native effect states in real units** (`fx_states.py`) — encodes and decodes
+  the `ev 213` state of eleven stock effects (EQ 2, Limiter, Soft Clipper,
+  Compressor, Reeverb 2, Delay 3 and others), so `mixer_chains` can describe a
+  chain as `[{plugin, params}]` instead of grafting a preset. The field positions
+  and value laws were measured on FL 26.2.3.
 - **Live ↔ Offline Project Sync & Musical Ears 2.0** (`project_sync.py`, `musical_critique.py`) — tracks live FL vs disk `.flp` fingerprints (`in_sync` / `disk_ahead` / `fl_dirty` / `fl_closed` / `different_project`) with `project_sync_status`, `project_sync_handoff`, and a live Sync Banner in Session Console 4.0; analyzes sub-band `20–120 Hz` mono phase cancellation, onset groove pocket & swing, chroma tonal clashes, and bar-level arrangement dynamics via `mixer_critique_mix` and `audio_musical_critique`.
 - **FLBench, Agent Trajectory Evals & Bridge AST Audit** (`flbench/` package, `agent_eval.py`) — offline deterministic self-test & benchmark
   suite (**100/100** tasks across 20 categories, runnable via `fl_run_benchmark`

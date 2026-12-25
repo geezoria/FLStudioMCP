@@ -1,6 +1,6 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 291-tool catalog into 11 domain router tools plus the 4 core
+Collapses the full 292-tool catalog into 11 domain router tools plus the 4 core
 discovery tools (15 tools total, ~7k tokens instead of ~115k — >93% smaller), while preserving
 strict Pydantic argument validation, canonical parameter aliasing, self-healing error messages,
 JSON Schema `enum` discovery, accurate MCP annotations, `ToolError` reporting, rich MCP media
@@ -331,7 +331,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_channels",
         title="Control Channels and Step Sequencer",
         purpose=(
-            "Channel Rack instruments, volume/pan/pitch/swing, mute/solo, mixer routing, "
+            "Loading Channel Rack instruments, volume/pan/pitch/swing, mute/solo, mixer routing, "
             "note audition, step-sequencer grids, per-step params, and Loop Starter rerolls."
         ),
         when_to_use=(

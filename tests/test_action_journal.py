@@ -141,7 +141,7 @@ def test_journal_middleware_records_live_mcp_writes_only(monkeypatch):
 
 
 def test_journal_tool_lists_match_catalog_and_patch_morph_list_is_noop(monkeypatch):
-    monkeypatch.setenv("FLMCP_TOOLSETS", "all,unsupported")
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all,unsupported,dnb")
     monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
     catalog_names = {t.name for t in run(build_app().list_tools)}
     unknown = (action_journal._MANUAL_TOOLS | action_journal._NON_JOURNALED_TOOLS) - catalog_names
@@ -538,3 +538,61 @@ def test_journal_clear_persists_cleared_at_and_blocks_stale_peer_resurrection(tm
 
     reloaded = ActionJournal(persist_path=jpath)
     assert [e["args"]["name"] for e in reloaded.history()["entries"]] == ["Fresh"]
+
+
+class _UndoClient:
+    """FL's undo history: `project.undo` steps back until `depth` runs out."""
+
+    def __init__(self, depth):
+        self.depth = depth
+        self.undone = 0
+
+    def call(self, action, **_params):
+        if action == "project.undoHistory":
+            return {"count": 9, "position": self.undone, "last": "Edit"}
+        assert action == "project.undo"
+        before = {"count": 9, "position": self.undone, "last": "Edit"}
+        self.undone = min(self.depth, self.undone + 1)
+        return {"ok": True, "history_before": before}
+
+
+def _loaded_instrument(journal, undo_steps=3):
+    return journal.record("channel_load_instrument", {"plugin": "Sytrus", "name": "Pad", "mixer_track": 4},
+                          result={"ok": True, "index": 2, "undo_steps": undo_steps})
+
+
+def test_rollback_undoes_every_step_of_one_call(monkeypatch):
+    client = _UndoClient(depth=9)
+    monkeypatch.setattr(action_journal, "get_client", lambda: client)
+    j = ActionJournal()
+    entry = _loaded_instrument(j)
+    assert entry.strategy == "fl_undo" and entry.as_dict()["undo_steps"] == 3
+    assert j.rollback(steps=1, dry_run=True, allow_global_undo=True)["plan"][0]["undo_steps"] == 3
+    out = j.rollback(steps=1, dry_run=False, allow_global_undo=True)
+    assert out["ok"] is True and client.undone == 3
+    assert action_journal.JournalEntry.from_json(entry.to_json()).undo_steps == 3
+
+
+@pytest.mark.parametrize("reported", [None, 0, -2, 11, True, "3", 2.0])
+def test_implausible_undo_steps_count_as_one(reported):
+    entry = _loaded_instrument(ActionJournal(), undo_steps=reported)
+    assert entry.undo_steps == 1 and "undo_steps" not in entry.as_dict()
+
+
+def test_rollback_fails_when_the_undo_history_does_not_move(monkeypatch):
+    from fl_studio_mcp import undo_history
+
+    monkeypatch.setattr(undo_history, "_CONFIRM_SEC", 0.0)
+    client = _UndoClient(depth=0)
+    monkeypatch.setattr(action_journal, "get_client", lambda: client)
+    j = ActionJournal()
+    _loaded_instrument(j, undo_steps=1)
+    out = j.rollback(steps=1, dry_run=False, allow_global_undo=True)
+    assert out["ok"] is False and "did not move" in json.dumps(out)
+
+    # Stopping halfway says so: another rollback would undo older edits as well.
+    client = _UndoClient(depth=2)
+    j = ActionJournal()
+    _loaded_instrument(j)
+    out = j.rollback(steps=1, dry_run=False, allow_global_undo=True)
+    assert out["ok"] is False and "FL undid 2 of 3 steps" in json.dumps(out)

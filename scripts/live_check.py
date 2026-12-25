@@ -35,7 +35,7 @@ from mcp.client import Client
 
 from fl_studio_mcp.server import build_app
 
-SKIP_PREFIXES = ("voice_", "audio_", "song_")  # need a microphone or audio files
+SKIP_PREFIXES = ("voice_", "audio_", "song_", "dnb_")  # need a microphone or audio files
 SKIP_READS = {
     "piano_roll_read",  # needs a channel; checked in piano_roll()
     "mixer_peak_watch",  # plays for 8 s by default; checked with 1 s in reads()
@@ -329,9 +329,27 @@ async def writes(c: Check, seen: dict[str, dict]) -> None:
     await c.expect("project_save_undo", name="fLMCP live check")
     await c.expect("project_undo")
     await c.expect("project_redo")
+    await instrument(c)
     await c.expect("ui_hint", message="fLMCP live check")
     await c.expect("ui_show_window", name="mixer")
     await plugins(c, seen)
+
+
+async def instrument(c: Check) -> None:
+    if sys.platform != "win32":
+        c.record("channel_load_instrument", True, "skipped: Windows only", "N/A")
+        return
+    before = (await c.call("channel_all")).get("channels", [])
+    loaded = await c.expect("channel_load_instrument", lambda d: d.get("index") == len(before)
+                            and d.get("name") == "fLMCP check" and not d.get("warnings"),
+                            plugin="3x Osc", name="fLMCP check")
+    if loaded.get("ok") is not True:
+        return
+    for _ in range(loaded["undo_steps"]):
+        await c.expect("project_undo", lambda d: d.get("history_moved") is True, label="project_undo (instrument)")
+    after = (await c.call("channel_all")).get("channels", [])
+    c.record("channel_load_instrument (removed again)",
+             [ch.get("name") for ch in after] == [ch.get("name") for ch in before])
 
 
 async def plugins(c: Check, seen: dict[str, dict]) -> None:

@@ -356,17 +356,39 @@ def _inspect(data):
     return result
 
 
+def _read(file: Path) -> bytes:
+    if not file.is_file():
+        raise ValueError("Expected a regular .flp file")
+    with file.open("rb") as stream:
+        if file.stat().st_size > _MAX_BYTES:
+            raise ValueError("FLP exceeds the 256 MiB inspection limit")
+        data = stream.read(_MAX_BYTES + 1)
+    if len(data) > _MAX_BYTES:
+        raise ValueError("FLP exceeds the 256 MiB inspection limit")
+    return data
+
+
+def song_title(path: str | Path) -> str | None:
+    """The song title from FL's Project info, or None. Reads no further than that event.
+
+    Raises ValueError or OSError when the file can't be read as a project.
+    """
+    data = _read(Path(path))
+    if data[:4] != b"FLhd" or data[14:18] != b"FLdt":
+        raise ValueError("Unsupported FLP header or missing FLdt chunk")
+    unicode = False
+    for key, raw in _events(memoryview(data)[22:]):
+        if key == 199:
+            version = tuple(int(v) for v in re.findall(r"\d+", _string(raw, False))[:3])
+            unicode = version >= (11, 5)
+        elif key == 194:
+            return _string(raw, unicode) or None
+    return None
+
+
 def inspect_flp(path: str | Path) -> dict:
     file = Path(path).expanduser()
     try:
-        if not file.is_file():
-            raise ValueError("Expected a regular .flp file")
-        with file.open("rb") as stream:
-            if file.stat().st_size > _MAX_BYTES:
-                raise ValueError("FLP exceeds the 256 MiB inspection limit")
-            data = stream.read(_MAX_BYTES + 1)
-        if len(data) > _MAX_BYTES:
-            raise ValueError("FLP exceeds the 256 MiB inspection limit")
-        return {**_inspect(data), "path": str(file)}
+        return {**_inspect(_read(file)), "path": str(file)}
     except (ValueError, OSError, struct.error) as exc:
         return {"ok": False, "path": str(file), "error": str(exc)}

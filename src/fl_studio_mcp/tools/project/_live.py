@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal, Optional
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
+from ...undo_history import step_undo_history
 from ._helpers import _mod, _pkg
 
 # FL's CLI renders one project at a time: two headless FL processes racing for the
@@ -117,7 +118,8 @@ def register(tools: Any) -> None:
         """Request opening an existing `.flp` file (unsupported by FL's public live scripting API).
 
         Hidden from default toolsets (`unsupported` preset only); returns a limitation note
-        instructing the user to open the project via File > Open in FL Studio.
+        instructing the user to open the project via File > Open in FL Studio. Use
+        `project_sync_handoff(mode='reload_after_edit')` to open a saved project.
         """
         pkg = _pkg()
         pkg.path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
@@ -174,17 +176,19 @@ def register(tools: Any) -> None:
         Use to revert a recent tempo, volume, piano-roll, or pattern edit; use
         `project_redo` to re-apply an undone step, `project_undo_history` to inspect stack
         depth, or `mix_checkpoint_restore` to roll back a multi-step mixing session cleanly.
+        `history_moved=False` means FL undid nothing: usually because nothing is left, or
+        because a plugin was still opening right after a redo (then call it again).
         """
-        return _pkg().get_client().call("project.undo")
+        return step_undo_history(_pkg().get_client(), "project.undo")
 
     @tools.write("Redo Project Edit", destructive=True)
     def project_redo() -> dict[str, Any]:
         """Step forward one entry on FL Studio's project undo stack to re-apply an undone edit.
 
         Pair with `project_undo` and `project_undo_history`. Has no effect when already at
-        the top of the undo history.
+        the top of the undo history (`history_moved=False`).
         """
-        return _pkg().get_client().call("project.redo")
+        return step_undo_history(_pkg().get_client(), "project.redo")
 
     @tools.read("Read Project Undo History")
     def project_undo_history() -> dict[str, Any]:

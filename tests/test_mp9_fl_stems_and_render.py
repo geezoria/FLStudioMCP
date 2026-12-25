@@ -647,6 +647,7 @@ def test_fl_render_project_folder_and_macos_substring_switch(
     flp_name: str,
     expect_bare_r: bool,
     expected_staged: str,
+    run_fl_with: Any,
 ) -> None:
     proj_dir = tmp_path / parent_name
     proj_dir.mkdir(parents=True, exist_ok=True)
@@ -670,7 +671,7 @@ def test_fl_render_project_folder_and_macos_substring_switch(
             (staging / expected_staged).write_bytes(_valid_wav_bytes())
             return subprocess.CompletedProcess(args, 0)
 
-        monkeypatch.setattr(fl_render.subprocess, "run", _fake_run)
+        run_fl_with(_fake_run)
     else:
         class _FakeDarwinProc:
             def __init__(self, args: list[str], **_opts: Any) -> None:

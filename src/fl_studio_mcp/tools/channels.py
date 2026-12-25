@@ -24,6 +24,93 @@ def register(tools: ToolRegistrar) -> None:
         """
         return get_client().call("channels.rerollLoopStarter", index=index, target=target)
 
+    @tools.write("Load Instrument into Channel Rack")
+    def channel_load_instrument(
+        plugin: Annotated[
+            str,
+            Field(description="Instrument name from FL's Plugin database (discover via `plugin_search(kind='generator')`, e.g. 'FLEX', '3x Osc', 'BooBass', or a scanned VST), or an absolute path to an instrument `.fst`."),
+        ],
+        preset: Annotated[
+            str | None,
+            Field(description="Optional factory or user `.fst` preset name (discover via `plugin_search_presets(kind='generator')`) or full `.fst` path to load instead of the plugin's default sound."),
+        ] = None,
+        name: Annotated[
+            str | None,
+            Field(min_length=1, max_length=128, description="Optional name for the new channel; omit/None to keep the one FL gives it."),
+        ] = None,
+        mixer_track: Annotated[
+            int | None,
+            Field(ge=0, description="Optional Mixer track to route the new channel to (0 = Master, 1..N = insert tracks); omit/None to leave it on Master."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Load an instrument plugin or preset as a new Channel Rack channel of the open project (Windows only).
+
+        Use to add a sound that isn't in the project yet, then write notes for the returned
+        `index` with `piano_roll_add_notes` or `channel_set_step_sequence`; use
+        `mixer_load_effect` for effects. FL needs 1-10 s to load it and opens the plugin
+        window. On macOS, on an open FL dialog, or while recording it returns `ok=False`
+        with a `hint`. If it reports `load_not_confirmed`, check `channel_all` before
+        retrying, because the channel can still appear. Returns the new 0-based global
+        `index` and `undo_steps`: how many `project_undo` calls remove it again.
+        """
+        from .. import fl_handoff
+        from ..plugin_database import instrument_file
+        from .mixer._helpers import _guard_preset_arg_if_path_like, _guard_resolved_preset_path
+
+        if not fl_handoff.is_supported():
+            return {
+                "ok": False,
+                "error": "unsupported_platform",
+                "hint": "Loading an instrument into the open project only works on Windows. Ask the user to add "
+                        "it in FL Studio (Add > More plugins), or build a new project with `flp_transaction`.",
+            }
+        plugin = _guard_preset_arg_if_path_like(plugin, purpose="instrument plugin") or ""
+        preset = _guard_preset_arg_if_path_like(preset, purpose="instrument preset")
+        found = instrument_file(plugin, preset)
+        _guard_resolved_preset_path(found.path, purpose="instrument preset")
+        client = get_client()
+        if mixer_track is not None:
+            client.call("mixer.trackInfo", track=mixer_track)  # raises for a track that doesn't exist
+
+        try:
+            result = fl_handoff.load_instrument(found.path, client)
+        except fl_handoff.HandoffError as exc:
+            return exc.as_dict()
+        index = result["index"]
+        result["plugin"] = found.plugin
+        if preset:
+            result["preset"] = found.name
+        # The instrument is in the project now, so a failure below is a warning, not a failed call.
+        warnings: list[str] = []
+        undo_steps = 1
+
+        def adjust(action: str, **params: Any) -> bool:
+            try:
+                client.call(action, index=index, **params)
+            except Exception as exc:  # noqa: BLE001 - reported to the caller as a warning
+                warnings.append(f"{action} failed: {exc}")
+                return False
+            return True
+
+        if name and name != result["name"] and adjust("channels.setName", name=name):
+            result["name"] = name
+            undo_steps += 1
+        result["mixer_track"] = 0
+        if mixer_track and adjust("channels.routeToMixer", mixer_track=mixer_track):
+            result["mixer_track"] = mixer_track
+            undo_steps += 1
+        adjust("channels.select")
+        if result.get("still_loading"):
+            warnings.append("FL Studio was still loading the plugin, so the channel's name can still change. "
+                            "Check channel_all.")
+        if result.get("open_dialogs"):
+            warnings.append(f"FL Studio is showing a dialog: {', '.join(result['open_dialogs'])}. "
+                            "It blocks further edits until the user answers it.")
+        result["undo_steps"] = undo_steps
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
     @tools.read("Count Channels")
     def channel_count(
         global_count: Annotated[

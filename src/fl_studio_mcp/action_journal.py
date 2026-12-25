@@ -35,12 +35,14 @@ from typing import Any
 
 from . import mix_session, state_store
 from .bridge_client import get_client
+from .undo_history import step_undo_history
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MAX_ENTRIES = 200
 DEFAULT_JOURNAL_TTL_SEC = 7 * 24 * 60 * 60
 MAX_ERROR_CHARS = 180
+_MAX_UNDO_STEPS = 10
 JOURNAL_PATH_ENV = "FLMCP_JOURNAL_PATH"
 JOURNAL_FILE_VERSION = 1
 _STRATEGIES = frozenset({"checkpoint", "inverse", "fl_undo", "manual", "noop"})
@@ -68,6 +70,9 @@ _NON_JOURNALED_TOOLS = frozenset({
     "project_undo",
     "project_redo",
     "project_save_undo",
+    # A jam keeps every version of its track itself.
+    "dnb_jam",
+    "dnb_jam_change",
 })
 
 _MANUAL_TOOLS = frozenset({
@@ -94,6 +99,12 @@ _MANUAL_TOOLS = frozenset({
     "audio_separate_stems",
     "audio_remix_to_flp",
     "audio_synthesize_oneshot",
+    "dnb_build",
+    "dnb_preview",
+    "dnb_analyze",
+    "dnb_release",
+    "dnb_sound",
+    "dnb_listen",
     "plugin_patch_mine_index",
     "voice_record_and_transcribe",
     "voice_open_gui",
@@ -186,6 +197,7 @@ class JournalEntry:
     uid: str = field(default_factory=lambda: uuid.uuid4().hex)
     rollback_in_progress: bool = False
     rollback_claim: str | None = None
+    undo_steps: int = 1  # how many FL undo steps the call made ("fl_undo" only)
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -210,6 +222,8 @@ class JournalEntry:
             out["from_prior_session"] = True
         if self.rollback_in_progress:
             out["rollback_in_progress"] = True
+        if self.undo_steps > 1:
+            out["undo_steps"] = self.undo_steps
         return out
 
     def to_json(self) -> dict[str, Any]:
@@ -276,6 +290,7 @@ class JournalEntry:
             uid=uid,
             rollback_in_progress=rb_in_progress,
             rollback_claim=rb_claim,
+            undo_steps=_undo_steps(data.get("undo_steps")),
         )
 
 
@@ -302,6 +317,36 @@ def _summarize_args(args: dict[str, Any]) -> dict[str, Any]:
         else:
             compact[key] = value
     return compact
+
+
+def _undo_steps(value: Any) -> int:
+    """A tool's reported `undo_steps`, or 1 when it is missing or implausible."""
+    return value if type(value) is int and 1 <= value <= _MAX_UNDO_STEPS else 1
+
+
+def _undo_in_fl(client: Any, steps: int) -> Any:
+    """Step FL's undo stack back `steps` times and return the last reply."""
+    outcome: Any = None
+    for done in range(steps):
+        problem = None
+        try:
+            outcome = step_undo_history(client, "project.undo")
+            if isinstance(outcome, dict) and outcome.get("ok") is False:
+                problem = outcome.get("error") or "ok=False"
+            elif isinstance(outcome, dict) and outcome.get("history_moved") is False:
+                problem = "FL's undo history did not move"
+                outcome = {**outcome, "ok": False, "error": problem}
+        except Exception as exc:
+            if not done:
+                raise
+            problem = exc
+        if problem is not None:
+            if not done:
+                return outcome
+            # Repeating the rollback would undo older edits too, so say how far it got.
+            raise RuntimeError(f"FL undid {done} of {steps} steps, then failed ({problem}). "
+                               "Undo the rest in FL; don't repeat this rollback.")
+    return outcome
 
 
 def _extract_strategy(
@@ -1172,6 +1217,8 @@ class ActionJournal:
                 inverse=inverse,
                 error=effective_err,
                 note=note,
+                undo_steps=_undo_steps(result.get("undo_steps")) if (
+                    strategy == "fl_undo" and isinstance(result, dict)) else 1,
             )
             self._merge_and_save_locked(new_entry=entry)
             return entry
@@ -1337,6 +1384,8 @@ class ActionJournal:
                 "strategy": entry.strategy,
                 "actionable": actionable,
             }
+            if entry.undo_steps > 1:
+                step_info["undo_steps"] = entry.undo_steps
             if entry.from_prior_session:
                 step_info["from_prior_session"] = True
             if entry.checkpoint:
@@ -1424,7 +1473,7 @@ class ActionJournal:
                     step_ok = not (isinstance(outcome, dict) and outcome.get("ok") is False)
                 elif entry.strategy == "fl_undo" and global_undo_ok:
                     client = client or get_client()
-                    outcome = client.call("project.undo")
+                    outcome = _undo_in_fl(client, entry.undo_steps)
                     step_ok = not (isinstance(outcome, dict) and outcome.get("ok") is False)
                 else:
                     raise RuntimeError(f"Entry {entry.id} has no usable {entry.strategy} data")

@@ -40,7 +40,7 @@ def register(tools: Any) -> None:
     def project_sync_handoff(
         mode: Annotated[
             Literal["status", "save_and_prepare", "reload_after_edit", "mark_reloaded"],
-            Field(description="Sync handoff mode: `'status'` (read current live vs disk sync state), `'save_and_prepare'` (trigger FL Studio save, wait for disk flush, and record baseline), `'reload_after_edit'` (reopen on macOS/closed FL, or return Windows File > Recent files instructions without spawning a duplicate FL instance), or `'mark_reloaded'` (confirm manual reload and clear `disk_ahead`)."),
+            Field(description="Sync handoff mode: `'status'` (read current live vs disk sync state), `'save_and_prepare'` (trigger FL Studio save, wait for disk flush, and record baseline), `'reload_after_edit'` (reopen the project in FL Studio, or return manual `File > Recent files` steps when FL can't take it, e.g. because it has unsaved changes), or `'mark_reloaded'` (confirm manual reload and clear `disk_ahead`)."),
         ] = "status",
         project_path: Annotated[
             str | None,
@@ -52,16 +52,17 @@ def register(tools: Any) -> None:
         ] = 5.0,
         allow_restart: Annotated[
             bool,
-            Field(description="Windows opt-in for `mode='reload_after_edit'`: when True and a single FL Studio instance is open on the target project with bridge-verified zero unsaved edits and no open dialogs (`TMsgForm` or `#32770`), gracefully closes FL Studio (`WM_CLOSE`) and relaunches its exact executable on the updated `.flp` (waiting for confirmation before clearing `disk_ahead`). False (default) never closes FL Studio and returns manual `File > Recent files` instructions."),
+            Field(description="Windows opt-in for `mode='reload_after_edit'`: when True and a single FL Studio instance is open on the target project with bridge-verified zero unsaved edits and no open dialogs (`TMsgForm` or `#32770`), gracefully closes FL Studio (`WM_CLOSE`) and relaunches its exact executable on the updated `.flp` (waiting for confirmation before clearing `disk_ahead`). False (default) never closes FL Studio: it opens the project in the running FL. Try that first."),
         ] = False,
     ) -> dict[str, Any]:
-        """Coordinate clean Live FL Studio <-> Offline `.flp` handoffs without losing unsaved edits or spawning duplicate FL Studio instances.
+        """Coordinate clean Live FL Studio <-> Offline `.flp` handoffs without losing unsaved edits.
 
         Use `mode='save_and_prepare'` before offline `fl_flp` edits so FL flushes its current
         state and records a baseline hash; use `mode='reload_after_edit'` after offline commits
-        or builds (auto-reopens on macOS or when FL is closed, and gives Windows `File > Recent
-        files` steps when FL is running); use `mode='mark_reloaded'` once the user has reopened
-        the file in FL Studio to clear `disk_ahead` and refresh the Session Console banner.
+        or builds: it reopens the project in FL Studio, which replaces the project that is open
+        there. With unsaved changes in FL it changes nothing on Windows and returns manual
+        steps (`manual_reload_required`); use `mode='mark_reloaded'` once the user has reopened
+        the file to clear `disk_ahead` and refresh the Session Console banner.
         """
         norm_mode = str(mode or "").strip().lower()
         if norm_mode not in _SYNC_HANDOFF_MODES:
@@ -86,7 +87,7 @@ def register(tools: Any) -> None:
             try:
                 client = _pkg().get_client()
                 if callable(getattr(client, "is_connected", None)) and client.is_connected():
-                    changed_resp = client.call("project.changed")
+                    changed_resp = client.call("project.changedFlag")
                     if isinstance(changed_resp, dict) and isinstance(changed_resp.get("changed"), bool):
                         has_unsaved = changed_resp["changed"]
             except Exception:  # noqa: BLE001 - best-effort live dirty probe

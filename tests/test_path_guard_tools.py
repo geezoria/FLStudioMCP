@@ -18,6 +18,7 @@ from fl_studio_mcp import (
     action_journal,
     audio_synth,
     drum_transcribe,
+    fl_handoff,
     fl_render,
     flp_builder,
     flp_parser,
@@ -40,6 +41,7 @@ from fl_studio_mcp import (
     vocal_engine,
 )
 from fl_studio_mcp.tools import audio as audio_tools
+from fl_studio_mcp.tools import channels as channel_tools
 from fl_studio_mcp.tools import generators as generator_tools
 from fl_studio_mcp.tools import mixer as mixer_tools
 from fl_studio_mcp.tools import piano_roll as pr_tools
@@ -79,8 +81,10 @@ def _clean_sandbox_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def all_tools() -> dict[str, Any]:
+def all_tools(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    monkeypatch.setattr(fl_handoff, "is_supported", lambda: True)  # guard paths on every platform
     reg = _Registrar()
+    channel_tools.register(reg)
     project_tools.register(reg)
     audio_tools.register(reg)
     plugin_tools.register(reg)
@@ -649,6 +653,8 @@ def test_mixer_and_generator_tools_block_sensitive_and_nul_paths_before_disk(
             lambda b=bad: all_tools["mixer_fit_eq2_master"](audio_path=safe_wav, target=b),
             lambda b=bad: all_tools["mixer_load_effect"](track=1, plugin=b),
             lambda b=bad: all_tools["mixer_load_effect"](track=1, plugin="Fruity Reeverb 2", preset=b),
+            lambda b=bad: all_tools["channel_load_instrument"](plugin=b),
+            lambda b=bad: all_tools["channel_load_instrument"](plugin="Sytrus", preset=b),
             lambda b=bad: all_tools["mixer_setup_send"](source_tracks=[1], effect=b),
             lambda b=bad: all_tools["mixer_setup_send"](source_tracks=[1], effect="reverb_return", preset=b),
             lambda b=bad: all_tools["mixer_vocal_chain"](track=1, audio_path=b),
@@ -832,6 +838,13 @@ def test_allowed_dirs_enforced_across_mixer_and_generator_tools(
     ):
         with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
             bad_fx_call()
+    for bad_instrument_call in (
+        lambda: all_tools["channel_load_instrument"](plugin=str(out_fst)),
+        lambda: all_tools["channel_load_instrument"](plugin="Sytrus", preset=str(out_fst)),
+        lambda: all_tools["channel_load_instrument"](plugin=str(allowed / ".." / "outside" / "evil.fst")),
+    ):
+        with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+            bad_instrument_call()
 
     monkeypatch.setattr(mixer_tools.mix_session, "save", lambda *a, **k: None)
     assert all_tools["mixer_setup_send"](source_tracks=[1], effect="reverb_return", dry_run=True)["ok"] is True

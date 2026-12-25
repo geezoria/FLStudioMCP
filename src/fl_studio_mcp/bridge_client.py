@@ -42,6 +42,8 @@ WAKE_RETRY_INTERVAL = 0.10
 AUTOMATION_WAKE_INTERVAL = 0.02
 AUTOMATION_START_GRACE = 1.0  # arming settle time plus one heartbeat interval
 IDLE_OBSERVATION_WINDOW = 1.25
+# A dialog that stays open this long is not one FL closes by itself.
+DIALOG_GRACE_SEC = 1.0
 UNAVAILABLE = (
     "bridge unavailable: FL Studio not running or fLMCP Bridge script not enabled"
     " — see fl_ping / docs"
@@ -163,16 +165,19 @@ def _read_object(path: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _dialog_names() -> str:
+    from .fl_windows import open_dialogs
+
+    return ", ".join(f"'{title}'" for title in open_dialogs())
+
+
 def _explain(error: str) -> str:
     """Add the likely cause to FL's terse "Operation unsafe at current time"."""
     if "unsafe" not in error.lower():
         return error
-    from .fl_windows import open_dialogs
-
-    dialogs = open_dialogs()
+    dialogs = _dialog_names()
     if dialogs:
-        names = ", ".join(f"'{title}'" for title in dialogs)
-        return f"{error} (FL is showing a dialog: {names}. Answer or close it in FL, then retry.)"
+        return f"{error} (FL is showing a dialog: {dialogs}. Answer or close it in FL, then retry.)"
     return f"{error} (FL is busy, e.g. a dialog is open or a plugin is loading. Retry shortly.)"
 
 
@@ -474,6 +479,8 @@ class BridgeClient:
         start = time.monotonic()
         next_wake = 0.0
         next_health_check = start + 0.25
+        waiting = False  # the bridge holds the command back while FL is busy
+        dialog_since: float | None = None
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_wake:
@@ -485,7 +492,7 @@ class BridgeClient:
                 return response
             if now >= next_health_check:
                 # Never enforce HEARTBEAT_MAX_AGE while an already-dispatched synchronous
-                # command is executing on FL's UI thread (it blocks heartbeats while running).
+                # command is executing in FL (it blocks heartbeats while running).
                 # Only abort early on an explicit clean shutdown (ts == 0) or FL process exit.
                 hb = _read_object(self.heartbeat_file)
                 hb_ts = hb.get("ts")
@@ -512,8 +519,18 @@ class BridgeClient:
                         else f"FL Studio process (PID {pid_to_check}) exited"
                     )
                     raise RPCError(action, f"{UNAVAILABLE}: {reason}; execution status unknown")
+                waiting = hb.get("waiting_id") == request_id
+                dialogs = _dialog_names() if waiting else ""
+                dialog_since = (dialog_since or now) if dialogs else None
+                if dialog_since is not None and now - dialog_since >= DIALOG_GRACE_SEC:
+                    raise RPCError(
+                        action, f"not run, because FL is showing a dialog: {dialogs}. "
+                                "Answer or close it in FL, then retry.")
                 next_health_check = now + 0.25
             _sleep_until(deadline, _adaptive_poll_interval(now - start))
+        if waiting:
+            raise RPCError(action, f"not run, because FL was busy for {self.timeout:g}s "
+                                   "(loading a project or a plugin). Retry shortly.")
         raise RPCError(action, f"no response within {self.timeout:g}s; execution status unknown")
 
     def _start_async_wake_pump(self, results: list[Any], idle_calls: int) -> None:

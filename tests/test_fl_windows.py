@@ -722,10 +722,17 @@ def test_reload_project_guidance_platforms_and_mru_status(tmp_path, monkeypatch)
     assert mac["method"] == "open_apple_event" and mac["filename"] == "MyTrack.flp"
     assert mac["mru"]["in_mru"] is True and mac["mru"]["position"] == 1 and mac["currently_open"] is True
 
-    # Windows with FL running and project in MRU position #2.
+    # Windows with one FL running: it takes the project itself.
     monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [other, flp])
     monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Other.flp - FL Studio 2026")
+    direct = fl_windows.reload_project_guidance(flp)
+    assert direct["can_trigger_directly"] is True and direct["requires_manual_recent_files"] is False
+    assert direct["method"] == "hand_to_running_fl"
+    assert "unsaved changes" in direct["guidance"] and "File > Recent files (item #2" in direct["guidance"]
+
+    # Windows with two FLs running: the user picks the right one. Project in MRU position #2.
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 2)
     win_mru = fl_windows.reload_project_guidance(flp)
     assert win_mru["can_trigger_directly"] is False and win_mru["requires_manual_recent_files"] is True
     assert win_mru["method"] == "manual_recent_files"
@@ -733,7 +740,7 @@ def test_reload_project_guidance_platforms_and_mru_status(tmp_path, monkeypatch)
     assert win_mru["mru"]["position"] == 2 and win_mru["mru"]["is_most_recent"] is False
     assert "File > Recent files" in win_mru["guidance"] and "MyTrack.flp" in win_mru["guidance"]
 
-    # Windows with FL running and project NOT in MRU.
+    # Windows with two FLs running and project NOT in MRU.
     monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [other])
     win_no_mru = fl_windows.reload_project_guidance(flp)
     assert win_no_mru["can_trigger_directly"] is False and win_no_mru["method"] == "manual_file_open"
@@ -1155,3 +1162,25 @@ def test_mac_coregraphics_window_dialog_title_and_welcome_fallback(monkeypatch):
     )
     assert fl_windows.fl_welcome_wizard_open() is False
     assert fl_windows.fl_welcome_wizard_open(bridge_offline=True) is True
+
+
+def test_message_boxes_of_one_process_are_closed(monkeypatch):
+    posted = []
+
+    class User32:
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            posted.append((hwnd, msg))
+
+    monkeypatch.setattr(fl_windows, "_user32", User32)
+    monkeypatch.setattr(fl_windows, "_windows", lambda _u, parent=None: [
+        (1, fl_windows.MAIN_FORM_CLASS, "Song - FL Studio 2026", 11),
+        (2, "TMsgForm", "Error", 11),
+        (3, "TFLMsgForm", "Warning", 11),
+        (4, "TMsgForm", "Error", 22),
+        (5, fl_windows.MAIN_FORM_CLASS, "FL Studio 2026", 22),
+    ])
+    assert fl_windows.open_dialogs() == ["Error", "Warning", "Error"]
+    assert fl_windows.close_message_boxes(11) == ["Error", "Warning"]
+    assert posted == [(2, fl_windows.WM_CLOSE), (3, fl_windows.WM_CLOSE)]
+    monkeypatch.setattr(fl_windows, "_user32", lambda: None)
+    assert fl_windows.close_message_boxes(11) == []

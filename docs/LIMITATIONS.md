@@ -30,9 +30,9 @@ parsers. These checks cannot establish that a project is safe to open.
 | Pattern note edits & odd time signatures (`7/8`, `5/4`, …) | ✅ Piano Roll script uses active score's base meter (no per-marker shifts) | ✅ `ev 17`/`ev 18` project meters, mid-song meter markers, full 24-byte `ev 224` notes (`fine_pitch`, `release`, `mod_x`, `mod_y`, `group`), surgical `replace_pattern_notes` / `transpose_pattern` |
 | Automation clips & parameter links | ⚠️ Live transport recording only (`automation_record_*`, follows FL's recording filter) | ✅ Native `ev 234` envelopes **and** `ev 227`/`ev 230` parameter links + mapping formulas (e.g. `"1-Input"`) verified on FL 2026 |
 | Mixer routing, bus sends & silent sidechains | ✅ `mixer_route` / `mixer_set_send_level` | ✅ `ev 235` routing bitmasks + `ev 225` send levels (`0.0` sidechain to `1.0`), cycle-checked, via `flp_build` and `set_mixer_routing` |
-| Loading instruments (generators) | ❌ Not exposed (`ui_show_picker("plugin")` opens picker) | ✅ `project_flp_build` and `project_midi_to_flp` default to `auto_graft_factory=True`, automatically grafting installed FL Studio factory generator `.fst` presets (including character-matched presets from FL's factory library, e.g. `Sytrus`, `FLEX`, `3x Osc`, `FPC`) so generated tracks are immediately audible without manual Patch Mine setup — plus explicit `patch_path`/`patch_graft`/`patch_mine_match` grafting. Bare generator channels emit truthful warnings only when no matching `.fst` exists or `auto_graft_factory=False` (see [Plugins](#plugins)). |
+| Loading instruments (generators) | ✅ Windows: `channel_load_instrument` hands the `.fst` to the running FL · ❌ macOS: `ui_show_picker("plugin")` opens the picker | ✅ `project_flp_build` and `project_midi_to_flp` default to `auto_graft_factory=True`, automatically grafting installed FL Studio factory generator `.fst` presets (including character-matched presets from FL's factory library, e.g. `Sytrus`, `FLEX`, `3x Osc`, `FPC`) so generated tracks are immediately audible without manual Patch Mine setup — plus explicit `patch_path`/`patch_graft`/`patch_mine_match` grafting. Bare generator channels emit truthful warnings only when no matching `.fst` exists or `auto_graft_factory=False` (see [Plugins](#plugins)). |
 | Project rendering | ❌ Requires interactive FL to be closed (live stem bounce via `mixer_bounce_stems` captures audio live; instant headless `.flp` audio preview via `project_flp_preview` renders in <1 s while FL stays open) | ✅ Multi-format (`wav`, `mp3`, `flac`, `ogg`), `/Z` zipped loop package export, `wait_for_fl_close_sec` queueing, cancellation, BS.1770 loudness analysis, and instant headless DSP/pedalboard preview (`project_flp_preview`) |
-| Opening / creating projects | ❌ `project_new` / `project_open` require FL's UI (reopen works on macOS via `open -a` and on Windows only when FL is closed) | ✅ Compile standalone `.flp` files from scratch (`project_flp_build`, `project_midi_to_flp`, `audio_remix_to_flp`) |
+| Opening / creating projects | ⚠️ `project_sync_handoff(mode='reload_after_edit')` opens a saved `.flp` in the running FL. On Windows it refuses while FL has unsaved changes. ❌ A new project needs FL's UI | ✅ Compile standalone `.flp` files from scratch (`project_flp_build`, `project_midi_to_flp`, `audio_remix_to_flp`) |
 
 ## Tool verification status
 
@@ -120,11 +120,13 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   Studio and offline `.flp` edits). Live in-place editing of an open project
   still goes through FL's controller/piano-roll bridge.
 - ❌ `project_new` and `project_open` require FL's UI. Legacy placeholders are
-  available with `FLMCP_TOOLSETS=all,unsupported`. On Windows, launching
-  `FL64.exe <file>` while FL is already open spawns a second FL instance, so
-  `reopen=True` refuses while FL is running and instructs you to use
-  *File → Recent files*; on macOS, `open -a` sends an Apple Event to the running
-  FL instance.
+  available with `FLMCP_TOOLSETS=all,unsupported`. To
+  open a saved project in the running FL, use
+  `project_sync_handoff(mode="reload_after_edit")`. On Windows it runs
+  `FL64.exe <file>`, which passes the file to the open FL (checked on FL 26.2.3).
+  It refuses while FL has unsaved changes, records, shows a dialog, or runs
+  twice, and then returns the *File → Recent files* steps. On macOS, `open -a`
+  sends an Apple Event to the running FL.
 - ✅ / ⚠️ `project_render` exports a saved `.flp` through the FL executable with
   **multi-format** output (`formats=["wav", "mp3", "flac", "ogg"]` via `/E`),
   **`/Z` zipped project export** (`export_zip=True`), cancellable background
@@ -139,7 +141,10 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   capture live stems while FL is open.
   [Image-Line command-line export reference](https://www.image-line.com/fl-studio-learning-content/fl-studio-online-manual/html/fformats_save_export.htm#commandline_export).
 - ✅ `project_save`, `project_save_as` — via `transport.globalTransport(FPT_Save)`.
-- ✅ `project_undo` / `project_redo` via `general.undoUp/Down`.
+- ✅ `project_undo` / `project_redo` via `general.undoUp/Down`. The bridge first
+  moves the focus out of a plugin window, because plugins with their own undo
+  history take the command otherwise. `history_moved` says whether FL's history
+  moved.
 - ⚠️ `project_undo_history` — returns `count / position / last / hint`
   (per-index entry names are not exposed by FL).
 - ✅ `project_metadata`, `project_version` — version returned as both int and
@@ -198,10 +203,13 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   preset with `ui.launchAudioEditor`, which puts it in the track's next free
   slot. The Plugin Manager must have scanned third-party plugins first. Verified
   on FL 26.1.7+. `mixer_set_slot` turns a slot on or off and sets its mix.
-- ❌ **Loading instruments (generators) live into the channel rack** — no FL
-  Python API. On FL Studio 2026, `ui_show_picker("plugin")` opens the plugin
-  picker so the user can choose one in a click; after that fLMCP fully automates
-  the parameters.
+- ✅ / ❌ **Loading instruments (generators) into the channel rack** — FL's Python
+  API has no call for this. On Windows, `channel_load_instrument` hands the
+  plugin's or preset's `.fst` to the running FL, which adds it as a new last
+  channel (checked on FL 26.2.3 with stock plugins and presets). It can't choose
+  the position, replace an existing channel, or load while FL records or shows a
+  dialog. On macOS, `ui_show_picker("plugin")` (FL 2026) opens the plugin picker
+  so the user can choose one.
 - ✅ / ⚠️ **Offline generator grafting (`auto_graft_factory=True` by default)** —
   When compiling `.flp` files offline (`project_flp_build`, `project_midi_to_flp`),
   `auto_graft_factory=True` (default) automatically grafts installed FL Studio
@@ -294,9 +302,15 @@ error: "...not available"}` rather than raising.
 ### File transport
 - One live FL command at a time. Live calls from every MCP client on the machine
   are serialized through `mcp_command.lock` (and `fl_state_lock` in the server),
-  which keeps FL's main thread predictable. Pure-offline tools and local
+  so FL never runs two at the same time. Pure-offline tools and local
   resources bypass `fl_state_lock` and run concurrently. Use batched actions (the
   server does this internally where it matters) rather than many tiny calls.
+- While FL loads a project or a plugin, or shows a dialog, commands wait. FL can crash
+  when a script reads a channel that is still loading. A command that waits too long
+  fails with `not run, because …` and has changed nothing.
+- On Windows, MCP clients built on the Python SDK end every process the server started
+  when they disconnect. That includes an FL that fLMCP launched, with its unsaved work.
+  Start FL yourself when you use one. Node-based clients leave FL running.
 - If the bridge's heartbeat is older than 5 s the server refuses to queue a
   command and returns `bridge unavailable` — nothing is left waiting to fire when
   FL comes back.

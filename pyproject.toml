@@ -110,6 +110,7 @@ exclude = ["docs/demo.gif"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["real_fl: starts the FL Studio installed on this machine"]
 
 [tool.ruff]
 line-length = 100

@@ -182,12 +182,12 @@ def test_fresh_flp_binary_invariants_match_fl26_runtime(tmp_path):
     dlen = struct.unpack_from("<I", raw, 18)[0]
     evs = list(flp_parser._iter_raw_events(raw[22 : 22 + dlen]))
     keys = [k for k, _, _ in evs]
-    # Required FL 24.2–26 structural events: build id, Song Mode (9 & 10 = 1), channel params (215 & 219),
+    # Required FL 24.2–26 structural events: build id, Song Mode (9 = 1), channel params (215 & 219),
     # 70-byte tracks (238), and exact mixer track count matching ev 103 (Master + 16 inserts + Current = 18).
     assert 159 in keys and 215 in keys and 219 in keys and 237 in keys
     ev9 = next(d for k, d, _ in evs if k == 9)
     ev10 = next(d for k, d, _ in evs if k == 10)
-    assert ev9 == b"\x01" and ev10 == b"\x01"
+    assert ev9 == b"\x01" and ev10 == b"\x00"  # 10 = 1 would open the Song info window
     ev103 = struct.unpack("<H", next(d for k, d, _ in evs if k == 103))[0]
     ev236 = [d for k, d, _ in evs if k == 236]
     assert ev103 == len(ev236) == 18

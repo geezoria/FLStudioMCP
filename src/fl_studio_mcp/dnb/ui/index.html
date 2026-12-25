@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{token}}">
+<title>fLMCP Jam</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23f29b38' d='M1 7h2v2H1zM4 4h2v8H4zM7 1h2v14H7zM10 5h2v6h-2zM13 7h2v2h-2z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="offline" role="alert" hidden>The jam has lost its server. It comes back by itself once you run <code>flmcp jam</code> or ask your AI to open the jam. Everything is saved.</div>
+<div id="start" hidden></div>
+<div id="jam" hidden>
+  <header id="bar"></header>
+  <main>
+    <section id="map" aria-label="Arrangement"></section>
+    <section id="desk" aria-label="Recordings"></section>
+    <section id="reference" aria-label="Reference"></section>
+  </main>
+  <aside>
+    <section id="part" aria-label="Selected part"></section>
+    <section id="talk" aria-label="Notes">
+      <div id="feed" aria-live="polite"></div>
+      <form id="say">
+        <textarea id="words" rows="2" maxlength="4000" aria-label="Note for your AI"></textarea>
+        <button type="submit" class="main">Send</button>
+      </form>
+    </section>
+  </aside>
+</div>
+<div id="toast" role="status"></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
