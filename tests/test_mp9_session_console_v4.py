@@ -586,9 +586,12 @@ def test_delta_sse_event_meters_stays_under_150_bytes_with_v4_telemetry_populate
 
             th = threading.Thread(target=_reader, daemon=True)
             th.start()
-            time.sleep(0.12)
-            live_meta.update({"bar": 5, "peak_l": 0.75, "peak_r": 0.6})
-            assert got_meters.wait(timeout=3.0), "Expected live event: meters delta frame"
+            # Keep the meters moving, as playback does: a change that lands before the first poll goes
+            # out with the full state instead of as a delta.
+            deadline = time.monotonic() + 10.0
+            while not got_meters.wait(timeout=0.12) and time.monotonic() < deadline:
+                live_meta.update({"bar": live_meta["bar"] % 9 + 1, "peak_l": 0.75, "peak_r": 0.6})
+            assert got_meters.is_set(), "Expected live event: meters delta frame"
             th.join(timeout=2.0)
 
         assert meters_frames, "Expected at least one event: meters frame"

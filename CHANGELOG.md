@@ -32,6 +32,12 @@ All notable changes to fLMCP are documented here. This project adheres to
 - **Volume envelopes for offline Sampler channels (`envelope` in `channels`).** Attack, hold, decay and release in ms, sustain 0..1.
 - **`project_undo` and `project_redo` report `history_moved`.** `False` means FL's history didn't move, usually because nothing was left to undo or redo.
 
+### Changed
+
+- **Faster monophonic voice and melody transcription (`pitch_tracking.py`, `voice_to_midi.py`).** The search for the most likely pitch path skips jumps that pYIN rules out. It uses about 8x less CPU, which makes pitch tracking as a whole about 5x cheaper, and finds the same notes.
+- **Faster path checks (`path_guard.py`).** The resolved list of sensitive locations is reused until the home folder, the environment or any folder or link on the way to them changes, instead of being resolved from disk on every guarded path. A guarded path takes about 8-14x less CPU. What is blocked stays the same.
+- **Faster factory preset lookups (`factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`).** Ranked preset lists are cached until the plugin's preset folders change, and the new `list_factory_presets_multi` answers several queries about one plugin with a single check of the disk. The preset search behind beat sketches and MIDI-to-FLP uses about 8x less CPU once warm and picks the same presets.
+
 ### Fixed
 
 - **Audio tools no longer fail at random with "The handle is invalid" on a busy Windows PC.** Python 3.12.0 to 3.13.3 has a bug in the WMI query behind `platform.machine()`, which `soundfile` calls when it loads. When WMI answered too late, Python closed a handle that Windows needs to load DLLs, and SciPy didn't import until the server restarted. fLMCP now keeps `platform` off WMI on these versions.
@@ -44,6 +50,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 - **`project_render` starts FL again when it crashes during a render.** FL 26.2.3 now and then crashes in its own audio engine on a project it renders fine the next time. The result's `note` says that it happened.
 - **`project_render` no longer hangs on a message box.** The command-line FL waits for a click when it shows one, for example about a trial plugin. fLMCP now closes it and reports its text in `note`.
 - **The save hand-off checks FL's real unsaved-changes flag and the file on disk.** It called a bridge action that doesn't exist. It now returns `save_not_detected` when the save didn't change the file.
+- **Lost action journal entries on macOS (`state_store.py`).** When several fLMCP processes wrote to the journal at once, one could misjudge whether the disk ignores letter case, because another process replaced the file during the check. It then used a different lock from the others and could overwrite their entries. The check now looks at folders, which aren't replaced.
+- **The Session Console starts at once on Macs with slow reverse DNS.** Its local web server looked up the computer's full name first, which could take 35 s.
 
 ## [2.0.0] — 2026-12-20
 

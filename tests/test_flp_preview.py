@@ -885,6 +885,7 @@ def test_default_temp_output_keeps_flmcp_state_clean(tmp_path: Path):
 # 9. End-to-end Wave 1 Pillar 1 Quantitative KPI Verification
 # ---------------------------------------------------------------------------
 
+@pytest.mark.timing
 def test_preview_benchmark_kpis_meet_all_targets(tmp_path: Path):
     kick_wav = tmp_path / "kick.wav"
     snare_wav = tmp_path / "snare.wav"

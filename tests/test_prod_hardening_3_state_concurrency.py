@@ -996,7 +996,10 @@ def test_l1_16_cross_process_output_reservation_and_peer_refresh(tmp_path: Path)
         "state_dir, out_wav, ready_f, rel_f = [Path(x) for x in sys.argv[1:5]]\n"
         "mgr = BackgroundJobManager(max_workers=1, persist=True, state_dir=state_dir)\n"
         "def work(ctx):\n"
-        "    ready_f.write_text(ctx.job_id, encoding='utf-8')\n"
+        # Rename the finished file into place, so the parent never reads it while it is still empty.
+        "    part = ready_f.with_suffix('.part')\n"
+        "    part.write_text(ctx.job_id, encoding='utf-8')\n"
+        "    part.replace(ready_f)\n"
         "    while not rel_f.exists():\n"
         "        time.sleep(0.02)\n"
         "    return {'done': True}\n"

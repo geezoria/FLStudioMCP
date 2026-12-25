@@ -331,6 +331,7 @@ def test_console_allowlist_permits_transport_save_and_armed_fl_undo_only():
     assert not console_server.is_action_allowed("fl_rollback", {"steps": 1, "dry_run": False, "allow_global_undo": "yes"})
 
 
+@pytest.mark.timing
 def test_fast_direct_dispatch_never_calls_build_app_and_executes_play_stop_save_and_fl_undo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
@@ -381,6 +382,8 @@ def test_fast_direct_dispatch_never_calls_build_app_and_executes_play_stop_save_
 
     with console_server.ConsoleServer(port=0) as srv:
         hdrs = {"Content-Type": "application/json", console_server.TOKEN_HEADER: srv.token}
+
+        srv.get_state()  # imports what a console page has loaded by the time anyone clicks
 
         # Measure first-action latency (must be << 500 ms, typically < 20 ms vs 1.9 s before!)
         t0 = time.perf_counter()
@@ -796,7 +799,7 @@ def test_audio_build_kit_response_lifts_tx_id_and_stays_compact(tmp_path: Path, 
         return {
             "ok": True,
             "results": [
-                {"path": str(p), "filename": p.name, "folder": str(p.parent), "category": cat}
+                {"path": str(p), "filename": p.name, "folder": p.parent.name, "category": cat}
                 for p in mapping.get(cat, [])
             ],
         }

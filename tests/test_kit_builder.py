@@ -203,7 +203,7 @@ def test_library_samples_fill_slots_with_key_and_hat_filters(tmp_path, monkeypat
             "kick": [files["kick"]], "snare": [files["snare"]], "clap": [files["clap"]],
             "hat": [files["hat_open"], files["hat_closed"]], "perc": [files["perc"]],
         }.get(cat, [])
-        out = [{"path": str(p), "filename": p.name, "folder": str(p.parent), "category": cat} for p in rows]
+        out = [{"path": str(p), "filename": p.name, "folder": p.parent.name, "category": cat} for p in rows]
         if cat == "808":
             if kw.get("key") == "F#":
                 out = [{"path": str(files["808_key"]), "filename": "808_Fs.wav", "folder": "", "category": "808",

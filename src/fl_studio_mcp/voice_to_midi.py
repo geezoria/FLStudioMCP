@@ -650,6 +650,8 @@ def transcribe_monophonic(
 
     import librosa
     import numpy as np
+
+    from . import pitch_tracking
     if y.size < sr // 4:
         log.warning("audio too short (%d samples) — returning empty notes", y.size)
         return []
@@ -680,7 +682,7 @@ def transcribe_monophonic(
 
         # pyin F0 tracking
         try:
-            f0, voiced_flag, voiced_probs = librosa.pyin(
+            f0, voiced_flag, voiced_probs = pitch_tracking.pyin(
                 y, fmin=fmin_hz, fmax=fmax_hz, sr=sr,
                 frame_length=frame_length, hop_length=hop_length,
             )

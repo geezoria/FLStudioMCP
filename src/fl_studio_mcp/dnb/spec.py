@@ -601,4 +601,3 @@ def load(spec: Any) -> Song:
             k: _number(v, f"master.{k}", -24.0, 24.0)
             for k, v in _object(spec.get("master"), "master", ("drive_db", "ceiling_db")).items()},
     )
-

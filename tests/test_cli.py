@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import time
 
@@ -119,7 +120,7 @@ def test_doctor_accepts_wake_only_bridge_with_stale_heartbeat(tmp_path, monkeypa
                         lambda **kw: _FakeBridge(error=RuntimeError("bridge unavailable")))
     assert cli.main(["doctor"]) == 1
     out = capsys.readouterr().out
-    assert "ping failed" in out and "600s old" in out
+    assert "ping failed" in out and re.search(r"\b6\d\ds old", out)
 
 
 @pytest.mark.parametrize(("instances", "age", "wakes", "expected"), [

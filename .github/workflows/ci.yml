@@ -9,11 +9,61 @@ on:
 permissions:
   contents: read
 
+env:
+  # pytest-xdist already uses every core; numpy threads on top of that only fight over them.
+  OPENBLAS_NUM_THREADS: 1
+  OMP_NUM_THREADS: 1
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # A merge often puts a tree on main that its pull request has just tested. Look for that run and
+  # skip the tests it covered when there is one. Any doubt or API error means the tests run.
+  tested:
+    name: Already tested on the pull request?
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.find.outputs.skip }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          tree() { gh api "repos/$REPO/commits/$1" --jq .commit.tree.sha; }
+          find_run() {
+            local head merged_tree behind runs
+            merged_tree=$(tree "$SHA") || return 1
+            for head in $(gh api "repos/$REPO/commits/$SHA/pulls" \
+                --jq '.[] | select(.merged_at != null and .base.ref == "main") | .head.sha'); do
+              # Same files as the pull request's head, and that head already contained the old main,
+              # so the merge commit its CI checked out had these files too.
+              [ "$(tree "$head")" = "$merged_tree" ] || continue
+              behind=$(gh api "repos/$REPO/compare/$BEFORE...$head" --jq .behind_by) || continue
+              [ "$behind" = 0 ] || continue
+              runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success" \
+                --jq '.workflow_runs[0].html_url // empty') || continue
+              [ -n "$runs" ] && echo "$runs" && return 0
+            done
+            return 1
+          }
+          if run=$(find_run); then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "These files passed CI in $run, so only the macOS versions it left out are tested." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No finished pull request run covers these files: running the tests." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -22,25 +72,37 @@ jobs:
       - run: uvx ruff check .
 
   test:
-    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    name: test (${{ matrix.os }}, py${{ matrix.python }})${{ matrix.os == 'windows-latest' && format(' {0}/2', matrix.shard) || '' }}
     runs-on: ${{ matrix.os }}
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
         python: ["3.10", "3.12", "3.13"]
+        shard: [1, 2]
+        exclude:  # Windows takes about twice as long, so only its tests are split in two
+          - os: ubuntu-latest
+            shard: 2
+    env:
+      FLMCP_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'windows-latest' && 2 || 1 }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
+          activate-environment: true
+          # A cold install takes 3-6 s, so saving and restoring a cache would cost more.
+          enable-cache: false
       - name: Install
-        run: python -m pip install -e ".[dev]"
+        run: uv pip install -e ".[dev]"
       - name: Byte-compile FL-side scripts (FL bundles Python 3.12)
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -n auto --dist loadfile -m "not timing"
+      - name: Tests with a wall-clock budget (one at a time)
+        run: python -m pytest -m timing
       - name: docs/TOOLS.md is in sync with the tool registry
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/gen_tools_doc.py --check
@@ -57,6 +119,8 @@ jobs:
   test-macos:
     name: test (macos-latest, py${{ matrix.python }})
     runs-on: macos-latest
+    needs: tested
+    if: ${{ !cancelled() }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -64,19 +128,25 @@ jobs:
       # queued Apple Silicon runs behind a single serial runner) with bounded timeout.
       max-parallel: 3
       matrix:
-        python: ["3.10", "3.12", "3.13"]
+        # GitHub has few macOS runners and jobs can queue for a long time, so pull requests test one
+        # Python version. main tests the others, or all three when its files are new to CI.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || needs.tested.outputs.skip == 'true' && '["3.10", "3.13"]' || '["3.10", "3.12", "3.13"]') }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
+          activate-environment: true
+          # A cold install takes 3-6 s, so saving and restoring a cache would cost more.
+          enable-cache: false
       - name: Install
-        run: python -m pip install -e ".[dev]"
+        run: uv pip install -e ".[dev]"
       - name: Byte-compile FL-side scripts (FL bundles Python 3.12)
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -n auto --dist loadfile -m "not timing"
+      - name: Tests with a wall-clock budget (one at a time)
+        run: python -m pytest -m timing
       - name: FLBench (100/100)
         if: matrix.python == '3.12'
         run: python scripts/run_flbench.py --strict

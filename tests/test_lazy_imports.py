@@ -69,6 +69,7 @@ def test_build_app_does_not_import_audio_deps():
         import fl_studio_mcp.fl_script_studio
         import fl_studio_mcp.http_auth
         import fl_studio_mcp.bench_suite
+        import fl_studio_mcp.pitch_tracking
         app_all = build_app()
         os.environ['FLMCP_TOOLSETS'] = 'compact'
         app_compact = build_app()
