@@ -1165,6 +1165,7 @@ def test_mac_coregraphics_window_dialog_title_and_welcome_fallback(monkeypatch):
 
 
 def test_message_boxes_of_one_process_are_closed(monkeypatch):
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")  # macOS lists its dialogs another way
     posted = []
 
     class User32:
