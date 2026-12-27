@@ -17,8 +17,10 @@ import time
 from unittest.mock import patch
 import zipfile
 
+from session_cases import SESSION_CASES, session_case
+
 BASE = "b5b31c7a7e622130e8ed2efbbec019845a03f7f9"
-CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live")
+CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live", *SESSION_CASES)
 # Ambiguous operations with an explicit target, plus requests where a generic list
 # or color rule would get in the way. Each line is a separate producer request.
 TUNE = """
@@ -459,13 +461,16 @@ def worker(case, held, folder):
 
     if not os.environ.get("FLMCP_BENCH_ROOT") or Path(os.environ["FLMCP_BENCH_ROOT"]) != folder:
         raise RuntimeError("Run the driver without --worker to create a disposable workspace")
-    if case != "live" and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
+    if case not in {"live", "checkpoint", "patch"} and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
         raise RuntimeError("Expected an isolated user data folder")
     assert (
         Path(fl_studio_mcp.__file__).resolve().parents[1]
         == Path(os.environ["PYTHONPATH"]).resolve()
     )
-    if case == "live":
+    cpu = time.process_time()
+    if case in SESSION_CASES:
+        metrics, check = session_case(case, held, folder)
+    elif case == "live":
         metrics, check = live(held)
     elif case == "agent":
         metrics, check = asyncio.run(agent(held))
@@ -474,6 +479,7 @@ def worker(case, held, folder):
     else:
         metrics, check = audio_case(case, held, folder)
     metrics["peak_MiB"] = peak_mib()
+    metrics["cpu_ms"] = round((time.process_time() - cpu) * 1000, 3)
     print(json.dumps({"metrics": metrics, "check": check}))
 
 
@@ -503,11 +509,14 @@ def run(case, held, source, folder):
         FLMCP_TOOLSETS="compact",
         FLMCP_DISABLE_TOOLS="",
     )
-    if case != "live":
+    env.update(FLMCP_PLUGIN_MAP_CACHE=str(folder / "map.json"), FLMCP_PATCH_STORE_DIR=str(folder / "patches"),
+               FLMCP_CHECKPOINT_DIR=str(folder / "checkpoints"))
+    if case not in {"live", "checkpoint", "patch"}:
         env.update(
             FLMCP_USER_DATA_DIR=str(folder.resolve()),
             FLMCP_BRIDGE_DIR=str(folder / "bridge"),
             FLMCP_MIDI_PORT="flmcp-offline-benchmark",
+            FLMCP_PIANO_ROLL_DIR=str(folder / "piano"),
         )
     cmd = [sys.executable, str(Path(__file__).resolve()), case, "--worker"]
     if held:
@@ -546,7 +555,7 @@ def compare(args, root):
         print("base", old)
     if not args.solo:
         new = results["head"][0]["check"]
-        if args.case == "agent":
+        if args.case in {"agent", "requests", "guard"}:
             print("Changed first results", {q: [v, new[q]] for q, v in old.items() if new[q] != v})
         else:
             assert old == new, (old, new)
@@ -566,6 +575,10 @@ def compare(args, root):
                 "/",
                 args.pairs,
             )
+    if args.json:
+        with Path(args.json).open("x", encoding="utf-8") as out:
+            json.dump({"case": args.case, "held": args.held, "base": args.base, "head": args.head,
+                       "results": results}, out, indent=2)
 
 
 def main():
@@ -577,6 +590,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=7)
     parser.add_argument("--solo", action="store_true", help="baseline only")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--json", help="Also write raw measurements and checks to a new file")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not __debug__:

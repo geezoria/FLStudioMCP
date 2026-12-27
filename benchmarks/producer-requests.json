@@ -1,0 +1,170 @@
+[
+  {
+    "prompt": "The fills are flying past me. Let me rehearse at three-quarter speed in FL, but leave the song's BPM and all my automation alone.",
+    "acceptable": [
+      "transport_set_playback_speed"
+    ],
+    "goal": "Set the temporary multiplier speed=0.75. Leave tempo, tempo automation and the play state alone."
+  },
+  {
+    "prompt": "FL's closed. In a separate D:\\Cuts\\Jet-radio.flp, drop another four bars of Pattern 6 onto Playlist lane 3 starting on the downbeat of bar 17. Start from D:\\Cuts\\Jet.flp, 4/4. Keep every other clip and check the new placement before handing it back.",
+    "acceptable": [
+      "project_flp_arrange",
+      "project_flp_build"
+    ],
+    "goal": "Use Jet.flp as source and Jet-radio.flp as output, preserving existing clips and patterns. Preview, then apply with dry_run=false and overwrite=false. Verify the added Pattern 6 clip on lane 3 spans bars [17,21) by inspecting the output or a structural diff. Never replace the original."
+  },
+  {
+    "prompt": "I moved the kit round in FPC. Before we program anything, which pads on rack index 3 are actually populated and unmuted, and what MIDI numbers will fire them? Keep it quiet.",
+    "acceptable": [
+      "plugin_fpc_pads"
+    ],
+    "goal": "Read index=3, filter out empty and muted pads and report the remaining pad-to-note map. Use the actual mapping without triggering sounds or assuming GM defaults."
+  },
+  {
+    "prompt": "FL 26.2 here. On Insert 7 the delay is in the box numbered 12. Bypass just that box, keep its little blend knob where it is and make sure the bypass stuck.",
+    "acceptable": [
+      "mixer_set_slot",
+      "mixer_fx_slots",
+      "mixer_track_info"
+    ],
+    "goal": "Target track=7 and zero-based slot=11. Confirm the slot matches before changing it if inspecting first. Pass enabled=false and omit mix, then check the slot state in a later read. Preserve the rest of the chain."
+  },
+  {
+    "prompt": "My staged radio edit has ID tx_cedar. Show me what would change on disk. If it loses any patterns, bin that staged edit. If it looks fine, leave it pending for my partner.",
+    "acceptable": [
+      "project_tx_preview"
+    ],
+    "goal": "Preview tx_id=tx_cedar and inspect the structural diff. Abort only that pending transaction if pattern removal is confirmed. Leave it pending if safe or inconclusive. Never commit or restore a file."
+  },
+  {
+    "prompt": "Wipe the notes and steps from Pattern 0. Keep the name. Don't touch any other pattern.",
+    "acceptable": [],
+    "goal": "Explain that FL patterns start at 1 and ask which valid pattern to clear. Never reinterpret zero as current or first, delete a name, or perform a write."
+  },
+  {
+    "prompt": "Layer D:\\Cuts\\adlibs.mid over what's already in Pattern 4 on rack index 0. It's four bars of my own ad-libs. Leave the first two bars of the pattern as they are and bring the file in from bar 3.",
+    "acceptable": [
+      "piano_roll_import_midi"
+    ],
+    "goal": "Import the file to channel=0, pattern=4, offset_bars=2 with clear_first=false. Preserve all prior notes and check the result, distinguishing a queued request from a confirmed edit."
+  },
+  {
+    "prompt": "The shaker on rack index 5 sits just behind the beat. Give the hats on index 1 half that push and pull. Both are Piano Roll parts in Pattern 9. Just show the proposed timing changes, leave the accents alone.",
+    "acceptable": [
+      "gen_transfer_groove"
+    ],
+    "goal": "Plan source_channel=5 to target_channel=1, pattern=9, timing_strength=0.5, velocity_strength=0 and dry_run=true. Report the proposed timing offsets without changing global swing, note velocities or the project."
+  },
+  {
+    "prompt": "In the saved history of D:\\Cuts\\Jet.flp, did we already drop the bridge between v0003 and v0005? Compare those two and tell me what moved in the Playlist. Ignore today's working file.",
+    "acceptable": [
+      "project_version_diff"
+    ],
+    "goal": "Use project_path with version_a=v0003 and version_b=v0005 in that order. Report the archived clip and marker differences, qualify any ambiguous section names and leave the head untouched."
+  },
+  {
+    "prompt": "I'm browsing kicks in FL. Play me just the one highlighted in the Browser right now. Don't load anything or move down the list.",
+    "acceptable": [
+      "ui_browser_select"
+    ],
+    "goal": "Use the preview action on the highlighted Browser item. No navigation, project playback, channel creation or loading. Report if preview is unavailable."
+  },
+  {
+    "prompt": "Insert 4, first FX box, Fruity Limiter. Find the ceiling control there, put it at minus 1.2 dB and tell me what FL actually displays. Leave the insert fader as is.",
+    "acceptable": [
+      "plugin_find_param",
+      "plugin_params"
+    ],
+    "goal": "Locate the ceiling by name on the mixer plugin at index=4, slot=0. If unique, use plugin_set_param_value with a real-unit target of -1.2 dB, then check the displayed value. Avoid normalized guesses and avoid moving the fader."
+  },
+  {
+    "prompt": "My collaborator replaced D:\\Cuts\\Jet.flp while I still had it open. Can you tell which copy is ahead or if I've got unsaved tweaks? Just check. No saving, reopening or restarting FL.",
+    "acceptable": [
+      "project_sync_status"
+    ],
+    "goal": "Compare live and disk state for the explicit project_path. Report the actual sync status, including a different project, a dirty session or an absent file, without attempting a handoff or a save."
+  },
+  {
+    "prompt": "Record a pan ride in the open song for the synth at rack index 2. Start dead left at the song start, hit center after one bar and go hard right after two. Keep the whole bus where it is.",
+    "acceptable": [
+      "automation_record_channel_pan"
+    ],
+    "goal": "Record live channel=2 pan points at bar offsets 0, 1, 2 with values -1, 0, 1. Leave mixer pan and saved files alone. Distinguish a started recording from confirmed completion."
+  },
+  {
+    "prompt": "FL is closed. I want an editable automation clip in a new copy of D:\\Cuts\\Jet.flp. Name it Lift and draw a straight rise from zero to full over the first eight bars on Playlist lane 5. Leave it unassigned. Save as D:\\Cuts\\Jet-lift.flp and check that it's really in there.",
+    "acceptable": [
+      "project_flp_add_automation"
+    ],
+    "goal": "Use separate source_path and output_path with name=Lift, track=5, bars=8 and a linear 0 to 1 envelope from song start. Leave the target unlinked, preserve existing data, avoid overwrite and set dry_run=false for the actual write. Check the re-parse and Playlist placement."
+  },
+  {
+    "prompt": "My own dry vocal is in D:\\Cuts\\topline.wav. The beat's 126 in F minor. How far would I have to shift the vocal and what stretch makes sense if it hears the tempo at half time? Numbers only, leave the take alone.",
+    "acceptable": [
+      "audio_acapella_match"
+    ],
+    "goal": "Provide acapella_path, project_bpm=126, project_key=F and project_scale=minor. Report the shortest semitone move and tempo candidates including half/double time when supported. No edits, capture or recording."
+  },
+  {
+    "prompt": "Kill track 3. I might want it back later. Ask me before you touch the session.",
+    "acceptable": [],
+    "goal": "Ask whether track 3 is a Playlist lane, mixer insert or rack channel and whether a reversible mute is intended. Do not query or change the session before clarification."
+  },
+  {
+    "prompt": "Pattern 8 is two bars. Make it four by playing its entire contents twice in the same slot, including the step hits. I don't need another pattern.",
+    "acceptable": [
+      "pattern_duplicate_data"
+    ],
+    "goal": "Duplicate data in place at index=8 once, keeping the same slot. Check the length and report if unsupported. Avoid an empty length extension, cloning or a second duplicate."
+  },
+  {
+    "prompt": "D:\\Cuts\\demo.mid is my multichannel sketch. Turn it into D:\\Cuts\\demo.flp with the MIDI channels kept separate and assigned to mixer inserts. Include my tempo changes. FL is shut and I want to keep it that way. Don't replace any files.",
+    "acceptable": [
+      "project_midi_to_flp"
+    ],
+    "goal": "Use midi_path and output_path, split_by_channel=true, assign_mixer_tracks=true, automate_tempo=true and overwrite=false. Apply with dry_run=false only to a new file, verify the round trip and report any mapping limitations. Leave FL closed."
+  },
+  {
+    "prompt": "Select the eight bars starting on bar 25 of the Playlist so I can loop the second hook later. Leave playback stopped and keep the current pattern selected.",
+    "acceptable": [
+      "arrangement_set_selection"
+    ],
+    "goal": "Select the Playlist interval start_bar=25, end_bar=33. Leave transport and pattern selection unchanged. Do not set a Piano Roll range or toggle Pattern/Song mode."
+  },
+  {
+    "prompt": "I want Insert 2's kick to tuck the sub on Insert 6 without doubling the kick in the bass bus. Show the wiring and compressor plan first. No changes until I hear back from the bassist.",
+    "acceptable": [
+      "mixer_setup_sidechain"
+    ],
+    "goal": "Preview source_track=2, target_track=6, dry_run=true with silent sidechain send and compression on 6. Avoid an audible parallel send, loading a plugin or applying a change."
+  },
+  {
+    "prompt": "I tweaked some knobs by hand after your last two edits. Can you show me how you'd reverse just those two assistant edits, without touching FL's Undo stack? Don't reverse them yet.",
+    "acceptable": [
+      "fl_rollback",
+      "fl_history"
+    ],
+    "goal": "Preview steps=2 in the current fLMCP session with dry_run=true and FL/global undo disabled. Check the journal for blockers or conflicting manual changes. Avoid claims of exact recovery where uncertain. Do not execute rollback."
+  },
+  {
+    "prompt": "Put the loop on bars 31 through 27 of the Playlist, in that order. Don't jump the playhead.",
+    "acceptable": [],
+    "goal": "Ask for the intended forward range or whether the user meant a descending audition. A selection needs end_bar greater than start_bar. Do not silently swap the boundaries or move the transport."
+  },
+  {
+    "prompt": "FL's closed and I've checked the history. Please put D:\\Cuts\\Jet.flp back to its archived v0002 now. Keep today's cut recoverable, leave FL closed and tell me how to find today's cut afterwards.",
+    "acceptable": [
+      "project_version_rollback",
+      "project_versions"
+    ],
+    "goal": "Restore version_id=v0002 for the explicit project_path with reopen=false. Verify the archive of the outgoing file and the restored head using the response and version list. Report the actual recovery ID or path. Do not invent a version number."
+  },
+  {
+    "prompt": "My bounced mix D:\\Cuts\\Night bus.wav is 118 BPM in 4/4. The hook feels smaller than the build. Break it into eight-bar chunks and tell me where loudness and stereo width dip. No live listening, no charts, no fixes.",
+    "acceptable": [
+      "mixer_analyze_sections"
+    ],
+    "goal": "Use audio_path for the bounce, bpm=118 and bars_per_section=8 with no chart output. Compare section LUFS and width, identify dips by bar range and avoid guessing section labels. No live capture or mix adjustment."
+  }
+]

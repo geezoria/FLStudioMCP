@@ -1,0 +1,204 @@
+"""Second-pass cases for measure_workflows. Run against a full revision, never the default historical base."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions")
+
+
+def _digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _ms(start):
+    return round((time.perf_counter() - start) * 1000, 3)
+
+
+def _file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _canonical(obj, folder):
+    return json.dumps(obj, sort_keys=True, allow_nan=False).replace(json.dumps(str(folder))[1:-1], "<run>")
+
+
+def _project(case, held, folder):
+    from fl_studio_mcp import flp_builder, flp_parser, flp_preview, flp_transaction
+
+    path = folder / "Session.flp"
+    start = time.perf_counter()
+    made = flp_builder.sketch_beat_flp(path, bars=8, style="house" if held else "dark_trap",
+                                       auto_graft_factory=False, dry_run=False, include_preview=case == "sketch")
+    assert made["ok"], made
+    if case == "sketch":
+        metrics = {"create_ms": _ms(start)}
+        reports = [made["preview"]]
+        for rate in [22050, 44100]:
+            now = time.perf_counter()
+            reports.append(flp_preview.render_flp_preview(path, sample_rate=rate))
+            metrics[f"warm_{rate}_ms"] = _ms(now)
+        metrics["session_ms"] = _ms(start)
+        for report in reports:
+            assert report["ok"] and not report["audit"]["silent"] and report["audit"]["integrated_lufs"] is not None
+            report["sha"] = _file(report.pop("output_path"))
+            report.pop("render_ms")
+            report["audit"].pop("render_ms")
+        assert reports[0]["sha"] == reports[2]["sha"]
+        return metrics, _digest(_canonical(reports, folder))
+    original = path.read_bytes()
+    start = time.perf_counter()
+    before = flp_parser.inspect_flp(path)
+    assert before["ok"]
+    manager = flp_transaction.FlpTransactionManager()
+    tx = manager.begin(path)["tx_id"]
+    manager.queue(tx, "set_tempo", tempo=142)
+    manager.queue(tx, "set_metadata", title="Later")
+    manager.queue(tx, "transpose_pattern", pattern=4, semitones=2)
+    manager.queue(tx, "set_track_names", track_names={"1": "My Kick"})
+    preview = manager.preview(tx)
+    assert preview["ok"] and original == path.read_bytes()
+    result = manager.commit(tx, check_changed_fn=lambda: False)
+    assert result["ok"] and Path(result["archive_path"]).read_bytes() == path.read_bytes()
+    after = flp_parser.inspect_flp(path)
+    assert after["tempo"] == 142 and after["title"] == "Later"
+    rolled = manager.rollback(path, result["parent_version_id"], check_changed_fn=lambda: False)
+    assert rolled["ok"] and path.read_bytes() == original
+    metrics = {"edit_ms": _ms(start)}
+    import tracemalloc
+
+    tracemalloc.start()
+    assert flp_parser._read(path) == original
+    metrics["read_peak_B"] = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    return metrics, _digest(_canonical([before, after], folder))
+
+
+def _live(case, held):
+    from fl_studio_mcp import bridge_client, mix_session, sound_design
+
+    client = bridge_client.get_client()
+    try:
+        client.ping()
+        with patch.object(client, "_exchange", wraps=client._exchange) as rpc:
+            now = time.perf_counter()
+            if case == "checkpoint":
+                tracks = [1, 2] if held else [1, 2, 3, 4]
+                data = mix_session.capture(track_indices=tracks)
+                assert all(len(t["slots"]) == 2 and all(f["params"] for f in t["slots"].values())
+                           for t in data["tracks"].values())
+            else:
+                result = sound_design.save_patch_snapshot(client, "Dry", index=1, slot=int(held), location="mixer")
+                data = sound_design.load_patch_snapshot("Dry")
+                data.pop("saved_at")
+                assert result["ok"] and data["params"]
+            return {"read_ms": _ms(now), "exchanges": rpc.call_count}, _digest(data)
+    finally:
+        client.close()
+
+
+async def _requests(held):
+    from mcp.client import Client
+    from fl_studio_mcp.server import build_app
+
+    name = "producer-blind" if held else "producer-requests"
+    cases = json.loads((Path(__file__).resolve().parents[1] / "benchmarks" / f"{name}.json").read_text("utf-8-sig"))
+    chosen = {}
+    total = top = three = wire = text = 0
+    async with Client(build_app()) as client:
+        schemas = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+        start = time.perf_counter()
+        for case in cases:
+            query = case["prompt"]
+            response = await client.call_tool("fl_search_tools", {"query": query})
+            assert not response.is_error
+            payload = response.structured_content
+            assert json.loads(response.content[0].text) == payload
+            wire += len(response.model_dump_json(by_alias=True, exclude_none=True).encode())
+            text += len(response.content[0].text.encode())
+            picks = []
+            for t in payload["tools"][:3]:
+                ready = t["name"] in schemas and t["flat_enabled"] or t.get("router_action") in (
+                    schemas.get(t.get("router"), {}).get("properties", {}).get("action", {}).get("enum", [])
+                )
+                picks.append(t["name"] if ready else None)
+            chosen[query] = picks
+            if case["acceptable"]:
+                total += 1
+                top += int(bool(set(picks[:1]).intersection(case["acceptable"])))
+                three += int(bool(set(picks).intersection(case["acceptable"])))
+        assert len(chosen) == len(cases)
+        return {"search_ms": _ms(start), "eligible": total, "first": top, "top3": three,
+                "wire_B": wire, "text_B": text}, chosen
+
+
+async def _guard():
+    from mcp.client import Client
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import mixer, piano_roll
+
+    cases = [
+        ("mixer_mute", {"track": 1, "mute": False}),
+        ("mixer_mute", {"track": 1, "muted": True, "dry_run": True}),
+        ("mixer_solo", {"track": 2, "soloed": False}),
+        ("piano_roll_edit_notes", {"channel": 2, "pattern": 1, "updates": {"transpose": 1}, "filter": {"midi": 64}}),
+        ("piano_roll_clear", {"channel_index": 2, "pattern_index": 4}),
+    ]
+    with (patch.object(mixer, "get_client") as get, patch.object(piano_roll, "stage_and_run", return_value={"ok": True}) as stage):
+        get.return_value.call.return_value = {"ok": True}
+        async with Client(build_app(toolsets="compact,piano_roll,mixer")) as client:
+            rejected = {}
+            for name, args in cases:
+                before = stage.call_count + get.return_value.call.call_count
+                result = await client.call_tool(name, args)
+                rejected[str((name, args))] = bool(result.is_error and stage.call_count + get.return_value.call.call_count == before)
+            stage.reset_mock()
+            result = await client.call_tool("piano_roll_edit_notes", {
+                "channel": 2, "pattern": 1, "updates": {"transpose": 1}, "filters": {"midi": 64}})
+            assert not result.is_error and stage.call_count == 1 and stage.call_args.args[0][0]["filters"]["midi"] == 64
+            return {"safe_rejections": sum(rejected.values()), "corrected": 1}, rejected
+
+
+def _revisions(held, folder):
+    from fl_studio_mcp.dnb import compose, jam, project, spec
+    from fl_studio_mcp.tools.dnb_jam import _heard
+    from fl_studio_mcp import flp_parser
+
+    start = time.perf_counter()
+    idea = compose.idea("roller" if held else "jump_up", seed=83 if held else 33, form="drop", sounds="synth")
+    session = jam.Jam.begin(idea, folder)
+    section = [idea["sections"][0]["name"]]
+    checks = []
+
+    def listen():
+        report = _heard(session, section)
+        loop = session.loop(section)
+        checks.append((report, _file(session.sound("loop:" + loop["id"]))))
+
+    listen()
+    first = _ms(start)
+    now = time.perf_counter()
+    for layer, db in [("drums", 1), ("sub", -2), ("growl", 1), ("drums", -2), ("sub", 1)]:
+        session.louder(layer, db)
+        listen()
+    changes = _ms(now)
+    assert len({sha for _, sha in checks}) == 6
+    current = session.spec()
+    build = project.build(spec.load(current), folder, spec=current)
+    parsed = flp_parser.inspect_flp(build["flp_path"])
+    assert parsed["ok"] and parsed["patterns"]
+    return {"first_ms": first, "changes_ms": changes, "session_ms": _ms(start)}, _digest(checks)
+
+
+def session_case(case, held, folder):
+    if case in {"edit", "sketch"}:
+        return _project(case, held, folder)
+    if case in {"checkpoint", "patch"}:
+        return _live(case, held)
+    if case == "revisions":
+        return _revisions(held, folder)
+    return asyncio.run(_requests(held) if case == "requests" else _guard())
