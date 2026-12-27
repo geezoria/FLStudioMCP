@@ -1432,6 +1432,10 @@ def _collection_intent(tokens: list[str]) -> str | None:
     subjects = words.intersection(_COLLECTION_OPS)
     listing = bool(words & _LIST_VERBS)
     counting = "count" in words or {"how", "many"} <= words
+    # "Show the number of tracks" needs a count. Default lists skip unnamed
+    # tracks, and "show track number 2" asks about a single item.
+    if listing and ("total" in tokens or ("number", "of") in zip(tokens, tokens[1:])):
+        counting = True
     if len(subjects) == 1 and (listing or counting):
         return _collection_read(tokens, subjects.pop(), counting)
 

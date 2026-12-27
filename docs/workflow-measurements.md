@@ -100,6 +100,7 @@ not estimate sampling uncertainty across users.
 | Fourth review, qualified requests | 12/12 | 12/12 | 0 pp |
 | Fifth review, instructions | 3/3 | 3/3 | 0 pp |
 | Fifth review, server capabilities | 4/4 | 4/4 | 0 pp |
+| Sixth review, explicit totals | 4/4 | 4/4 | 0 pp |
 
 Review caught two errors in the first evaluation. The fader setter expects
 an absolute target, so the control now asks for −2 dB instead of a relative
@@ -131,7 +132,13 @@ find the server's capabilities. Restoring those terms costs 34 bytes compared
 with the intermediate catalog. Run
 `python scripts/measure_workflows.py agent --held --pairs 3 --base 73edf05`
 for both repairs (0/3 → 3/3 and 0/4 → 4/4).
-All 31 review cases are regression controls and do not count as new gains.
+
+A sixth review caught four requests for totals where “show” or “list” promoted
+a list of named tracks. The default lists can omit unnamed lanes and inserts.
+Explicit totals now take precedence over listing verbs. Run
+`python scripts/measure_workflows.py agent --held --pairs 3 --base 03bc70e`
+to check that repair (0/4 → 4/4).
+All 35 review cases are regression controls and do not count as new gains.
 The driver also clears any inherited journal path and disables journal persistence
 in worker processes.
 
@@ -140,7 +147,7 @@ written with the initial harness. A separate agent supplied the third without
 seeing the search code, benchmark or proposed ranking rule. It includes more
 implicit verbs. Its misses remain in the score.
 There is no new catalog entry or schema cost for ranking. Peak memory in the
-held-out comparison after review was 92.0 → 90.8 MiB. This rule only gives an intent
+held-out comparison after review was 92.4 → 91.0 MiB. This rule only gives an intent
 boost when the collection is explicit. Slang, filters and complex requests may
 still need another search. It does not execute the top result.
 

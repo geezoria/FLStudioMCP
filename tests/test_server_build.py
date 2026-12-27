@@ -406,6 +406,28 @@ def test_collection_boost_requires_a_complete_direct_edit():
             assert _collection_intent(_tokenize_raw(query)) is None, query
 
 
+def test_collection_totals_are_distinct_from_lists_and_item_numbers():
+    from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
+
+    for collection, count, listing in (
+        ("playlist tracks", "playlist_track_count", "playlist_all_tracks"),
+        ("playlist lanes", "playlist_track_count", "playlist_all_tracks"),
+        ("mixer inserts", "mixer_count", "mixer_all_tracks"),
+        ("mixer tracks", "mixer_count", "mixer_all_tracks"),
+        ("channels", "channel_count", "channel_all"),
+    ):
+        for verb in ("show", "list", "display", "enumerate"):
+            for scope in ("the total number of", "the number of", "total"):
+                query = f"{verb} {scope} {collection}"
+                assert _collection_intent(_tokenize_raw(query)) == count, query
+            assert _collection_intent(_tokenize_raw(f"{verb} all {collection}")) == listing
+
+    for query in ("show mixer track number 2", "display playlist lane number 4",
+                  "show the number of effects on mixer insert 3", "list total steps on channel 2",
+                  "display the total number of playlist markers", "show number of FPC pads on channel 4"):
+        assert _collection_intent(_tokenize_raw(query)) is None, query
+
+
 def test_search_distinguishes_tracks_channels_and_their_contents():
     from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
 
@@ -469,6 +491,10 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                 ("show me how to add effects to mixer track 3", "mixer_load_effect"),
                 ("show how to add an FX to a mixer track", "mixer_load_effect"),
                 ("show me how to set a 16-step sequence on channel 3", "channel_set_step_sequence"),
+                ("show the total number of playlist tracks", "playlist_track_count"),
+                ("show me the number of playlist lanes", "playlist_track_count"),
+                ("list the total number of mixer inserts", "mixer_count"),
+                ("display total mixer inserts", "mixer_count"),
             ):
                 result = await client.call_tool("fl_search_tools", {"query": query})
                 first = result.structured_content["tools"][0]
