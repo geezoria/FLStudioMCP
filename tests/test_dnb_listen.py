@@ -8,12 +8,46 @@ np = pytest.importorskip("numpy")
 signal = pytest.importorskip("scipy.signal")
 sf = pytest.importorskip("soundfile")
 
-from fl_studio_mcp.dnb import fit, take, theme  # noqa: E402
+from fl_studio_mcp.dnb import fit, listen, take, theme  # noqa: E402
 
 RATE = 44100
 # Two bars at 87 BPM in E minor: (16th, length, note).
 TUNE = [(0, 4, 64), (4, 2, 67), (6, 2, 69), (8, 6, 71), (16, 4, 69), (20, 2, 67), (22, 2, 66), (24, 6, 64)]
 BEAT = [(0, "kick"), (2, "hat"), (4, "snare"), (6, "hat"), (10, "kick"), (12, "snare"), (14, "hat")]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pitch_blocks_keep_every_lag_at_boundaries(dtype):
+    x = np.random.default_rng(42).standard_normal(270 * listen.HOP).astype(dtype)
+    actual = listen._yin(x)
+    lags = actual.shape[1]
+    frames = listen._frames(x, listen._WINDOW + lags)
+    size = listen.fft.next_fast_len(listen._WINDOW + 2 * lags)
+    expected = listen._yin_frames(frames, size, lags)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == expected.dtype
+
+
+def test_pitch_path_matches_exhaustive_search():
+    """Compare with all possible predecessors, including boundary bins and ties."""
+    rng = np.random.default_rng(38)
+    for count, bins in ((1, 1), (12, 3), (40, 35)):
+        for cost in (rng.random((count, bins)), rng.integers(0, 5, (count, bins)) * 0.01,
+                     np.zeros((count, bins))):
+            total = cost[0]
+            paths = [[i] for i in range(bins)]
+            for row in cost[1:]:
+                # Jump first, then predecessors from left to right.
+                best = int(total.argmin())
+                next_paths, next_total = [], []
+                for i, value in enumerate(row):
+                    options = [(total[best] + listen._JUMP, best)]
+                    options.extend((v + abs(i - j) * listen._GLIDE, j) for j, v in enumerate(total))
+                    fee, source = min(options, key=lambda x: x[0])
+                    next_paths.append(paths[source] + [i])
+                    next_total.append(fee + value)
+                total, paths = np.array(next_total), next_paths
+            assert listen._path(cost).tolist() == paths[total.argmin()]
 
 
 def hum(notes, step_s, *, before_s=0.3, late_s=(), cents=0.0, after_s=0.4):
