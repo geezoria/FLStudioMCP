@@ -647,7 +647,11 @@ def register(
             return True
 
     @tools.read("Check FL Studio Bridge Health")
-    def fl_ping(include_notes: bool = True) -> dict[str, Any]:
+    def fl_ping(
+        include_notes: Annotated[
+            bool, Field(description="Include cached piano-roll notes. Use false for health checks.")
+        ] = True,
+    ) -> dict[str, Any]:
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
 
         Start with include_notes=False for health checks. It keeps the cached note
