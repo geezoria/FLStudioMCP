@@ -544,7 +544,17 @@ def compare(args, root):
     if not args.solo:
         versions["head"] = snapshot(args.head, root / "head")
     results = {key: [] for key in versions}
-    for i in range(args.pairs):
+    if args.extend:
+        prior = json.loads(Path(args.extend).read_text("utf-8"))
+        for field in ("case", "base", "head", "previous", "held"):
+            if prior[field] != getattr(args, field):
+                raise ValueError(f"Cannot extend series with different {field}")
+        if args.head == "work" or list(prior["results"]) != list(versions):
+            raise ValueError("Extension requires the same fixed revisions")
+        results = prior["results"]
+        if len({len(rows) for rows in results.values()}) != 1 or len(results["base"]) >= args.pairs:
+            raise ValueError("Expected complete prior pairs and a larger total")
+    for i in range(len(results["base"]), args.pairs):
         order = list(versions)
         if i % 2:
             order.reverse()
@@ -603,6 +613,7 @@ def main():
     parser.add_argument("--base", default=BASE)
     parser.add_argument("--head", default="work")
     parser.add_argument("--previous", help="Also interleave the preceding implementation in each pair")
+    parser.add_argument("--extend", help="Keep all earlier pairs from this JSON and continue to --pairs total")
     parser.add_argument("--held", action="store_true", help="use the held-out input")
     parser.add_argument("--pairs", type=int, default=7)
     parser.add_argument("--solo", action="store_true", help="baseline only")

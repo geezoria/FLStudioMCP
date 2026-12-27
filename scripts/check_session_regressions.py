@@ -1,0 +1,59 @@
+"""Exercise the same safety assertions against archived main and the candidate (offline)."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+from measure_workflows import snapshot
+from session_report import BASE
+
+CASES = (
+    "test_file_bridge.py::test_clear_then_add_is_one_reversible_replacement",
+    "test_tools_project_v11.py::test_peer_cannot_append_unapproved_edits",
+    "test_r3_server_ux_fixes.py::test_version_rollback_resolves_head_in_summary",
+    "test_r3_server_ux_fixes.py::test_missing_head_cannot_approve_a_future_version",
+    "test_sound_design.py::test_same_name_and_count_cannot_move_a_cutoff_plan_to_master_volume",
+    "test_sound_design.py::test_bad_value_never_publishes_zero_in_a_patch",
+    "test_setup_service.py::test_install_reports_unfinished_midi_steps",
+)
+
+
+def run(ref, folder):
+    tests = Path(__file__).resolve().parents[1] / "tests"
+    source = snapshot(ref, folder / "tree")
+    report = folder / "result.xml"
+    env = dict(os.environ, PYTHONPATH=str(source), PYTHONUTF8="1",
+               FLMCP_STATE_DIR=str(folder / "state"), FLMCP_BRIDGE_DIR=str(folder / "bridge"),
+               FLMCP_JOURNAL_PERSIST="0")
+    # native_piano_roll places the script and the queue together in pytest's tmp_path.
+    for key in ("FLMCP_PIANO_ROLL_DIR", "FLMCP_USER_DATA_DIR"):
+        env.pop(key, None)
+    # Verify the path even when another checkout is installed in editable mode.
+    subprocess.run([sys.executable, "-c", "import fl_studio_mcp as m, pathlib, sys; "
+                    "assert pathlib.Path(m.__file__).resolve().parents[1] == pathlib.Path(sys.argv[1])",
+                    str(source)], cwd=folder, env=env, check=True)
+    proc = subprocess.run([sys.executable, "-m", "pytest", "-qo", "pythonpath=", "--tb=short",
+                           f"--junitxml={report}", *(str(tests / case) for case in CASES)], cwd=folder, env=env)
+    if proc.returncode not in (0, 1):
+        proc.check_returncode()
+    rows = ET.parse(report).findall(".//testcase")
+    assert rows and not any(r.find("error") is not None or r.find("skipped") is not None for r in rows)
+    return {r.get("name"): r.find("failure") is None for r in rows}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--head", default="HEAD")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
+        before = run(BASE, Path(old))
+        after = run(args.head, Path(new))
+    assert before.keys() == after.keys()
+    for name in before:
+        print(name, before[name], "->", after[name])
+    assert all(after.values())
