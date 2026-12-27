@@ -103,6 +103,7 @@ not estimate sampling uncertainty across users.
 | Fifth review, server capabilities | 4/4 | 4/4 | 0 pp |
 | Sixth review, explicit totals | 4/4 | 4/4 | 0 pp |
 | Seventh review, session capabilities and extras | 6/6 | 6/6 | 0 pp |
+| Eighth review, project metadata reports | 3/3 | 3/3 | 0 pp |
 
 Review caught two errors in the first evaluation. The fader setter expects
 an absolute target, so the control now asks for −2 dB instead of a relative
@@ -147,7 +148,13 @@ the first result. Search indexes tool descriptions. I restored the original
 wording and described the new option in its parameter schema. Run
 `python scripts/measure_workflows.py agent --held --pairs 3 --base e5a2d96`
 to check that repair (0/6 → 6/6).
-All 41 review cases are regression controls and do not count as new gains.
+
+An eighth review found that mentioning metadata in the new ping option's
+help text displaced the project metadata tool. Parameters marked as response
+options keep their full schema and help but contribute no search terms. Run
+`python scripts/measure_workflows.py agent --held --pairs 3 --base 0309d49`
+to check that repair (0/3 → 3/3).
+All 44 review cases are regression controls and do not count as new gains.
 The driver also clears any inherited journal path and disables journal persistence
 in worker processes.
 
@@ -156,7 +163,7 @@ written with the initial harness. A separate agent supplied the third without
 seeing the search code, benchmark or proposed ranking rule. It includes more
 implicit verbs. Its misses remain in the score.
 Ranking itself adds no catalog entries or parameters. Peak memory in the
-held-out comparison after review was 92.4 → 90.9 MiB. This rule only gives an intent
+held-out comparison after review was 92.7 → 90.8 MiB. This rule only gives an intent
 boost when the collection is explicit. Slang, filters and complex requests may
 still need another search. It does not execute the top result.
 

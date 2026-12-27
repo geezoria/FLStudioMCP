@@ -30,7 +30,7 @@ from ._compact import (
     compact_args_schema,
     register_compact_routers,
 )
-from ._meta import ToolRegistrar, ToolSpec
+from ._meta import ResponseOption, ToolRegistrar, ToolSpec
 
 log = logging.getLogger(__name__)
 
@@ -1343,8 +1343,10 @@ def _extract_param_metadata(fn: Any) -> tuple[list[str], list[str], list[str]]:
     for pname, param in sig.parameters.items():
         if pname == "ctx" or str(param.annotation).endswith("Context"):
             continue
-        param_names.append(pname)
         ann = hints.get(pname, param.annotation)
+        if get_origin(ann) is Annotated and ResponseOption in get_args(ann)[1:]:
+            continue
+        param_names.append(pname)
         _walk_ann(ann)
     return param_names, literal_values, field_descs
 

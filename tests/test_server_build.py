@@ -374,10 +374,23 @@ def test_ping_flags_outdated_bridge_and_introspect_filters(monkeypatch):
     run(exercise)
 
 
-def test_search_finds_direct_health_and_capability_checks():
+def test_response_options_leave_search_terms_unchanged():
+    from test_fl_windows import Registrar
+    from fl_studio_mcp.tools._toolsets import _extract_param_metadata
+
+    reg = Registrar()
+    meta_tools.register(reg, lambda: {})
+    assert _extract_param_metadata(reg.tools["fl_ping"]) == ([], [], [])
+    names, actions, descriptions = _extract_param_metadata(reg.tools["fl_setup"])
+    assert "action" in names and "install_bridge" in actions and descriptions
+
+
+def test_search_distinguishes_bridge_capabilities_from_project_reports():
     async def exercise():
         async with Client(build_app(toolsets="compact")) as client:
-            assert "fl_ping" in {t.name for t in (await client.list_tools()).tools}
+            schemas = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+            option = schemas["fl_ping"]["properties"]["include_notes"]
+            assert option["default"] is True and option["description"]
             for query in (
                 "show server capabilities", "list server capability groups",
                 "list optional extras", "show capture capabilities",
@@ -389,6 +402,13 @@ def test_search_finds_direct_health_and_capability_checks():
                 first = result.structured_content["tools"][0]
                 assert first["name"] == "fl_ping", (query, first["name"])
                 assert first["flat_enabled"] and first["availability"] in {"direct", "direct_and_router"}
+
+            for query in ("report the project metadata", "project metadata report",
+                          "report project metadata and counts"):
+                result = await client.call_tool("fl_search_tools", {"query": query})
+                first = result.structured_content["tools"][0]
+                assert first["name"] == "project_metadata", (query, first["name"])
+                assert first["router"] == "fl_project" and first["router_action"] == "metadata"
 
     run(exercise)
 

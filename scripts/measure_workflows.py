@@ -154,6 +154,11 @@ fl_ping report optional extras and capture backends
 fl_ping show available optional audio extras
 fl_ping display current capabilities
 """
+PROJECT_REPORTS = """
+project_metadata report the project metadata
+project_metadata project metadata report
+project_metadata report project metadata and counts
+"""
 
 
 def digest(data):
@@ -231,6 +236,7 @@ async def agent(held):
             ("review", REVIEW), ("recheck", RECHECK), ("compound", COMPOUND),
             ("qualified", QUALIFIED), ("instructions", INSTRUCTIONS), ("capabilities", CAPABILITIES),
             ("totals", TOTALS), ("session_capabilities", SESSION_CAPABILITIES),
+            ("project_reports", PROJECT_REPORTS),
         ]
         if held:
             groups.append(("blind", BLIND))
