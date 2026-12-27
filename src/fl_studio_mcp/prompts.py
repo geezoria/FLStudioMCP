@@ -10,7 +10,8 @@ from mcp.types import Completion, CompletionArgument, CompletionContext, PromptR
 from pydantic import Field
 
 _START = (
-    "Start with fl_ping. Use native compact domain routers (default `compact` mode, e.g. "
+    "Start with fl_ping. Pass include_notes=False for health checks. "
+    "Use native compact domain routers (default `compact` mode, e.g. "
     "`fl_mixer(action='diagnose')`, `fl_flp(action='inspect_flp')`, `fl_compose(action='compose_variations')`, "
     "`fl_audio(action='build_kit')`, `fl_project(action='setup', args={'action': 'check'})`); flat names "
     "in parentheses work when `FLMCP_TOOLSETS=all` or enabled via `fl_enable_toolsets`. Meta tools "

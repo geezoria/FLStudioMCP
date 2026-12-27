@@ -12,7 +12,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `fl_ping` |  | read | Check FL Studio MIDI bridge connectivity and piano-roll script availability. |
+| `fl_ping` | include_notes? | read | Check FL Studio MIDI bridge connectivity and piano-roll script availability. |
 | `fl_list_toolsets` |  | read | List enabled fLMCP toolsets, presets, compact router status, disabled tools, and startup configuration. |
 | `fl_search_tools` | query?, group?, include_params?, limit?, full_schema? | read | Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full schemas into context. |
 | `fl_enable_toolsets` | enable?, disable? | write | Add or remove fLMCP tool groups, presets, or individual tools dynamically on the live session and emit `tools/list_changed`. |
@@ -32,7 +32,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `fl_ping` |  | read | Check FL Studio MIDI bridge connectivity and piano-roll script availability. |
+| `fl_ping` | include_notes? | read | Check FL Studio MIDI bridge connectivity and piano-roll script availability. |
 | `fl_setup` | action?, dry_run?, force_while_running?, test_piano_roll?, test_audio_loopback?, timeout_sec?, index_factory_patches? | write | Check, repair, install, update or live self-test the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]`, `flmcp doctor --self-test`, and `flmcp install`). |
 | `fl_reconnect` |  | write | Reset the controller bridge client connection and return the refreshed health status. |
 | `fl_bridge_info` |  | read | Retrieve detailed runtime metadata from the live FL Studio MIDI bridge. |

@@ -779,6 +779,8 @@ async def main(args: argparse.Namespace) -> int:
                 print("Start FL with the fLMCP Bridge enabled; `python -m fl_studio_mcp doctor` explains why.")
                 return 2
             started = time.monotonic()
+            await c.expect("fl_ping", lambda d: d["midi_bridge"]["online"] and
+                           "notes" not in (d["piano_roll"]["last_state"] or {}), include_notes=False)
             if args.flp:
                 await c.expect("project_inspect_flp", lambda d: d["ppq"] > 0 and not d["warnings"], path=args.flp)
                 await c.expect(

@@ -668,7 +668,7 @@ def build_app(
         website_url="https://github.com/geezoria/FLStudioMCP",
         version=__version__,
         instructions=(
-            "Start with `fl_ping` to verify bridge health, capabilities, and piano-roll availability. "
+            "Start with `fl_ping` (include_notes=False) to verify bridge health, capabilities, and piano-roll availability. "
             "Default `compact` mode exposes 15 tools: 4 discovery (`fl_ping`, `fl_list_toolsets`, "
             "`fl_search_tools`, `fl_enable_toolsets`) and 11 domain routers (`fl_transport`, "
             "`fl_patterns`, `fl_channels`, `fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, "

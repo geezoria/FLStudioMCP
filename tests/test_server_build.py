@@ -374,6 +374,30 @@ def test_ping_flags_outdated_bridge_and_introspect_filters(monkeypatch):
     run(exercise)
 
 
+def test_ping_can_omit_cached_notes_without_altering_state(monkeypatch):
+    state = {"noteCount": 1, "notes": [{"midi": 64}], "ppq": 96, "warnings": ["old"]}
+    monkeypatch.setattr(meta_tools, "pr_state", lambda: state)
+    monkeypatch.setattr(meta_tools, "_midi_status", lambda **kw: {"online": False})
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            short = await client.call_tool("fl_ping", {"include_notes": False})
+            full = await client.call_tool("fl_ping")
+            assert not short.is_error and not full.is_error
+            expected = full.structured_content
+            cached = expected["piano_roll"]["last_state"]
+            assert cached == state and cached.pop("notes") == [{"midi": 64}]
+            cached["notes_omitted"] = 1
+            assert short.structured_content == json.loads(short.content[0].text) == expected
+
+            for other in (None, {"error": "failed export"}):
+                monkeypatch.setattr(meta_tools, "pr_state", lambda: other)
+                result = await client.call_tool("fl_ping", {"include_notes": False})
+                assert result.structured_content["piano_roll"]["last_state"] == other
+
+    run(exercise)
+
+
 def test_tool_errors_reach_the_model(monkeypatch):
     from fl_studio_mcp.protocol import RPCError
     from fl_studio_mcp.tools import mixer as mixer_tools
