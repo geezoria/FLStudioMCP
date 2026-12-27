@@ -111,9 +111,9 @@ def _fl_major(fl_name: Any) -> int | None:
     return val - 2000 if 2000 <= val < 2100 else val
 
 
-def _loopmidi_port_succeeded(status: str) -> bool:
-    low = str(status or "").casefold()
-    return "is available" in low or "exists" in low
+def _loopmidi_port_succeeded(status: str, port: str) -> bool:
+    # A failure or a pending registration can contain "exists" in the port name.
+    return status in (f"MIDI port '{port}' exists", f"loopMIDI port '{port}' is available")
 
 
 def _controller_rows() -> tuple[list[dict[str, Any]], str | None]:
@@ -599,13 +599,26 @@ def setup_install_bridge(*, dry_run: bool = False, force_while_running: bool = F
 
     wake, _outs = _wake_port()
     port = _controller_port(wake)
+    problems = []
     if sys.platform == "win32" and not dry_run:
-        result["midi_port"] = cli.ensure_loopmidi_port(port)
-    result["controller"] = _assign_controller(port, dry_run=dry_run, fl_running=instances,
-                                              force=force_while_running)
+        try:
+            result["midi_port"] = cli.ensure_loopmidi_port(port)
+        except OSError as exc:
+            result["midi_port"] = f"Could not prepare MIDI port {port!r}: {exc}"
+            result["controller"] = {"port": port, "assigned": False, "skipped": "port_error"}
+        if not _loopmidi_port_succeeded(result["midi_port"], port):
+            problems.append(f"{result['midi_port']}. Check MIDI output {port!r} before retrying.")
+    if "controller" not in result:
+        result["controller"] = _assign_controller(port, dry_run=dry_run, fl_running=instances,
+                                                  force=force_while_running)
+    controller = result["controller"]
+    if not dry_run and not controller["assigned"] and not controller.get("skipped"):
+        problems.append(controller["hint"])
+    if problems:
+        result.update(ok=False, error="midi_setup_incomplete", hint=" ".join(problems))
     changed = any(f["action"] != "keep" for f in files)
     result["restart_required"] = bool(instances) and changed
-    steps = []
+    steps = list(problems)
     if dry_run:
         if result["controller"].get("skipped") == "fl_running":
             steps.append("Dry run: nothing was changed. Save and close FL Studio, then run "
@@ -617,7 +630,7 @@ def setup_install_bridge(*, dry_run: bool = False, force_while_running: bool = F
         steps.append("Save and close FL Studio, then run fl_setup(action='install_bridge') again to assign the controller.")
     elif instances and changed:
         steps.append("Restart FL Studio so it loads the new bridge script.")
-    else:
+    elif not problems:
         steps.append("Start FL Studio, then ask the assistant to ping it.")
     result["next_steps"] = steps
     return result
@@ -715,7 +728,7 @@ def setup_fix(*, dry_run: bool = False, index_factory_patches: bool = False) -> 
                 actions.append({"action": "create_loopmidi_port", "done": False, "port": port,
                                 "error": str(exc)})
             else:
-                actions.append({"action": "create_loopmidi_port", "done": _loopmidi_port_succeeded(status),
+                actions.append({"action": "create_loopmidi_port", "done": _loopmidi_port_succeeded(status, port),
                                 "port": port, "status": status})
 
     if fixable & _CONTROLLER_ISSUES:

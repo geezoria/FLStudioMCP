@@ -174,6 +174,35 @@ def test_install_dry_run_and_closed_fl(fl):
     assert fl.loopmidi_calls == ["fLMCP"]
 
 
+@pytest.mark.parametrize("failure", ["missing", "pending", "controller", "empty", "mac", "both", "port_error"])
+def test_install_reports_unfinished_midi_steps(fl, monkeypatch, failure):
+    def denied(port):
+        raise PermissionError("MIDI settings locked")
+
+    if failure == "mac":
+        monkeypatch.setattr(sys, "platform", "darwin")
+    if failure == "port_error":
+        monkeypatch.setattr(cli, "ensure_loopmidi_port", denied)
+    if failure in ("missing", "pending", "both"):
+        fl.outputs = []
+        status = "registered port 'exists'. Restart loopMIDI." if failure == "pending" else "loopMIDI not installed"
+        monkeypatch.setattr(cli, "ensure_loopmidi_port", lambda port: status)
+    if failure in ("controller", "both", "mac"):
+        monkeypatch.setattr(cli, "enable_fl_controller", denied)
+    if failure == "empty":
+        monkeypatch.setattr(cli, "enable_fl_controller", lambda port: [])
+    result = setup_service.setup_install_bridge()
+    assert not result["ok"] and result["error"] == "midi_setup_incomplete"
+    assert _installed_bridge().is_file() and all(item["done"] for item in result["files"])
+    if failure in ("missing", "pending", "both"):
+        assert status in result["hint"]
+    if failure in ("controller", "empty", "mac", "both"):
+        assert result["controller"]["hint"] in result["hint"]
+    if failure == "port_error":
+        assert not fl.enabled and "MIDI settings locked" in result["hint"]
+    assert not any("ask the assistant to ping" in line for line in result["next_steps"])
+
+
 def test_install_without_fl_settings_folder(fl, tmp_path, monkeypatch):
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "nowhere"))
     result = setup_service.setup_install_bridge()

@@ -7,6 +7,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Bridge installation keeps the file-copy receipt and reports incomplete MIDI setup with recovery steps when a port or controller assignment fails.
+
 - Patch snapshots read values and control labels together. Cached mappings check live labels before use and incomplete reads fail instead of substituting zero.
 
 - Compact named targets wake idle FL sessions and include inserts whose names start with "Insert ". Two names in one call share a single lookup.

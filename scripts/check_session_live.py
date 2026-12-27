@@ -36,6 +36,9 @@ async def check(pid):
                 raise RuntimeError(f"{name}: {str(result.content)[:350]}")
             return data
 
+        plan = await call("fl_setup", action="install_bridge", dry_run=True)
+        assert plan["controller"]["skipped"] == "fl_running" and all(f["action"] == "keep" for f in plan["files"])
+        print("PASS matching scripts, controller skipped while FL runs", flush=True)
         before = await call("mixer_track_info", track=1)
         await call("mixer_mute", track=1, mute=not before["is_muted"], failure=True)
         assert before == await call("mixer_track_info", track=1)
