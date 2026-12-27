@@ -17,6 +17,17 @@ from fl_studio_mcp.flbench import BENCHMARK_TASKS, CATEGORIES, format_markdown_r
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_synth_fixture_returns_count_and_exact_page_for_batched_reads():
+    from fl_studio_mcp.flbench._common import _FakeSynthClient
+
+    client = _FakeSynthClient()
+    rows = client.call_batch([("plugins.name", {}), ("plugins.params", {"offset": 1, "limit": 2})])
+    assert rows == [
+        {"ok": True, "result": {"name": "Serum"}},
+        {"ok": True, "result": {"total": len(client.params), "params": client.params[1:3]}},
+    ]
+
+
 def test_registry_has_100_unique_tasks_in_20_categories() -> None:
     assert len(BENCHMARK_TASKS) == 100
     ids = [t.id for t in BENCHMARK_TASKS]

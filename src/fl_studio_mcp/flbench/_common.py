@@ -269,7 +269,7 @@ class _FakeSynthClient:
         if action == "plugins.params":
             off = p.get("offset", 0)
             lim = p.get("limit", 128)
-            return {"params": self.params[off : off + lim]}
+            return {"total": len(self.params), "params": self.params[off : off + lim]}
         if action == "plugins.getParam":
             row = self.params[p["param"]]
             return {"value": row["value"], "value_string": row["value_string"]}
@@ -278,14 +278,11 @@ class _FakeSynthClient:
     def call_batch(self, actions: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
         out = []
         for act, p in actions:
-            if act == "plugins.getParam":
-                row = self.params[p["param"]]
-                out.append({"ok": True, "result": {"value": row["value"], "value_string": row["value_string"]}})
-            elif act == "plugins.setParam":
+            if act == "plugins.setParam":
                 self.params[p["param"]]["value"] = float(p["value"])
                 out.append({"ok": True, "result": {}})
             else:
-                out.append({"ok": True, "result": {}})
+                out.append({"ok": True, "result": self.call(act, **p)})
         return out
 
 
