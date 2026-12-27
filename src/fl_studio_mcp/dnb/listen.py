@@ -20,6 +20,7 @@ RATE = SR // 2
 HOP = 256
 FRAME_S = HOP / RATE
 _WINDOW = 1024
+_YIN_BLOCK = 128
 _LOW_HZ, _HIGH_HZ = 60.0, 1900.0
 
 
@@ -55,7 +56,7 @@ def _yin(x: Any) -> Any:
     size = fft.next_fast_len(_WINDOW + 2 * lags)
     # Each row is independent. Bound the scratch space for the two spectra
     # and cumulative power instead of retaining a full take's worth of each.
-    block = 128
+    block = _YIN_BLOCK
     if len(frames) <= block:
         return _yin_frames(frames, size, lags)
     first = _yin_frames(frames[:block], size, lags)
@@ -102,7 +103,9 @@ def _path(cost: Any) -> Any:
     # in ascending order so argmin picks the same origin for tied glides.
     shifts = np.arange(-reach, reach + 1)
     source = np.clip(index[:, None] + shifts, 0, bins - 1)
-    fees = np.abs(shifts) * _GLIDE
+    # Match the scalar promotion of total[source] + Python float, including
+    # float32 ties. Production paths through follow() use float64.
+    fees = (np.abs(shifts) * _GLIDE).astype(np.result_type(total, _GLIDE), copy=False)
     for t in range(1, count):
         best = int(total.argmin())
         jump = total[best] + _JUMP

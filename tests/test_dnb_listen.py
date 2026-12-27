@@ -28,6 +28,12 @@ def test_pitch_blocks_keep_every_lag_at_boundaries(dtype):
     assert actual.dtype == expected.dtype
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pitch_path_glide_tie_uses_first_predecessor(dtype):
+    cost = np.array([[0, .04], [.08, 0]], dtype=dtype)
+    assert listen._path(cost).tolist() == [0, 1]
+
+
 def test_pitch_path_matches_exhaustive_search():
     """Compare with all possible predecessors, including boundary bins and ties."""
     rng = np.random.default_rng(38)
