@@ -12,6 +12,7 @@ import tempfile
 from uuid import uuid4
 
 from .bridge_client import get_client
+from .plugin_reads import inventories
 
 
 _RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL",
@@ -83,26 +84,19 @@ def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     reads = [("mixer.checkpointTrack", {"track": i}) for i in selected]
     for state in _actions(client, reads):
         tracks[str(state["index"])] = state
-        if include_plugin_params:
-            for slot, fx in state["slots"].items():
-                loc = {"index": state["index"], "slot": int(slot), "location": "mixer"}
-                params = {}
-                while True:
-                    result = client.call("plugins.params", **loc, offset=len(params), limit=128)
-                    if result.get("ok") is False:
-                        raise ValueError(result.get("error", "Could not read plugin"))
-                    offset = len(params)
-                    for p in result["params"]:
-                        if "value" not in p:
-                            raise ValueError(f"Could not capture parameter {p['idx']} of {fx['name']}")
-                        params[str(p["idx"])] = {"name": p["name"], "value": p["value"]}
-                    if len(params) == result["total"]:
-                        break
-                    if len(params) <= offset or len(params) > result["total"]:
-                        raise ValueError("Plugin parameter list changed during capture")
-                fx["params"] = params
     if set(tracks) != {str(i) for i in selected}:
         raise ValueError("Mixer layout changed during capture")
+    if include_plugin_params:
+        locations = []
+        effects = []
+        for state in tracks.values():
+            for slot, fx in state["slots"].items():
+                locations.append({"index": state["index"], "slot": int(slot), "location": "mixer"})
+                effects.append(fx)
+        for fx, (name, _, rows) in zip(effects, inventories(client, locations), strict=True):
+            if name != fx["name"]:
+                raise ValueError("Plugin changed during capture")
+            fx["params"] = {str(p["idx"]): {"name": p["name"], "value": p["value"]} for p in rows}
     checkpoint = {"schema": 1, "project": metadata.get("title"), "tracks": tracks,
                   "include_plugin_params": include_plugin_params, "mixer_track_count": count}
     if is_scoped:

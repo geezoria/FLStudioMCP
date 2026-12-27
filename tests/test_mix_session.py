@@ -43,7 +43,11 @@ class Mixer:
     def call_batch(self, actions):
         out = []
         for a, p in actions:
-            if a == "mixer.checkpointTrack":
+            if a == "plugins.name":
+                value = {"name": self.track["slots"][str(p["slot"])]["name"]}
+            elif a == "plugins.params":
+                value = self.call(a, **p)
+            elif a == "mixer.checkpointTrack":
                 value = deepcopy(self.track) if p["track"] else {
                     **self.track, "index": 0, "name": "Master", "slots": {}, "routes": None}
             else:
@@ -218,3 +222,56 @@ def test_delete_and_prune_checkpoints(mixer):
         ms.delete("manual-keep")
     with pytest.raises(ValueError):
         ms.prune(keep=-1)
+
+
+@pytest.mark.parametrize("broken", ["missing", "error", "name", "total", "gap", "nonfinite", "short"])
+def test_failed_plugin_read_does_not_publish_checkpoint(mixer, broken):
+    original = mixer.call_batch
+
+    def corrupt(actions):
+        rows = original(actions)
+        if actions[0][0] == "plugins.name" and actions[1][1]["offset"]:
+            page = rows[1]["result"]
+            if broken == "missing":
+                rows.pop()
+            elif broken == "error":
+                rows[1] = {"ok": False, "error": "plugin unavailable"}
+            elif broken == "name":
+                rows[0]["result"]["name"] = "Reverb"
+            elif broken == "total":
+                page["total"] += 1
+            elif broken == "gap":
+                page["params"][0]["idx"] += 1
+            elif broken == "nonfinite":
+                page["params"][0]["value"] = float("nan")
+            else:
+                page["params"].pop()
+        return rows
+
+    mixer.call_batch = corrupt
+    with pytest.raises(ValueError):
+        ms.save("incomplete")
+    assert not ms._path("incomplete").exists()
+    assert not mixer.writes
+
+
+def test_checkpoint_batches_at_most_four_pages_in_slot_order(mixer):
+    mixer.track["slots"] = {str(i): {"name": f"FX {i}"} for i in range(6)}
+    original = mixer.call_batch
+    reads = []
+
+    def spy(actions):
+        rows = original(actions)
+        if actions[0][0] == "plugins.name":
+            reads.append([(p["slot"], p["offset"]) for a, p in actions if a == "plugins.params"])
+            for (_, params), row in zip(actions[1::2], rows[1::2]):
+                for item in row["result"]["params"]:
+                    item["name"] = f"{params['slot']}-{item['idx']}"
+        return rows
+
+    mixer.call_batch = spy
+    slots = ms.capture()["tracks"]["1"]["slots"]
+    assert [len(r) for r in reads] == [4, 4, 2, 2]
+    for slot, fx in slots.items():
+        assert fx["params"]["131"] == {"name": f"{slot}-131", "value": .4}
+    assert not mixer.writes

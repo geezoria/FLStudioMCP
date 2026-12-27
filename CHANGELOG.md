@@ -15,6 +15,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Changed
 
+- Mixer checkpoints read up to four plugin parameter pages per wake and reject partial captures or changed plugin names.
+
 - FLP and MIDI readers size their buffers to the file and still enforce the byte limit if the file grows.
 
 - DnB mastering reduces true peaks across channels and oversampling phases in place, keeping the same filter and ceiling.
