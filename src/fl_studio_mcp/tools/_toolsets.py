@@ -1386,9 +1386,9 @@ def _collection_intent(tokens: list[str]) -> str | None:
     if len(subjects) != 1:
         return None
     subject = subjects.pop()
-    if words & {"param", "parameter", "preset", "editor", "automation", "clip", "pattern",
+    if words & {"param", "parameter", "preset", "editor", "ui", "window", "automation", "clip", "pattern",
                 "note", "marker", "send", "route", "routing", "level", "volume", "meter",
-                "pan", "peak", "record", "undo", "history"}:
+                "pan", "peak", "record", "undo", "history", "chain", "checkpoint", "version"}:
         return None
     if words & {"slot", "effect", "fx", "plugin"}:
         return "mixer_fx_slots" if listing and subject == "mixer" else None
@@ -1398,15 +1398,18 @@ def _collection_intent(tokens: list[str]) -> str | None:
     mute, solo, rename, color, count, show = _COLLECTION_OPS[subject]
     if "count" in words or {"how", "many"} <= words:
         action = count
-    elif listing and set(tokens) & {"all", "every", "each", "tracks", "inserts", "channels", "lanes"}:
+    elif listing and set(tokens) & {"every", "each", "tracks", "inserts", "channels", "lanes"}:
         action = show
-    elif listing or words & {"get", "which", "what", "is", "are", "find", "check", "status"}:
+    elif listing or words & {"get", "which", "what", "is", "are", "find", "check", "status",
+                             "all", "every", "each", "by", "bulk", "matching"}:
+        return None
+    elif set(tokens) & {"tracks", "inserts", "channels", "lanes"}:
         return None
     elif words & {"mute", "unmute"}:
         action = mute
     elif words & {"solo", "unsolo"}:
         action = solo
-    elif "rename" in words or ("name" in words and words & {"set", "change"}):
+    elif "rename" in words or ("name" in words and "color" not in words and words & {"set", "change"}):
         action = rename
     elif "color" in words and words & {"set", "change", "make", "to"}:
         action = color

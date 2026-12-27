@@ -391,6 +391,11 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                 ("show steps on channel 5", "channel_get_step_sequence"),
                 ("list all playlist markers", "playlist_list_markers"),
                 ("list the plugins on mixer track 2", "mixer_fx_slots"),
+                ("unmute all mixer inserts", "mixer_bulk"),
+                ("set color for mixer tracks by name", "mixer_bulk"),
+                ("list all mixer checkpoints", "mix_checkpoint_list"),
+                ("list all mixer chains", "mixer_list_chains"),
+                ("show the plugin UI on mixer track 5", "plugin_show_editor"),
             ):
                 result = await client.call_tool("fl_search_tools", {"query": query})
                 first = result.structured_content["tools"][0]
