@@ -16,6 +16,37 @@ from fl_studio_mcp.server import build_app
 from fl_studio_mcp.tools import meta as meta_tools, piano_roll
 
 
+def test_json_text_only_compacts_sdk_duplicates():
+    from mcp.types import CallToolResult, TextContent
+    from pydantic_core import to_json
+    from fl_studio_mcp.server import _compact_json_text
+
+    data = {"notes": [{"title": "Činely\n   \t", "pan": -0.02, "solo": False}] * 16}
+    pretty = to_json(data, indent=2).decode()
+    compact = to_json(data).decode()
+    for text, error, count, expected in [
+        (pretty, False, 1, compact), (pretty, True, 1, pretty),
+        (pretty, False, 2, pretty), (pretty + " details", False, 1, pretty + " details"),
+    ]:
+        result = CallToolResult(content=[TextContent(type="text", text=text) for _ in range(count)],
+                                structured_content=data, is_error=error)
+        payload = result.model_dump(by_alias=True)
+        _compact_json_text(payload)
+        assert [block["text"] for block in payload["content"]] == [expected] * count
+        assert payload["structuredContent"] == data
+    assert json.loads(compact) == data
+
+
+def test_search_json_text_is_compact_over_mcp():
+    async def exercise():
+        async with Client(build_app()) as client:
+            res = await client.call_tool("fl_search_tools", {"query": "level"})
+            assert json.loads(res.content[0].text) == res.structured_content
+            assert "\n" not in res.content[0].text
+
+    run(exercise)
+
+
 @pytest.fixture(autouse=True)
 def default_toolsets(monkeypatch):
     monkeypatch.setenv("FLMCP_TOOLSETS", "all")
