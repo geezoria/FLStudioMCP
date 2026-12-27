@@ -1367,6 +1367,54 @@ class _ToolDoc:
     dl: float
 
 
+# These operations share vocabulary across three independent collections.
+# Resolve an explicit subject before fuzzy matching can turn names into verbs.
+_COLLECTION_OPS = {
+    #             mute          solo          rename            color              count          list
+    "playlist": ("mute_track", "solo_track", "set_track_name", "set_track_color", "track_count", "all_tracks"),
+    "mixer":    ("mute",       "solo",       "set_name",       "set_color",       "count",       "all_tracks"),
+    "channel":  ("mute",       "solo",       "set_name",       "set_color",       "count",       "all"),
+}
+
+
+def _collection_intent(tokens: list[str]) -> str | None:
+    words = {_stem(t) for t in tokens}
+    subjects = words.intersection(_COLLECTION_OPS)
+    listing = bool(words & {"list", "show", "display", "enumerate"})
+    if subjects == {"channel", "mixer"} and "route" in words and "to" in words:
+        return "channel_route_to_mixer"
+    if len(subjects) != 1:
+        return None
+    subject = subjects.pop()
+    if words & {"param", "parameter", "preset", "editor", "automation", "clip", "pattern",
+                "note", "marker", "send", "route", "routing", "level", "volume", "meter",
+                "pan", "peak", "record", "undo", "history"}:
+        return None
+    if words & {"slot", "effect", "fx", "plugin"}:
+        return "mixer_fx_slots" if listing and subject == "mixer" else None
+    if "step" in words:
+        return "channel_get_step_sequence" if listing and subject == "channel" else None
+
+    mute, solo, rename, color, count, show = _COLLECTION_OPS[subject]
+    if "count" in words or {"how", "many"} <= words:
+        action = count
+    elif listing and set(tokens) & {"all", "every", "each", "tracks", "inserts", "channels", "lanes"}:
+        action = show
+    elif listing or words & {"get", "which", "what", "is", "are", "find", "check", "status"}:
+        return None
+    elif words & {"mute", "unmute"}:
+        action = mute
+    elif words & {"solo", "unsolo"}:
+        action = solo
+    elif "rename" in words or ("name" in words and words & {"set", "change"}):
+        action = rename
+    elif "color" in words and words & {"set", "change", "make", "to"}:
+        action = color
+    else:
+        return None
+    return f"{subject}_{action}"
+
+
 class _SearchIndex:
     """In-memory BM25 + field-weighted producer search index built lazily from the tool catalog."""
 
@@ -1857,7 +1905,10 @@ class _SearchIndex:
         ):
             intent_boosts["audio_analyze"] = intent_boosts.get("audio_analyze", 0.0) + 24.0
 
-        if "mute" in q_match_set:
+        target = _collection_intent(raw_tokens)
+        if target:
+            intent_boosts[target] = intent_boosts.get(target, 0.0) + 32.0
+        elif "mute" in q_match_set:
             if "channel" in q_match_set and "track" not in q_match_set:
                 intent_boosts["channel_mute"] = intent_boosts.get("channel_mute", 0.0) + 20.0
                 intent_boosts["mixer_mute"] = intent_boosts.get("mixer_mute", 0.0) + 12.0
@@ -1865,7 +1916,7 @@ class _SearchIndex:
                 intent_boosts["mixer_mute"] = intent_boosts.get("mixer_mute", 0.0) + 18.0
                 intent_boosts["channel_mute"] = intent_boosts.get("channel_mute", 0.0) + 14.0
 
-        if "solo" in q_match_set:
+        if not target and "solo" in q_match_set:
             if "channel" in q_match_set and "track" not in q_match_set:
                 intent_boosts["channel_solo"] = intent_boosts.get("channel_solo", 0.0) + 20.0
                 intent_boosts["mixer_solo"] = intent_boosts.get("mixer_solo", 0.0) + 12.0

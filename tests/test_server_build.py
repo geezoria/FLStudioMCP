@@ -374,6 +374,32 @@ def test_ping_flags_outdated_bridge_and_introspect_filters(monkeypatch):
     run(exercise)
 
 
+def test_search_distinguishes_tracks_channels_and_their_contents():
+    from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
+
+    for query in ("show mixer track 2", "rename a playlist marker", "is channel 4 muted",
+                  "set the note colour on a channel", "show all mixer sends",
+                  "mute the effect in mixer slot 2", "count patterns on playlist track 9"):
+        assert _collection_intent(_tokenize_raw(query)) is None
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            for query, name in (
+                ("mute the selected playlist lane", "playlist_mute_track"),
+                ("list the mixer tracks please", "mixer_all_tracks"),
+                ("rename rack channel 7", "channel_set_name"),
+                ("show steps on channel 5", "channel_get_step_sequence"),
+                ("list all playlist markers", "playlist_list_markers"),
+                ("list the plugins on mixer track 2", "mixer_fx_slots"),
+            ):
+                result = await client.call_tool("fl_search_tools", {"query": query})
+                first = result.structured_content["tools"][0]
+                assert first["name"] == name, (query, first["name"])
+                assert first["router"] and first["router_action"]
+
+    run(exercise)
+
+
 def test_ping_can_omit_cached_notes_without_altering_state(monkeypatch):
     state = {"noteCount": 1, "notes": [{"midi": 64}], "ppq": 96, "warnings": ["old"]}
     monkeypatch.setattr(meta_tools, "pr_state", lambda: state)

@@ -61,6 +61,28 @@ mixer_all_tracks list the tracks on my mixer
 mixer_count count all tracks in the mixer
 mixer_mute I need the reverb insert muted in my mixer
 """
+# Additional independent paraphrases written without seeing the ranking rule
+# or the above tasks. Recorded separately to expose limits with less literal verbs.
+BLIND = """
+playlist_mute_track Could you silence track 8 in the Playlist for now?
+mixer_solo Let me hear just the bass insert in the mixer.
+channel_set_name Call the second channel in the Channel Rack Glass Keys.
+playlist_track_count How many tracks does the Playlist have altogether?
+mixer_set_color Make mixer insert 6 dark green.
+channel_all What's in my Channel Rack? Show me the full list.
+playlist_solo_track Solo the backing vocals lane in the Playlist.
+mixer_mute Mute insert 5 on the mixer.
+channel_count How many channels are in my Channel Rack?
+playlist_set_track_name Change the name of Playlist lane 4 to Ad Libs.
+mixer_all_tracks Give me a list of all the mixer tracks.
+channel_set_color Set the colour of the snare in the Channel Rack to purple.
+playlist_all_tracks Show me every track in the Playlist.
+mixer_set_name Rename mixer insert 7 to Drum Bus.
+channel_solo I only want to hear the kick in the Channel Rack.
+channel_mute Turn off the hi-hat channel in the Channel Rack.
+playlist_set_track_color Paint the first Playlist track orange.
+mixer_count What's the total number of mixer tracks in this project?
+"""
 CONTROL = """
 playlist_list_markers list all markers on the playlist
 channel_route_to_mixer route my kick channel to mixer insert 2
@@ -140,9 +162,17 @@ async def agent(held):
             info = ping.structured_content
             assert not ping.is_error and info["piano_roll"]["last_state"]["noteCount"] == count
             assert json.loads(ping.content[0].text) == info
+            expected = json.loads(full.content[0].text)
+            if short:
+                cached = expected["piano_roll"]["last_state"]
+                cached["notes_omitted"] = len(cached.pop("notes"))
+            assert info == expected
             metrics.update(ping_B=size(ping), full_B=size(full))
         picked = {}
-        for label, tasks in (("domain", HOLDOUT if held else TUNE), ("control", CONTROL)):
+        groups = [("domain", HOLDOUT if held else TUNE), ("control", CONTROL)]
+        if held:
+            groups.append(("blind", BLIND))
+        for label, tasks in groups:
             correct = []
             for line in tasks.strip().splitlines():
                 target, query = line.split(" ", 1)
@@ -324,6 +354,10 @@ def peak_mib():
 def worker(case, held, folder):
     import fl_studio_mcp
 
+    if not os.environ.get("FLMCP_BENCH_ROOT") or Path(os.environ["FLMCP_BENCH_ROOT"]) != folder:
+        raise RuntimeError("Run the driver without --worker to create a disposable workspace")
+    if case != "live" and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
+        raise RuntimeError("Expected an isolated user data folder")
     assert (
         Path(fl_studio_mcp.__file__).resolve().parents[1]
         == Path(os.environ["PYTHONPATH"]).resolve()
@@ -358,6 +392,7 @@ def run(case, held, source, folder):
         PYTHONPATH=str(source),
         PYTHONUTF8="1",
         PYTHONHASHSEED="0",
+        FLMCP_BENCH_ROOT=str(folder.resolve()),
         FLMCP_STATE_DIR=str(folder / "state"),
         FL_MCP_LOG_LEVEL="WARNING",
         FLMCP_TOOLSETS="compact",
@@ -365,7 +400,7 @@ def run(case, held, source, folder):
     )
     if case != "live":
         env.update(
-            FLMCP_USER_DATA_DIR=str(folder),
+            FLMCP_USER_DATA_DIR=str(folder.resolve()),
             FLMCP_BRIDGE_DIR=str(folder / "bridge"),
             FLMCP_MIDI_PORT="flmcp-offline-benchmark",
         )
@@ -439,6 +474,10 @@ def main():
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Use normal Python mode so output equivalence checks run")
+    if args.pairs < 1:
+        parser.error("--pairs must be positive")
     if args.worker:
         worker(args.case, args.held, Path.cwd())
     else:
