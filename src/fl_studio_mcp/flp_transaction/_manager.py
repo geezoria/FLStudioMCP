@@ -461,12 +461,14 @@ class FlpTransactionManager:
     def commit(
         self, tx_id: str, *, check_changed_fn: Callable[[], Any] | None = None,
         reopen_fn: Callable[[str], Any] | None = None, allow_inplace_update: bool = True,
-        verbose_diff: bool = False,
+        verbose_diff: bool = False, expected_op_ids: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         pkg = _pkg()
         with self._lock:
             self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
+            if expected_op_ids is not None and pkg._tx_op_ids(tx.ops) != expected_op_ids:
+                return pkg._tx_modified_response(tx_id, tx.path, "transaction_modified")
             if tx.needs_repreview:
                 return {"ok": False, "error": "repreview_required", "tx_id": tx_id, "tx_open": True, "path": str(tx.path),
                         "clock_schema_version": tx.clock_schema_version,
@@ -490,6 +492,8 @@ class FlpTransactionManager:
             self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
             compiled_op_ids = pkg._tx_op_ids(tx.ops)
+            if expected_op_ids is not None and compiled_op_ids != expected_op_ids:
+                return pkg._tx_modified_response(tx_id, tx.path, "transaction_modified")
             with tempfile.TemporaryDirectory(prefix="flmcp-tx-commit-") as td:
                 new_bytes, built, _base, _staged = self._compile(tx, Path(td))
             if pkg.flp_parser._inspect(new_bytes).get("ok") is not True:

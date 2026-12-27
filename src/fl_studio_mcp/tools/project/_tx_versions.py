@@ -273,7 +273,17 @@ def register(tools: Any) -> None:
         """
         pkg = _pkg()
         mgr = pkg.get_tx_manager()
-        pkg._guard_tx_paths(tx_id, mode="write")
+        # Snapshot exactly what is being confirmed. Release the lock before
+        # elicitation, then check those same ops through the final store claim.
+        summary = None
+        expected_op_ids = None
+        if ctx is not None:
+            with mgr._lock:
+                summary = mgr.summary(tx_id)
+                expected_op_ids = pkg.flp_transaction._tx_op_ids(mgr._get_tx(tx_id).ops)
+                pkg._guard_tx_paths(tx_id, mode="write")
+        else:
+            pkg._guard_tx_paths(tx_id, mode="write")
         tx_path: Any = None
         tx_label = ""
         tx_op_count = 0
@@ -286,7 +296,6 @@ def register(tools: Any) -> None:
                     tx_op_count = len(getattr(tx_obj, "ops", ()) or ())
         except Exception:  # noqa: BLE001 - best-effort sync metadata lookup
             pass
-        summary = pkg._tx_summary(tx_id) if ctx is not None else None
         if summary is not None:
             summary["allow_inplace_update"] = bool(allow_inplace_update)
             summary["reopen"] = bool(reopen)
@@ -306,6 +315,7 @@ def register(tools: Any) -> None:
                 )
         res = mgr.commit(
             tx_id,
+            expected_op_ids=expected_op_ids,
             check_changed_fn=pkg._changed_flag_check(),
             reopen_fn=pkg._reopen_fn(reopen),
             allow_inplace_update=allow_inplace_update,
@@ -446,6 +456,9 @@ def register(tools: Any) -> None:
             )
             if answer is not None and not answer.get("approved"):
                 return pkg._not_confirmed(answer, project_path=str(path), version_id=version_id)
+            # A peer can advance HEAD while the confirmation is on screen.
+            if "resolved_version_id" in summary:
+                version_id = summary["resolved_version_id"]
         res = mgr.rollback(
             path,
             version_id,

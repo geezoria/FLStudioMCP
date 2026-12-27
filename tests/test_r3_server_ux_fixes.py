@@ -774,6 +774,10 @@ def test_version_rollback_resolves_head_in_summary(project_tools, tmp_path, monk
     res = project_tools["project_version_rollback"](project_path=str(flp), version_id="HEAD", ctx=object())
     assert res["error"] == "not_confirmed"
     assert seen["resolved_version_id"] == "v0002" and seen["target"] == {"label": "second", "kind": "commit"}
+    monkeypatch.setattr(project, "_confirm", lambda *a, **k: {"approved": True})
+    monkeypatch.setattr(project._TX_MANAGER, "rollback", lambda path, ref, **k: {"ok": False, "ref": ref})
+    assert project_tools["project_version_rollback"](
+        project_path=str(flp), version_id="HEAD", ctx=object())["ref"] == "v0002"
 
 
 def test_tx_summary_prefers_public_summary_and_locks_otherwise(monkeypatch):

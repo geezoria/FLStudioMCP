@@ -417,6 +417,42 @@ def test_tx_commit_asks_and_honours_a_decline(tools, tmp_path, monkeypatch, offl
     assert flp_parser.inspect_flp(sketch)["tempo"] == pytest.approx(140.0)
 
 
+@pytest.mark.parametrize("when", ["confirm", "changed_flag"])
+def test_peer_cannot_append_unapproved_edits(tools, tmp_path, monkeypatch, offline_fl, when):
+    from fl_studio_mcp.flp_transaction import FlpTransactionManager
+
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "1")
+    state = tmp_path / "state"
+    first = FlpTransactionManager(state_dir=state, persist_pending=True)
+    monkeypatch.setattr(project, "_TX_MANAGER", first)
+    path = _make_sketch(tmp_path / "Shared.flp")
+    original = path.read_bytes()
+    tx = first.begin(path)["tx_id"]
+    first.queue(tx, "set_tempo", tempo=137)
+    peer = FlpTransactionManager(state_dir=state, persist_pending=True)
+
+    def append():
+        peer.queue(tx, "set_metadata", title="Unexpected")
+
+    def confirm(ctx, *, message, summary):
+        assert summary["ops"] == {"set_tempo": 1}
+        if when == "confirm":
+            append()
+        return {"approved": True}
+
+    def changed():
+        if when == "changed_flag" and peer.summary(tx)["op_count"] == 1:
+            append()
+        return False
+
+    monkeypatch.setattr(project, "_confirm", confirm)
+    monkeypatch.setattr(project, "_changed_flag_check", lambda: changed)
+    res = tools["project_tx_commit"](tx_id=tx, ctx=object())
+    assert not res["ok"] and res["reason"] == "transaction_modified" and res["tx_open"]
+    assert path.read_bytes() == original and first.summary(tx)["op_count"] == 2
+    assert first.preview(tx)["ok"]
+
+
 def test_tx_commit_without_ctx_never_elicits(tools, tmp_path, monkeypatch, offline_fl):
     sketch = _make_sketch(tmp_path / "sketch.flp")
     tx_id = tools["project_tx_begin"](project_path=str(sketch))["tx_id"]
