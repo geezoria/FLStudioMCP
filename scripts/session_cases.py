@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions", "idle")
+SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions", "idle", "catalog")
 
 
 def count_tokens(metrics):
@@ -139,6 +139,34 @@ async def _idle():
         }
 
 
+async def _catalog(held):
+    from mcp.client import Client
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import mixer
+
+    start = time.perf_counter()
+    async with Client(build_app()) as client:
+        await client.list_tools()
+        ready = _ms(start)
+        now = time.perf_counter()
+        response = await client.call_tool("fl_search_tools", {"group": "mixer", "limit": 25})
+        assert not response.is_error
+        listing = _ms(now)
+        check = [response.structured_content]
+        if held:
+            response = await client.call_tool("fl_search_tools", {"query": "mute mixer insert 2"})
+            assert response.structured_content["tools"][0]["name"] == "mixer_mute"
+            check.append(response.structured_content)
+        with patch.object(mixer, "get_client") as get:
+            get.return_value.call.return_value = {"ok": True, "muted": True}
+            response = await client.call_tool("fl_mixer", {"action": "mute", "args": {"track": 2, "muted": True}})
+            assert not response.is_error
+            get.return_value.call.assert_called_once_with("mixer.mute", track=2, muted=True)
+            check.append(response.structured_content)
+        return {"ready_ms": ready, "listing_ms": listing, "after_ready_ms": _ms(now),
+                "through_edit_ms": _ms(start)}, _digest(check)
+
+
 async def _requests(held):
     from mcp.client import Client
     from fl_studio_mcp.server import build_app
@@ -241,6 +269,8 @@ def session_case(case, held, folder):
         return _live(case, held)
     if case == "idle":
         return asyncio.run(_idle())
+    if case == "catalog":
+        return asyncio.run(_catalog(held))
     if case == "revisions":
         return _revisions(held, folder)
     return asyncio.run(_requests(held) if case == "requests" else _guard())

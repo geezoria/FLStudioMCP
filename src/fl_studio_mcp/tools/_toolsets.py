@@ -10,7 +10,7 @@ import os
 import re
 from collections import Counter
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 from types import UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
@@ -1305,10 +1305,6 @@ def _stem(token: str) -> str:
     return token
 
 
-def _tokenize_stemmed(text: str) -> list[str]:
-    return [_stem(t) for t in _tokenize_raw(text)]
-
-
 def _extract_param_metadata(fn: Any) -> tuple[list[str], list[str], list[str]]:
     """Extract (param_names, literal_values, field_descriptions) from a tool function."""
     param_names: list[str] = []
@@ -1494,27 +1490,34 @@ class _SearchIndex:
         self.docs: dict[str, _ToolDoc] = {}
         df: Counter[str] = Counter()
         total_dl = 0.0
+        # Repeated docstring words only. Discard this cache with the build,
+        # and never retain producer input.
+        stem = cache(_stem)
+
+        def tokens(text: str) -> list[str]:
+            return [stem(t) for t in _tokenize_raw(text)]
+
         for name, spec in catalog.items():
             r_info = router_lookup.get(name)
             r_name = r_info[0] if r_info else ""
             short_action = r_info[1] if r_info else name
             raw_name = _tokenize_raw(f"{name} {short_action}")
-            name_tf = Counter(_stem(t) for t in raw_name)
-            title_tf = Counter(_tokenize_stemmed(spec.title))
+            name_tf = Counter(stem(t) for t in raw_name)
+            title_tf = Counter(tokens(spec.title))
             group_text = f"{spec.group} {r_name.removeprefix('fl_')}"
-            group_tf = Counter(_tokenize_stemmed(group_text))
+            group_tf = Counter(tokens(group_text))
             p_names, lits, f_descs = _extract_param_metadata(spec.fn)
-            param_tf = Counter(_tokenize_stemmed(" ".join(p_names)))
+            param_tf = Counter(tokens(" ".join(p_names)))
             lit_tokens: list[str] = []
             for lv in (*lits, *_EXTRA_LITERAL_TOKENS.get(name, ())):
                 lit_low = lv.strip().casefold()
                 if lit_low:
                     lit_tokens.append(lit_low)
-                lit_tokens.extend(_tokenize_stemmed(lv))
+                lit_tokens.extend(tokens(lv))
             literal_tf = Counter(lit_tokens)
-            field_desc_tf = Counter(_tokenize_stemmed(" ".join(f_descs)))
-            summary_tf = Counter(_tokenize_stemmed(spec.summary))
-            doc_tf = Counter(_tokenize_stemmed(spec.description))
+            field_desc_tf = Counter(tokens(" ".join(f_descs)))
+            summary_tf = Counter(tokens(spec.summary))
+            doc_tf = Counter(tokens(spec.description))
             all_toks = frozenset(
                 name_tf.keys()
                 | title_tf.keys()
@@ -1621,6 +1624,8 @@ class _SearchIndex:
         dl_norm = 1.0 - b + b * (doc.dl / self.avg_dl)
         matched_primary = 0
         for tok in primary_tokens:
+            if tok not in doc.all_tokens:
+                continue
             tf = (
                 5.5 * doc.name_tf.get(tok, 0)
                 + 3.6 * doc.title_tf.get(tok, 0)
@@ -1637,6 +1642,8 @@ class _SearchIndex:
                 score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * dl_norm))
 
         for tok in expanded_tokens:
+            if tok not in doc.all_tokens:
+                continue
             tf = (
                 4.5 * doc.name_tf.get(tok, 0)
                 + 3.0 * doc.title_tf.get(tok, 0)
@@ -2267,7 +2274,10 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             if (include_unsupported or spec.name not in UNSUPPORTED or spec.name in enabled_set)
             and (spec.group not in left_out if group is None else spec.group == group)
         ]
-        scored = _get_search_index(left_out).search(query, candidates)
+        if query.strip():
+            scored = _get_search_index(left_out).search(query, candidates)
+        else:
+            scored = [(0.0, spec) for spec in sorted(candidates, key=lambda s: s.name)]
         untruncated = bool(full_schema) or limit <= 2
         total = len(scored)
         plugins_vfx_alias_active = "fl_plugins" in compact_routers and "fl_plugins" not in disabled

@@ -17,6 +17,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Changed
 
+- Browsing a group skips keyword indexing. Keyword searches reuse stems while building the index and skip scoring absent words.
+
 - Large MCP replies keep structured data and the full JSON text, with less whitespace in the generated text copy.
 
 - DnB mixdowns use smaller temporary buffers. Jam comparisons measure the requested sections and skip the unused whole-song report.
