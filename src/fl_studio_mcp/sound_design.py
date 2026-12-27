@@ -9,6 +9,7 @@ locked-group mutations, and morphs smoothly between Patch A and Patch B.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -376,7 +377,7 @@ def _load_cache() -> dict[str, Any]:
         return {}
 
 
-_ONTOLOGY_VERSION = "v2"
+_ONTOLOGY_VERSION = "v3"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -401,12 +402,14 @@ def _save_cache(data: dict[str, Any]) -> None:
     _atomic_write_json(_cache_path(), data)
 
 
-def _inventory(client, loc, limit=1024):
-    name, total, rows = next(inventories(client, [loc], limit=limit))
+def _inventory(client, loc, limit=None):
+    # Full snapshots must include unnamed controls and the last page. Refuse
+    # unreasonable counts instead of publishing a prefix as a complete patch.
+    name, total, rows = next(inventories(client, [loc], limit=limit, max_total=16384 if limit is None else None))
     return name.strip(), total, [
         {"idx": p["idx"], "name": p["name"].strip(), "value": float(p["value"]),
          "value_string": str(p.get("value_string") or "")}
-        for p in rows if p["name"].strip()
+        for p in rows
     ]
 
 
@@ -416,12 +419,17 @@ def fetch_all_params(client: Any, *, index: int, slot: int, location: str, max_p
     return name, rows
 
 
+def _layout(rows):
+    labels = [p["name"].strip() for p in rows]
+    return hashlib.sha256(json.dumps(labels, ensure_ascii=True).encode()).hexdigest()
+
+
 def _control_map(loc, name, total, rows, cached=None):
     mapped = cached if cached is not None else classify_parameters(rows)
     if cached is None and rows:
         key = f"{_ONTOLOGY_VERSION}::{name}::{total}"
         cache = _load_cache()
-        entry = {"plugin": name, "param_count": total, "controls": mapped}
+        entry = {"plugin": name, "param_count": total, "controls": mapped, "layout": _layout(rows)}
         if cache.get(key) != entry:
             cache.pop(key, None)
             cache[key] = entry
@@ -450,7 +458,7 @@ def map_plugin_controls(
     location: str = "channel",
     refresh: bool = False,
 ) -> dict[str, Any]:
-    """Reuse classification only after checking every mapped index against the live plugin."""
+    """Reuse classification only if all labels, including previously unmapped ones, still match."""
     loc = dict(index=index, slot=slot, location=location)
     cache = {} if refresh else _load_cache()
     if cache:
@@ -459,13 +467,16 @@ def map_plugin_controls(
         total = count.get("count")
         entry = cache.get(f"{_ONTOLOGY_VERSION}::{name}::{total}") or {}
         mapped = entry.get("controls")
-        if mapped:
-            # One-element pages include the live parameter label. getParam only
-            # returns a value, which is unsafe after a VST changes its layout.
-            actions = [("plugins.name", loc)]
+        if mapped and type(total) is int and 0 < total <= 512 and len(mapped) <= 30:
+            # findParam returns all labels without formatting all display strings.
+            # Bound this fast path. For large plugins use regular 128-row pages.
+            actions = [("plugins.name", loc), ("plugins.findParam", dict(loc, name_contains=""))]
             actions.extend(("plugins.params", dict(loc, offset=p["idx"], limit=1)) for p in mapped.values())
-            identity, *pages = checked_batch(client, actions)
-            if identity.get("name", "").strip() == name:
+            identity, labels, *pages = checked_batch(client, actions)
+            matches = labels.get("matches") or []
+            if (identity.get("name", "").strip() == name and len(matches) == total
+                    and all(p.get("idx") == i and isinstance(p.get("name"), str) for i, p in enumerate(matches))
+                    and _layout(matches) == entry.get("layout")):
                 rows = []
                 for info, page in zip(mapped.values(), pages, strict=True):
                     if page.get("total") != total or len(page.get("params", [])) != 1:
@@ -605,11 +616,16 @@ def save_patch_snapshot(
     location: str = "channel",
     mapped_only: bool = False,
     extra_params: dict[int | str, float] | None = None,
+    expected_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe, path = _resolve_confined_patch_path(name, mode="write")
     if mapped_only:
         mapped = map_plugin_controls(client, index=index, slot=slot, location=location)
+        if expected_map is not None and any(
+            mapped[key] != expected_map[key] for key in ("plugin", "param_count", "controls")
+        ):
+            raise ValueError("Plugin controls changed after planning. No edits applied. Preview the sound again.")
         params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
         plugin_name = mapped["plugin"]
     else:

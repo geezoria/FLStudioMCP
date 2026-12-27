@@ -61,6 +61,9 @@ class FakePlugin:
             return {"name": self.name}
         if method == "plugins.paramCount":
             return {"count": len(PARAM_NAMES)}
+        if method == "plugins.findParam":
+            return {"matches": [{"idx": i, "name": label, "value": self.values[i]}
+                                for i, label in enumerate(PARAM_NAMES) if p["name_contains"] in label]}
         if method == "plugins.params":
             off, lim = p["offset"], p["limit"]
             return {"total": len(PARAM_NAMES), "params": [{"idx": i, "name": PARAM_NAMES[i], "value": self.values[i]}

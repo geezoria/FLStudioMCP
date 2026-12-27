@@ -26,7 +26,7 @@ def validate_param(item, expected):
         raise ValueError(f"Could not capture parameter {expected}: {item.get('error') or 'invalid row'}")
 
 
-def inventories(client, locations, *, limit=None):
+def inventories(client, locations, *, limit=None, max_total=None):
     """Yield (plugin name, total, parameters) in location order. At most 512 controls per wake."""
     for start in range(0, len(locations), 4):
         group = locations[start:start + 4]
@@ -49,6 +49,8 @@ def inventories(client, locations, *, limit=None):
                 total = page.get("total")
                 if not name or type(total) is not int or total < 0:
                     raise ValueError(f"No plugin or missing parameter count at {group[i]}")
+                if max_total is not None and total > max_total:
+                    raise ValueError(f"Cannot capture all {total} plugin parameters (limit {max_total})")
                 if names[i] is not None and (names[i], totals[i]) != (name, total):
                     raise ValueError("Plugin changed during capture")
                 names[i], totals[i] = name, total

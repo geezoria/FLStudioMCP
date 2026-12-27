@@ -1485,15 +1485,6 @@ def register(tools: ToolRegistrar) -> None:
         import secrets
 
         run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
-        backup = sound_design.save_patch_snapshot(
-            client,
-            f"pre-shape-{intent}-{run_tag}",
-            index=eff_index,
-            slot=eff_slot,
-            location=eff_location,
-            mapped_only=True,
-        )
-
         aud_fn = sound_design.audition_channel_sound
         aud_patched = (
             getattr(aud_fn, "__module__", None) != sound_design.__name__
@@ -1514,6 +1505,17 @@ def register(tools: ToolRegistrar) -> None:
                     output_path=aud_dir / f"shape_{intent}_{run_tag}_before.wav",
                 )
 
+        # Audition can take seconds. Check the planned labels and values against
+        # the backup immediately before creating undo and dispatching any edits.
+        backup = sound_design.save_patch_snapshot(
+            client,
+            f"pre-shape-{intent}-{run_tag}",
+            index=eff_index,
+            slot=eff_slot,
+            location=eff_location,
+            mapped_only=True,
+            expected_map=mapped,
+        )
         client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
         applied_legacy = sound_design.apply_param_changes(
             client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"]

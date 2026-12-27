@@ -59,6 +59,15 @@ async def check(pid):
         patch = sound_design.load_patch_snapshot("EQ2")
         mapped = sound_design.map_plugin_controls(bridge, **loc)
         assert mapped["controls"] == patch["controls"] and patch["params"]
+        assert mapped["from_cache"]
+        sound_design.save_patch_snapshot(bridge, "EQ2-checked", mapped_only=True, expected_map=mapped, **loc)
+        try:
+            sound_design.save_patch_snapshot(bridge, "EQ2-wrong", mapped_only=True,
+                                             expected_map={**mapped, "controls": {}}, **loc)
+        except ValueError as exc:
+            assert "changed after planning" in str(exc)
+        else:
+            raise AssertionError("A mismatched plan passed the backup guard")
         print("PASS live patch and mapping", patch["param_count"], mapped["mapped_count"], flush=True)
 
         original = (await call("pattern_current"))["index"]

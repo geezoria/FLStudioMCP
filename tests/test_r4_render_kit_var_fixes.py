@@ -771,9 +771,13 @@ class _FakePlugin:
             return {"name": "Sytrus"}
         if method == "plugins.paramCount":
             return {"count": len(self.NAMES)}
+        if method == "plugins.findParam":
+            return {"matches": [{"idx": i, "name": label, "value": self.values[i]}
+                                for i, label in enumerate(self.NAMES) if p["name_contains"] in label]}
         if method == "plugins.params":
-            return {"params": [{"idx": i, "name": self.NAMES[i], "value": self.values[i]}
-                               for i in range(len(self.NAMES))]}
+            off, lim = p.get("offset", 0), p.get("limit", 128)
+            return {"total": len(self.NAMES), "params": [{"idx": i, "name": self.NAMES[i], "value": self.values[i]}
+                               for i in range(off, min(off + lim, len(self.NAMES)))]}
         if method == "plugins.getParam":
             return {"value": self.values[p["param"]]}
         if method == "plugins.setParam":

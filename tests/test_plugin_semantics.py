@@ -551,6 +551,9 @@ def test_macro_directionality_aliases_clamping_and_display_units():
 
 
 class _MockPluginBridge:
+    def call_batch(self, actions):
+        return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
     def __init__(self, plugins_by_target: dict[tuple[str, int, int], tuple[str, list[dict[str, Any]]]]):
         self.plugins = {
             k: (name, [dict(p) for p in plist])

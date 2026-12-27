@@ -50,6 +50,8 @@ class FakeSynthClient:
             return {"name": self.plugin_name}
         if action == "plugins.paramCount":
             return {"count": len(self.params)}
+        if action == "plugins.findParam":
+            return {"matches": [dict(p) for p in self.params if p.get("name") is not None]}
         if action == "plugins.params":
             self.param_scans += int(p.get("limit", 128) > 1)
             off = p.get("offset", 0)
@@ -63,7 +65,7 @@ class FakeSynthClient:
     def call_batch(self, actions):
         out = []
         for act, p in actions:
-            if act in ("plugins.params", "plugins.name", "plugins.paramCount"):
+            if act in ("plugins.params", "plugins.name", "plugins.paramCount", "plugins.findParam"):
                 out.append({"ok": True, "result": self.call(act, **p)})
             elif act == "plugins.getParam":
                 row = self.params[p["param"]]
@@ -249,3 +251,68 @@ def test_bad_value_never_publishes_zero_in_a_patch(tmp_path, monkeypatch, warm):
     with pytest.raises(ValueError, match="parameter 7"):
         sound_design.save_patch_snapshot(client, "Lead", index=2, mapped_only=warm)
     assert not (tmp_path / "patches" / "Lead.json").exists()
+
+
+def test_warm_mapping_observes_new_roles_on_previously_unmapped_controls(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    client = FakeSynthClient()
+    client.params = [{"idx": i, "value": .5, "name": label}
+                     for i, label in enumerate(["Cutoff", "Macro 1", "Macro 2"])]
+    old = sound_design.map_plugin_controls(client, index=0)
+    assert old["controls"]["filter_cutoff"]["idx"] == 0
+    client.params[1]["name"], client.params[2]["name"] = "Filter 1 Cutoff", "Resonance"
+    warm = sound_design.map_plugin_controls(client, index=0)
+    fresh = sound_design.map_plugin_controls(client, index=0, refresh=True)
+    assert not warm["from_cache"]
+    assert warm["controls"] == fresh["controls"]
+    assert warm["controls"]["filter_cutoff"]["idx"] == 1
+    assert warm["controls"]["filter_resonance"]["idx"] == 2
+    assert (sound_design.plan_shape_sound(warm, intent="warm_pad")
+            == sound_design.plan_shape_sound(fresh, intent="warm_pad"))
+
+
+@pytest.mark.parametrize("count", [3, 1025, 16385])
+def test_full_patch_keeps_unnamed_rows_and_never_saves_a_prefix(tmp_path, monkeypatch, count):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    client.params = [{"idx": i, "value": .25, "name": ""} for i in range(count)]
+    if count > 3:
+        client.params[-1]["name"] = "Filter 1 Cutoff"
+    if count > 16384:
+        with pytest.raises(ValueError, match="16385"):
+            sound_design.save_patch_snapshot(client, "Large", index=0)
+        assert not (tmp_path / "patches" / "Large.json").exists() and client.param_scans == 1
+        return
+    receipt = sound_design.save_patch_snapshot(client, "Large", index=0)
+    patch = sound_design.load_patch_snapshot("Large")
+    assert receipt["param_count"] == count
+    assert patch["params"] == {str(i): .25 for i in range(count)}
+    if count > 3:
+        assert patch["controls"]["filter_cutoff"]["idx"] == 1024
+
+
+def test_shape_rejects_layout_change_between_plan_and_backup(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    original = sound_design.plan_shape_sound
+    before = [p["value"] for p in client.params]
+
+    def swap(mapped, **kwargs):
+        plan = original(mapped, **kwargs)
+        assert any(c["param"] == 7 for c in plan["changes"])
+        client.params[7]["name"], client.params[0]["name"] = client.params[0]["name"], client.params[7]["name"]
+        return plan
+
+    monkeypatch.setattr(sound_design, "plan_shape_sound", swap)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            reply = await mcp.call_tool("fl_plugins", {"action": "shape_sound", "args": {
+                "index": 0, "intent": "brighter", "dry_run": False}})
+            assert reply.is_error and "changed after planning" in reply.content[0].text
+            assert before == [p["value"] for p in client.params]
+
+    run(exercise)
