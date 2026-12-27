@@ -164,6 +164,15 @@ def downmix_to_stereo(data: Any, *, keep_mono: bool = False, normalize: str = "c
 
 def measure(path: str) -> dict:
     """Measure mono, stereo, or multichannel programme audio in bounded blocks. Undefined values are JSON null."""
+    return _measure(path, full=True, stereo=True)
+
+
+def preview_levels(path: str, *, stereo: bool) -> dict:
+    """Read the entire written file, computing only the meters displayed by a preview."""
+    return _measure(path, full=False, stereo=stereo)
+
+
+def _measure(path: str, *, full: bool, stereo: bool) -> dict:
     import numpy as np
     import soundfile as sf
     from scipy import signal
@@ -203,28 +212,37 @@ def measure(path: str) -> dict:
                     x = downmix_to_stereo(x, keep_mono=True)
                 total_frames += len(x)
                 sample_peak = max(sample_peak, float(np.abs(x).max()))
-                total_power += np.sum(x*x)
+                if full:
+                    total_power += np.sum(x*x)
                 weighted, k_state = signal.sosfilt(k_filter, x, axis=0, zi=k_state)
-                power = np.sum(weighted*weighted, axis=1)
-                full = len(power) // hop * hop
-                energy.extend(power[:full].reshape(-1, hop).mean(axis=1))
-                low, low_state = signal.sosfilt(low_filter, x, axis=0, zi=low_state)
-                sub, sub_state = signal.sosfilt(sub_filter, x, axis=0, zi=sub_state)
-                with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                    for i, values in enumerate((x, low, sub)):
-                        lr = values[:, [0, -1]]
-                        lr_safe = np.where(np.abs(lr) < 1e-30, 0.0, lr)
-                        sums[i] += lr_safe.sum(axis=0)
-                        squares[i] += (lr_safe * lr_safe).sum(axis=0)
-                        products[i] += float(np.dot(lr_safe[:, 0], lr_safe[:, 1]))
-                        if i == 0:
-                            mid_sq += float(np.sum((lr_safe[:, 0] + lr_safe[:, 1]) ** 2))
-                            side_sq += float(np.sum((lr_safe[:, 0] - lr_safe[:, 1]) ** 2))
+                # There are at most two channels here, including after downmix.
+                np.square(weighted, out=weighted)
+                power = weighted[:, 0]
+                if channels == 2:
+                    power = power + weighted[:, 1]
+                complete = len(power) // hop * hop
+                energy.extend(power[:complete].reshape(-1, hop).mean(axis=1))
+                if stereo:
+                    low, low_state = signal.sosfilt(low_filter, x, axis=0, zi=low_state)
+                    series = [x, low]
+                    if full:
+                        sub, sub_state = signal.sosfilt(sub_filter, x, axis=0, zi=sub_state)
+                        series.append(sub)
+                    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                        for i, values in enumerate(series):
+                            lr = values[:, [0, -1]]
+                            lr_safe = np.where(np.abs(lr) < 1e-30, 0.0, lr)
+                            sums[i] += lr_safe.sum(axis=0)
+                            squares[i] += (lr_safe * lr_safe).sum(axis=0)
+                            products[i] += float(np.dot(lr_safe[:, 0], lr_safe[:, 1]))
+                            if full and i == 0:
+                                mid_sq += float(np.sum((lr_safe[:, 0] + lr_safe[:, 1]) ** 2))
+                                side_sq += float(np.sum((lr_safe[:, 0] - lr_safe[:, 1]) ** 2))
 
                 # Include filter context on both sides of each internal block boundary.
                 is_first = len(tail) == 0
                 joined = np.concatenate([tail, x])
-                up = signal.resample_poly(joined, 4, 1, axis=0, padtype="edge")
+                up = signal.resample_poly(np.ascontiguousarray(joined.T), 4, 1, axis=-1, padtype="edge").T
                 # At true file boundaries only (not internal overlapping blocks), compare edge-
                 # padded and zero-padded 16-sample margins so neither DC/loop step jumps (+1.09 dB)
                 # nor DC-to-Nyquist/2 transitions (+0.38 dB) create false boundary Gibbs peaks.
@@ -242,8 +260,12 @@ def measure(path: str) -> dict:
                     up[-n_m:] = np.where(np.abs(up_r[-n_m:]) < np.abs(up[-n_m:]), up_r[-n_m:], up[-n_m:])
                 right = len(up) if is_last else len(up) - 32 * 4
                 if right > left:
-                    true_peak = max(true_peak, float(np.abs(up[left:right]).max()))
-                tail = joined[-64:]
+                    window = up[left:right]
+                    np.abs(window, out=window)
+                    true_peak = max(true_peak, float(window.max()))
+                tail = joined[-64:].copy()
+                if not full:
+                    continue
                 size = min(16384, len(x))
                 freq, density = signal.welch(x, fs=rate, nperseg=size, axis=0, detrend=False)
                 ps = density.mean(axis=1) * (rate/size) * len(x)
@@ -303,6 +325,16 @@ def measure(path: str) -> dict:
         if len(distribution):
             levels = np.percentile(10*np.log10(distribution), [10, 95], method="nearest")
             lra = float(levels[1] - levels[0])
+    levels = {
+        "integrated_lufs": lufs(gated.mean()) if len(gated) else None,
+        "true_peak_dbtp": _db(max(true_peak, sample_peak)**2),
+        "lra_lu": lra,
+    }
+    if stereo:
+        levels.update(correlation=correlation(0), low_end_correlation=correlation(1))
+    if not full:
+        return levels
+
     rms = _db(total_power / (frames*channels))
     peak = _db(sample_peak**2)
     width_side_mid = math.sqrt(side_sq / mid_sq) if mid_sq > 1e-12 * max(side_sq, 1.0) else None
@@ -312,16 +344,16 @@ def measure(path: str) -> dict:
         band_report[name] = {"hz": [lo, hi], "rms_dbfs": value,
                              "relative_db": value-rms if value is not None and rms is not None else None}
     result = {
-        "integrated_lufs": lufs(gated.mean()) if len(gated) else None,
+        "integrated_lufs": levels["integrated_lufs"],
         "momentary_max_lufs": lufs(momentary.max()) if len(momentary) else None,
         "short_term_max_lufs": lufs(short.max()) if len(short) else None,
         "lra_lu": lra,
         "sample_peak_dbfs": peak,
-        "true_peak_dbtp": _db(max(true_peak, sample_peak)**2),
+        "true_peak_dbtp": levels["true_peak_dbtp"],
         "rms_dbfs": rms,
         "crest_db": peak-rms if peak is not None and rms is not None else None,
-        "correlation": correlation(0),
-        "low_end_correlation": correlation(1),
+        "correlation": levels["correlation"],
+        "low_end_correlation": levels["low_end_correlation"],
         "width_side_mid": width_side_mid,
         "dc_offset": dc_offset,
         "mono_loss_db": mono_loss_db,

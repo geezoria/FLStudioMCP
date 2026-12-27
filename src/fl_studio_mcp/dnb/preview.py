@@ -74,7 +74,7 @@ def measure(song: Song, audio: Any, path: Path) -> dict[str, Any]:
     """Loudness of the file, a row for every section, and remarks with `changes` for the spec."""
     from .. import loudness
 
-    whole = loudness.measure(str(path))
+    whole = loudness.preview_levels(str(path), stereo=False)
     power = ear_power(audio)
     struck = {bus: _strikes(song, power, bus) for bus in ("kick", "snare")}
     kinds = _section_kinds(song)

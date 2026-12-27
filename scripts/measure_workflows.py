@@ -17,7 +17,10 @@ import time
 from unittest.mock import patch
 import zipfile
 
-from session_cases import SESSION_CASES, session_case
+if __package__:
+    from .session_cases import SESSION_CASES, count_tokens, session_case
+else:
+    from session_cases import SESSION_CASES, count_tokens, session_case
 
 BASE = "b5b31c7a7e622130e8ed2efbbec019845a03f7f9"
 CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live", *SESSION_CASES)
@@ -232,6 +235,10 @@ async def agent(held):
                 cached["notes_omitted"] = len(cached.pop("notes"))
             assert info == expected
             metrics.update(ping_B=size(ping), full_B=size(full))
+            texts = {"ping": [ping.content[0].text], "full": [full.content[0].text], "search": []}
+            metrics["_texts"] = texts
+            metrics["full_text_B"] = len(full.content[0].text.encode())
+            metrics["search_B"] = 0
         picked = {}
         groups = [
             ("domain", HOLDOUT if held else TUNE), ("control", CONTROL),
@@ -248,6 +255,9 @@ async def agent(held):
                 target, query = line.split(" ", 1)
                 response = await client.call_tool("fl_search_tools", {"query": query})
                 assert not response.is_error
+                assert json.loads(response.content[0].text) == response.structured_content
+                texts["search"].append(response.content[0].text)
+                metrics["search_B"] += size(response)
                 first = response.structured_content["tools"][0]
                 picked[query] = first["name"]
                 if first["name"] != target:
@@ -381,9 +391,8 @@ def audio_case(case, held, folder):
     start = time.perf_counter()
     report = preview.preview(song.load(idea), folder)
     metrics["preview_ms"] = elapsed(start)
-    return metrics, digest(
-        [report["sections"], hashlib.sha256(Path(report["wav_path"]).read_bytes()).hexdigest()]
-    )
+    report["wav_sha256"] = hashlib.sha256(Path(report.pop("wav_path")).read_bytes()).hexdigest()
+    return metrics, digest(report)
 
 
 def live(held):
@@ -434,6 +443,7 @@ async def startup():
             "install_ms": install,
             "ready_ms": ms,
             "first_search_ms": first,
+            "through_search_ms": ms + first,
             "search_B": size(r),
         }, r.structured_content["tools"][0]["name"]
 
@@ -480,6 +490,7 @@ def worker(case, held, folder):
         metrics, check = audio_case(case, held, folder)
     metrics["peak_MiB"] = peak_mib()
     metrics["cpu_ms"] = round((time.process_time() - cpu) * 1000, 3)
+    count_tokens(metrics)
     print(json.dumps({"metrics": metrics, "check": check}))
 
 
@@ -528,6 +539,8 @@ def run(case, held, source, folder):
 
 def compare(args, root):
     versions = {"base": snapshot(args.base, root / "base")}
+    if args.previous:
+        versions["previous"] = snapshot(args.previous, root / "previous")
     if not args.solo:
         versions["head"] = snapshot(args.head, root / "head")
     results = {key: [] for key in versions}
@@ -559,6 +572,8 @@ def compare(args, root):
             print("Changed first results", {q: [v, new[q]] for q, v in old.items() if new[q] != v})
         else:
             assert old == new, (old, new)
+            if args.previous:
+                assert old == results["previous"][0]["check"]
             print("Same output", new)
         for field in results["base"][0]["metrics"]:
             pairs = [
@@ -578,6 +593,7 @@ def compare(args, root):
     if args.json:
         with Path(args.json).open("x", encoding="utf-8") as out:
             json.dump({"case": args.case, "held": args.held, "base": args.base, "head": args.head,
+                       "previous": args.previous,
                        "results": results}, out, indent=2)
 
 
@@ -586,6 +602,7 @@ def main():
     parser.add_argument("case", choices=CASES)
     parser.add_argument("--base", default=BASE)
     parser.add_argument("--head", default="work")
+    parser.add_argument("--previous", help="Also interleave the preceding implementation in each pair")
     parser.add_argument("--held", action="store_true", help="use the held-out input")
     parser.add_argument("--pairs", type=int, default=7)
     parser.add_argument("--solo", action="store_true", help="baseline only")
@@ -598,7 +615,14 @@ def main():
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     if args.worker:
-        worker(args.case, args.held, Path.cwd())
+        if os.environ.get("FLMCP_BENCH_PROFILE") == "1":
+            import cProfile
+            import pstats
+            with cProfile.Profile() as profile:
+                worker(args.case, args.held, Path.cwd())
+            pstats.Stats(profile, stream=sys.stderr).strip_dirs().sort_stats("time").print_stats(30)
+        else:
+            worker(args.case, args.held, Path.cwd())
     else:
         with tempfile.TemporaryDirectory(prefix="flmcp-workflows-") as root:
             compare(args, Path(root))

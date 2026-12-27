@@ -4,11 +4,26 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions", "idle")
+
+
+def count_tokens(metrics):
+    """Count individual response texts outside measured CPU, memory and elapsed intervals."""
+    texts = metrics.pop("_texts", {})
+    if not texts or not os.environ.get("FLMCP_BENCH_TOKENIZER"):
+        return
+    sys.path.insert(0, os.environ["FLMCP_BENCH_TOKENIZER"])
+    import tiktoken
+
+    tokenizer = tiktoken.get_encoding("o200k_base")
+    for label, blocks in texts.items():
+        metrics[label + "_tokens"] = sum(len(tokenizer.encode_ordinary(block)) for block in blocks)
 
 
 def _digest(obj):
@@ -131,6 +146,7 @@ async def _requests(held):
     name = "producer-blind" if held else "producer-requests"
     cases = json.loads((Path(__file__).resolve().parents[1] / "benchmarks" / f"{name}.json").read_text("utf-8-sig"))
     chosen = {}
+    texts = []
     total = top = three = wire = text = 0
     async with Client(build_app()) as client:
         schemas = {t.name: t.input_schema for t in (await client.list_tools()).tools}
@@ -141,6 +157,7 @@ async def _requests(held):
             assert not response.is_error
             payload = response.structured_content
             assert json.loads(response.content[0].text) == payload
+            texts.append(response.content[0].text)
             wire += len(response.model_dump_json(by_alias=True, exclude_none=True).encode())
             text += len(response.content[0].text.encode())
             picks = []
@@ -156,7 +173,7 @@ async def _requests(held):
                 three += int(bool(set(picks).intersection(case["acceptable"])))
         assert len(chosen) == len(cases)
         return {"search_ms": _ms(start), "eligible": total, "first": top, "top3": three,
-                "wire_B": wire, "text_B": text}, chosen
+                "wire_B": wire, "text_B": text, "_texts": {"search": texts}}, chosen
 
 
 async def _guard():

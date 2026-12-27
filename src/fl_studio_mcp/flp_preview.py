@@ -2097,7 +2097,8 @@ def _polyblep_saw(phase_rad: Any, dt: Any) -> Any:
     """Fast vectorized PolyBLEP band-limited sawtooth with rich harmonics up to Nyquist."""
     import numpy as np
 
-    p = (phase_rad * (1.0 / (2.0 * math.pi))) % 1.0
+    p = phase_rad * (1.0 / (2.0 * math.pi))
+    p -= np.floor(p)
     y = 2.0 * p - 1.0
     m1 = p < dt
     if np.any(m1):
@@ -3453,7 +3454,8 @@ def _chunked_sum_sq(stereo: Any, *, step: int = 65536) -> float:
     total = 0.0
     for pos in range(0, n, step):
         seg = stereo[pos : pos + step].astype(np.float64)
-        total += float(np.sum(seg * seg))
+        np.square(seg, out=seg)
+        total += float(np.sum(seg))
     return total
 
 
@@ -3666,10 +3668,7 @@ def _measure_loudness_safe(wav_path: Path) -> dict[str, Any] | None:
     try:
         from . import loudness
 
-        fn = getattr(loudness, "analyze_audio", None) or getattr(loudness, "measure", None)
-        if not callable(fn):
-            return None
-        return fn(str(wav_path))
+        return loudness.preview_levels(str(wav_path), stereo=True)
     except Exception as exc:
         log.debug("loudness measurement skipped for %s: %s", wav_path, exc)
         return None
