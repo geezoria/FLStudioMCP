@@ -296,6 +296,39 @@ def test_expanded_aliases_and_note_dict_normalization(monkeypatch, tmp_path: Pat
     assert staged and staged[0][0]["notes"][0]["midi"] == 60 and staged[0][0]["notes"][0]["time_bars"] == 0.25
 
 
+def test_idle_named_send_wakes_and_checks_all_names_once_per_call(monkeypatch, tmp_path):
+    bridge = bridge_client.BridgeClient(bridge_dir=tmp_path)
+    bridge._wake_sender = lambda: True
+    assert not bridge.is_connected()
+    calls = []
+    tracks = [{"index": 1, "name": "Lead"}, {"index": 2, "name": "Insert Delay"}]
+
+    def call(action, **params):
+        calls.append((action, params))
+        if action == "mixer.allTracks":
+            assert params == {"include_empty": True}
+            return {"tracks": list(tracks)}
+        assert action == "mixer.setSendLevel"
+        return {"ok": True}
+
+    monkeypatch.setattr(bridge, "call", call)
+    monkeypatch.setattr(bridge_client, "get_client", lambda: bridge)
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: bridge)
+
+    async def exercise():
+        args = {"src_track": "lead", "dst_track": "Insert Delay", "level": 0.6}
+        async with Client(build_app(toolsets="compact")) as client:
+            result = await client.call_tool("fl_mixer", {"action": "set_send_level", "args": args})
+            assert not result.is_error, result.content
+            assert calls == [("mixer.allTracks", {"include_empty": True}),
+                             ("mixer.setSendLevel", {"src_track": 1, "dst_track": 2, "level": 0.6})]
+            tracks.append({"index": 3, "name": "insert DELAY"})
+            result = await client.call_tool("fl_mixer", {"action": "set_send_level", "args": args})
+            assert result.is_error and len(calls) == 3 and calls[-1][0] == "mixer.allTracks"
+
+    run(exercise)
+
+
 def test_friendly_track_and_channel_name_resolution_online_and_offline(monkeypatch):
     monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
     monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)

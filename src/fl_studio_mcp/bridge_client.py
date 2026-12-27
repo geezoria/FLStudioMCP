@@ -383,6 +383,10 @@ class BridgeClient:
     def is_connected(self) -> bool:
         return bool(self._fresh_heartbeat())
 
+    def can_wake(self) -> bool:
+        """A sender is available. Only the normal RPC probe can establish readiness."""
+        return self._wake_sender is not None
+
     def _probe_heartbeat(
         self,
         sender: Callable[[], bool],

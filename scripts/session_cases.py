@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions")
+SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions", "idle")
 
 
 def _digest(obj):
@@ -99,6 +99,29 @@ def _live(case, held):
             return {"read_ms": _ms(now), "exchanges": rpc.call_count}, _digest(data)
     finally:
         client.close()
+
+
+async def _idle():
+    from mcp.client import Client
+    from fl_studio_mcp import bridge_client
+    from fl_studio_mcp.server import build_app
+
+    async with Client(build_app()) as client:
+        bridge = bridge_client.get_client()
+        assert bridge.call("channels.info", index=0)["name"] == "808 Kick"
+        assert bridge.call("mixer.trackInfo", track=1)["name"] == "Insert 1"
+        await asyncio.sleep(bridge_client.HEARTBEAT_MAX_AGE + 0.5)
+        assert not bridge.is_connected(), "Requires a wake-only FL session"
+        async def found(router, action, field, target, idx):
+            result = await client.call_tool(router, {"action": action, "args": {field: target}})
+            return not result.is_error and result.structured_content["index"] == idx
+
+        resumed = await found("fl_channels", "info", "index", "808 Kick", 0)
+        numeric = await found("fl_channels", "info", "index", 0, 0)
+        insert = await found("fl_mixer", "track_info", "track", "Insert 1", 1)
+        return {"idle": int(resumed), "numeric": int(numeric), "insert": int(insert)}, {
+            "idle": resumed, "numeric": numeric, "insert": insert,
+        }
 
 
 async def _requests(held):
@@ -199,6 +222,8 @@ def session_case(case, held, folder):
         return _project(case, held, folder)
     if case in {"checkpoint", "patch"}:
         return _live(case, held)
+    if case == "idle":
+        return asyncio.run(_idle())
     if case == "revisions":
         return _revisions(held, folder)
     return asyncio.run(_requests(held) if case == "requests" else _guard())

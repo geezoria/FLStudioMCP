@@ -461,7 +461,7 @@ def worker(case, held, folder):
 
     if not os.environ.get("FLMCP_BENCH_ROOT") or Path(os.environ["FLMCP_BENCH_ROOT"]) != folder:
         raise RuntimeError("Run the driver without --worker to create a disposable workspace")
-    if case not in {"live", "checkpoint", "patch"} and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
+    if case not in {"live", "checkpoint", "patch", "idle"} and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
         raise RuntimeError("Expected an isolated user data folder")
     assert (
         Path(fl_studio_mcp.__file__).resolve().parents[1]
@@ -511,7 +511,7 @@ def run(case, held, source, folder):
     )
     env.update(FLMCP_PLUGIN_MAP_CACHE=str(folder / "map.json"), FLMCP_PATCH_STORE_DIR=str(folder / "patches"),
                FLMCP_CHECKPOINT_DIR=str(folder / "checkpoints"))
-    if case not in {"live", "checkpoint", "patch"}:
+    if case not in {"live", "checkpoint", "patch", "idle"}:
         env.update(
             FLMCP_USER_DATA_DIR=str(folder.resolve()),
             FLMCP_BRIDGE_DIR=str(folder / "bridge"),
@@ -555,7 +555,7 @@ def compare(args, root):
         print("base", old)
     if not args.solo:
         new = results["head"][0]["check"]
-        if args.case in {"agent", "requests", "guard"}:
+        if args.case in {"agent", "requests", "guard", "idle"}:
             print("Changed first results", {q: [v, new[q]] for q, v in old.items() if new[q] != v})
         else:
             assert old == new, (old, new)
