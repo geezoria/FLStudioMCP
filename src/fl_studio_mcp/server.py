@@ -615,6 +615,20 @@ def build_app(
         params = ctx.params or {}
         tool_name = params.get("name") if ctx.method == "tools/call" else None
         tool_args = params.get("arguments") if ctx.method == "tools/call" else None
+        # MCP 2's flat argument models silently drop unknown keys. A misspelled
+        # filter can otherwise turn a scoped edit into an edit of every note.
+        # Resolve at call time since clients can enable flat tools mid-session.
+        if isinstance(tool_args, dict) and isinstance(tool_name, str) and tool_name not in COMPACT_ROUTER_NAMES:
+            tool = mcp._tool_manager.get_tool(tool_name)
+            if tool is not None:
+                valid = tool.parameters.get("properties", {})
+                unknown = sorted(tool_args.keys() - valid.keys())
+                if unknown:
+                    message = (f"Unknown argument(s) for {tool_name}: {', '.join(unknown)}. "
+                               f"Valid parameters: {', '.join(sorted(valid)) or '(none)'}. Nothing ran.")
+                    failure = CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
+                    _record_call_outcome(journal, tool_name, tool_args, failure)
+                    return failure
         pattern = None
         bulk_args: Any = None
         if tool_name == "mixer_bulk":

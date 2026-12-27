@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Direct MCP calls reject unknown argument names before running. A typo such as `filter` instead of `filters` can no longer broaden a Piano Roll edit to the entire score.
+
 ### Changed
 
 - DnB mastering reduces true peaks across channels and oversampling phases in place, keeping the same filter and ceiling.
