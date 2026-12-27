@@ -649,20 +649,22 @@ def register(
     @tools.read("Check FL Studio Bridge Health")
     def fl_ping(
         include_notes: Annotated[
-            bool, Field(description="Include the last exported piano-roll notes.")
+            bool, Field(description="Include cached piano-roll notes. False keeps counts and metadata for health checks.")
         ] = True,
     ) -> dict[str, Any]:
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
 
-        Verify FL is running, detect bridge version/SHA mismatches and list capability
-        groups. For health checks, include_notes=False skips piano_roll.last_state.notes
-        and keeps counts and metadata.
+        Call this first at the start of a session to verify that FL Studio is running,
+        detect bridge version/SHA mismatches, and list available capability groups. Use
+        `fl_project` (`action='bridge_info'` or `action='reconnect'`, or the flat
+        `fl_bridge_info` / `fl_reconnect` tools when enabled) for low-level runtime
+        details or resetting a stale MIDI wake handle.
 
-        Read-only, works offline. Returns midi_bridge, piano_roll, available_capabilities
-        and capabilities (server/bridge versions, bridge_content_match, optional extras,
-        capture backends, FL version, Patch Mine status). Use fl_project actions
-        bridge_info, reconnect or setup (flat fl_bridge_info, fl_reconnect or fl_setup)
-        for runtime details, a stale MIDI wake handle or repairs.
+        Read-only. Never modifies FL Studio state and never raises when FL Studio is
+        offline. Returns `{midi_bridge, piano_roll, available_capabilities, capabilities}`.
+        `capabilities` reports server/bridge versions, `bridge_content_match`, optional
+        extras, capture backends, FL version and Patch Mine status. Use
+        `fl_project(action='setup', ...)` (flat `fl_setup`) to check or repair setup.
         """
         compact = _is_compact_mode()
         content_match = _bridge_content_match()

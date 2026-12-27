@@ -146,6 +146,14 @@ playlist_track_count show me the number of playlist lanes
 mixer_count list the total number of mixer inserts
 mixer_count display total mixer inserts
 """
+SESSION_CAPABILITIES = """
+fl_ping show the server's current capabilities
+fl_ping show server capabilities in this session
+fl_ping which optional audio extras are available
+fl_ping report optional extras and capture backends
+fl_ping show available optional audio extras
+fl_ping display current capabilities
+"""
 
 
 def digest(data):
@@ -222,7 +230,7 @@ async def agent(held):
             ("domain", HOLDOUT if held else TUNE), ("control", CONTROL),
             ("review", REVIEW), ("recheck", RECHECK), ("compound", COMPOUND),
             ("qualified", QUALIFIED), ("instructions", INSTRUCTIONS), ("capabilities", CAPABILITIES),
-            ("totals", TOTALS),
+            ("totals", TOTALS), ("session_capabilities", SESSION_CAPABILITIES),
         ]
         if held:
             groups.append(("blind", BLIND))

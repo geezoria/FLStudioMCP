@@ -73,17 +73,18 @@ Installation paths affect absolute sizes. No token count or model success is inf
 
 | Cached notes | Default B | With `include_notes=False` B | Change | Compact tools/list B |
 |---|---|---|---|---|
-| 128 | 97,405 | 1,849 | −98.10% | 24,948 → 24,904 |
-| 511 (`--held`) | 384,523 | 1,849 | −99.52% | 24,948 → 24,904 |
+| 128 | 97,405 | 1,849 | −98.10% | 24,948 → 25,120 |
+| 511 (`--held`) | 384,523 | 1,849 | −99.52% | 24,948 → 25,120 |
 
 Zero IQR for all sizes. The default still returned the full array on each side.
 The short form keeps diagnostics and metadata, reports the number omitted and
 still reads the local file. Clients must opt in. The prompt and server instructions
 recommend it for health checks. Asking for the actual score still costs the full
 response. The remaining bytes mostly carry diagnostics and duplicated MCP data.
+Advertising the new option increases the compact catalog by 172 B (0.69%).
 
 The first search result must name the expected flat tool. For routed tools its
-action must be in the advertised router enum. The four new direct discovery
+action must be in the advertised router enum. The ten direct discovery
 controls require the tool in `tools/list` and enabled for direct calls in the
 result. No external model was used. Repetition checks determinism. It does
 not estimate sampling uncertainty across users.
@@ -101,6 +102,7 @@ not estimate sampling uncertainty across users.
 | Fifth review, instructions | 3/3 | 3/3 | 0 pp |
 | Fifth review, server capabilities | 4/4 | 4/4 | 0 pp |
 | Sixth review, explicit totals | 4/4 | 4/4 | 0 pp |
+| Seventh review, session capabilities and extras | 6/6 | 6/6 | 0 pp |
 
 Review caught two errors in the first evaluation. The fader setter expects
 an absolute target, so the control now asks for −2 dB instead of a relative
@@ -128,8 +130,8 @@ name. The score fell from 9/18 to 8/18, still five more correct than main.
 A fifth review found that generic search stopwords hid edit verbs in instructions
 such as “show me how to add effects”. Read recognition now ignores only a small
 set of filler words. The shorter ping description had also lost terms used to
-find the server's capabilities. Restoring those terms costs 34 bytes compared
-with the intermediate catalog. Run
+find the server's capabilities. Restoring some of those terms recovered the
+first four capability queries. Run
 `python scripts/measure_workflows.py agent --held --pairs 3 --base 73edf05`
 for both repairs (0/3 → 3/3 and 0/4 → 4/4).
 
@@ -138,7 +140,14 @@ a list of named tracks. The default lists can omit unnamed lanes and inserts.
 Explicit totals now take precedence over listing verbs. Run
 `python scripts/measure_workflows.py agent --held --pairs 3 --base 03bc70e`
 to check that repair (0/4 → 4/4).
-All 35 review cases are regression controls and do not count as new gains.
+
+A seventh review found six more queries about the current session, optional
+extras and capture backends where shortening the ping description changed
+the first result. Search indexes tool descriptions. I restored the original
+wording and described the new option in its parameter schema. Run
+`python scripts/measure_workflows.py agent --held --pairs 3 --base e5a2d96`
+to check that repair (0/6 → 6/6).
+All 41 review cases are regression controls and do not count as new gains.
 The driver also clears any inherited journal path and disables journal persistence
 in worker processes.
 
@@ -146,8 +155,8 @@ All counts had zero IQR. No correct control was lost. The first two sets were
 written with the initial harness. A separate agent supplied the third without
 seeing the search code, benchmark or proposed ranking rule. It includes more
 implicit verbs. Its misses remain in the score.
-There is no new catalog entry or schema cost for ranking. Peak memory in the
-held-out comparison after review was 92.4 → 91.0 MiB. This rule only gives an intent
+Ranking itself adds no catalog entries or parameters. Peak memory in the
+held-out comparison after review was 92.4 → 90.9 MiB. This rule only gives an intent
 boost when the collection is explicit. Slang, filters and complex requests may
 still need another search. It does not execute the top result.
 

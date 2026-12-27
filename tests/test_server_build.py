@@ -378,8 +378,13 @@ def test_search_finds_direct_health_and_capability_checks():
     async def exercise():
         async with Client(build_app(toolsets="compact")) as client:
             assert "fl_ping" in {t.name for t in (await client.list_tools()).tools}
-            for query in ("show server capabilities", "list server capability groups",
-                          "list optional extras", "show capture capabilities"):
+            for query in (
+                "show server capabilities", "list server capability groups",
+                "list optional extras", "show capture capabilities",
+                "show the server's current capabilities", "show server capabilities in this session",
+                "which optional audio extras are available", "report optional extras and capture backends",
+                "show available optional audio extras", "display current capabilities",
+            ):
                 result = await client.call_tool("fl_search_tools", {"query": query})
                 first = result.structured_content["tools"][0]
                 assert first["name"] == "fl_ping", (query, first["name"])
