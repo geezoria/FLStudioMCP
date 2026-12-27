@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions", "idle", "catalog")
+SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions", "idle", "catalog", "trace")
 
 
 def count_tokens(metrics):
@@ -60,6 +60,7 @@ def _project(case, held, folder):
         metrics["session_ms"] = _ms(start)
         for report in reports:
             assert report["ok"] and not report["audit"]["silent"] and report["audit"]["integrated_lufs"] is not None
+            assert Path(report["output_path"]).resolve().is_relative_to(folder.resolve())
             report["sha"] = _file(report.pop("output_path"))
             report.pop("render_ms")
             report["audit"].pop("render_ms")
@@ -231,6 +232,10 @@ async def _guard():
             return {"safe_rejections": sum(rejected.values()), "corrected": 1}, rejected
 
 
+def _session_digest(checks, spec, parsed, folder):
+    return _digest(_canonical([checks, spec, parsed], folder))
+
+
 def _revisions(held, folder):
     from fl_studio_mcp.dnb import compose, jam, project, spec
     from fl_studio_mcp.tools.dnb_jam import _heard
@@ -259,10 +264,42 @@ def _revisions(held, folder):
     build = project.build(spec.load(current), folder, spec=current)
     parsed = flp_parser.inspect_flp(build["flp_path"])
     assert parsed["ok"] and parsed["patterns"]
-    return {"first_ms": first, "changes_ms": changes, "session_ms": _ms(start)}, _digest(checks)
+    metrics = {"first_ms": first, "changes_ms": changes, "session_ms": _ms(start)}
+    return metrics, _session_digest(checks, current, parsed, folder)
+
+
+async def _trace(folder):
+    """Cost of replaying the frozen choices through the SDK, including failures."""
+    if __package__:
+        from . import check_blind_trials as trials
+    else:
+        import check_blind_trials as trials
+
+    cases = trials.sealed_cases()
+    trials.fixtures()
+    inputs = {path: _file(path) for path in folder.iterdir() if path.is_file()}
+    texts, checks, sizes = [], [], []
+
+    def observe(number, result):
+        sizes.append(len(result.model_dump_json(by_alias=True, exclude_none=True).encode()))
+        assert len(result.content) == 1
+        text = result.content[0].text
+        texts.append(text)
+        if result.structured_content is not None:
+            assert json.loads(text) == result.structured_content
+        checks.append([number, result.is_error, result.structured_content, text if result.is_error else None])
+
+    start = time.perf_counter()
+    await trials.replay(cases, observe=observe, log=lambda *args: None)
+    elapsed = _ms(start)
+    assert len(texts) == 18 and all(_file(path) == digest for path, digest in inputs.items())
+    return {"elapsed_ms": elapsed, "calls": len(texts), "wire_B": sum(sizes),
+            "text_B": sum(len(t.encode()) for t in texts), "_texts": {"response": texts}}, _digest(_canonical(checks, folder))
 
 
 def session_case(case, held, folder):
+    if case == "trace":
+        return asyncio.run(_trace(folder))
     if case in {"edit", "sketch"}:
         return _project(case, held, folder)
     if case in {"checkpoint", "patch"}:

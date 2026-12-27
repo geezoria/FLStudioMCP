@@ -509,6 +509,9 @@ def snapshot(rev, folder):
 def run(case, held, source, folder):
     env = dict(
         os.environ,
+        TEMP=str(folder.resolve()),
+        TMP=str(folder.resolve()),
+        TMPDIR=str(folder.resolve()),
         PYTHONPATH=str(source),
         PYTHONUTF8="1",
         PYTHONHASHSEED="0",
@@ -537,7 +540,19 @@ def run(case, held, source, folder):
     )
 
 
+def _resolve_revision(ref):
+    if ref in (None, "work"):
+        return ref
+    return subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{object}"], encoding="ascii"
+    ).strip()
+
+
 def compare(args, root):
+    # Pin once before extraction. A later --extend cannot silently follow a
+    # moving branch or tag, even when both command lines spell it HEAD.
+    for field in ("base", "head", "previous"):
+        setattr(args, field, _resolve_revision(getattr(args, field)))
     versions = {"base": snapshot(args.base, root / "base")}
     if args.previous:
         versions["previous"] = snapshot(args.previous, root / "previous")
@@ -549,7 +564,7 @@ def compare(args, root):
         for field in ("case", "base", "head", "previous", "held"):
             if prior[field] != getattr(args, field):
                 raise ValueError(f"Cannot extend series with different {field}")
-        if args.head == "work" or list(prior["results"]) != list(versions):
+        if "work" in (args.base, args.head, args.previous) or list(prior["results"]) != list(versions):
             raise ValueError("Extension requires the same fixed revisions")
         results = prior["results"]
         if len({len(rows) for rows in results.values()}) != 1 or len(results["base"]) >= args.pairs:

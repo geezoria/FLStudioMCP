@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import statistics
 
 BASE = "6439e768733058a52e22dc31956e342161cf8e50"
@@ -70,7 +71,8 @@ if __name__ == "__main__":
         rows = json.loads(archive.read_text("utf-8"))
     if args.out:
         with args.out.open("x", encoding="utf-8") as out:
-            json.dump(rows, out, separators=(",", ":"), sort_keys=True)
-            out.write("\n")
+            # One line per metric, retaining pair order and every sample.
+            formatted = json.dumps(rows, indent=2, allow_nan=False)
+            out.write(re.sub(r"\[[\s,0-9.eE+-]+\]", lambda m: json.dumps(json.loads(m[0])), formatted) + "\n")
     for label, row in rows.items():
         display(label, row)

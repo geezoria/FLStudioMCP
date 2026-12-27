@@ -20,6 +20,10 @@ CASES = (
     "test_sound_design.py::test_same_name_and_count_cannot_move_a_cutoff_plan_to_master_volume",
     "test_sound_design.py::test_bad_value_never_publishes_zero_in_a_patch",
     "test_setup_service.py::test_install_reports_unfinished_midi_steps",
+    "test_setup_service.py::test_install_reports_each_failed_version_and_keeps_successes",
+    "test_sound_design.py::test_warm_mapping_observes_new_roles_on_previously_unmapped_controls",
+    "test_sound_design.py::test_full_patch_keeps_unnamed_rows_and_never_saves_a_prefix",
+    "test_sound_design.py::test_shape_rejects_layout_change_between_plan_and_backup",
 )
 
 

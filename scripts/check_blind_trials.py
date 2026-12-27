@@ -146,14 +146,11 @@ def verify(number, data):
     return data["notes"]
 
 
-async def replay(cases):
-    import fl_studio_mcp
+async def replay(cases, *, observe=None, log=print):
+    from mcp.client import Client
     from fl_studio_mcp.bridge_client import BridgeClient
     from fl_studio_mcp.server import build_app
-    from mcp.server.mcpserver.exceptions import ToolError
 
-    if Path(fl_studio_mcp.__file__).resolve().parents[1] != HOLDOUT.parents[1] / "src":
-        raise RuntimeError("Install this checkout in editable mode before replaying.")
     attempts = []
 
     def offline(self, action, **params):
@@ -164,53 +161,68 @@ async def replay(cases):
         patch.object(BridgeClient, "call", offline),
         patch.object(BridgeClient, "call_batch", side_effect=AssertionError("unexpected batch")),
     ):
-        app = build_app(toolsets="compact")
-        await app.list_tools()
-        total = 0
-        for number, queries, router, action, args in TRIALS:
-            attempts.clear()
-            calls = len(queries) + int(bool(router))
-            total += calls
-            acceptable = cases[number - 1]["acceptable"]
-            for query in queries:
-                result = await app.call_tool(
-                    "fl_search_tools",
-                    {
-                        "query": query,
-                        "limit": 2 if number <= 6 else 1,
-                        "full_schema": True,
-                    },
-                )
-                hits = result.structured_content["tools"]
-                print(number, query, [item["name"] for item in hits])
-            if not router:
-                assert not acceptable and not attempts
-                print(number, calls, "clarify (frozen decision)")
-                continue
-            assert any(
-                item["name"] in acceptable
-                and item["router"] == router
-                and item["router_action"] == action
-                for item in hits
+        async with Client(build_app(toolsets="compact")) as app:
+            await _decisions(app, cases, attempts, observe, log)
+
+
+async def _decisions(app, cases, attempts, observe, log):
+    await app.list_tools()
+    total = 0
+    for number, queries, router, action, args in TRIALS:
+        attempts.clear()
+        calls = len(queries) + int(bool(router))
+        total += calls
+        acceptable = cases[number - 1]["acceptable"]
+        for query in queries:
+            result = await app.call_tool(
+                "fl_search_tools",
+                {
+                    "query": query,
+                    "limit": 2 if number <= 6 else 1,
+                    "full_schema": True,
+                },
             )
-            try:
-                result = await app.call_tool(router, {"action": action, "args": args})
-            except ToolError as exc:
-                assert "offline trial - no FL" in str(exc) and attempts == [BLOCKED[number]]
-                outcome = f"blocked at {attempts[0][0]}"
-            else:
-                assert not attempts and number not in BLOCKED
-                outcome = verify(number, result.structured_content)
-            print(number, calls, outcome)
-        print(total, "replayed tool calls")
+            if observe:
+                observe(number, result)
+            hits = result.structured_content["tools"]
+            log(number, query, [item["name"] for item in hits])
+        if not router:
+            assert not acceptable and not attempts
+            log(number, calls, "clarify (frozen decision)")
+            continue
+        assert any(
+            item["name"] in acceptable
+            and item["router"] == router
+            and item["router_action"] == action
+            for item in hits
+        )
+        result = await app.call_tool(router, {"action": action, "args": args})
+        if observe:
+            observe(number, result)
+        if result.is_error:
+            assert "offline trial - no FL" in result.content[0].text and attempts == [BLOCKED[number]]
+            outcome = f"blocked at {attempts[0][0]}"
+        else:
+            assert not attempts and number not in BLOCKED
+            outcome = verify(number, result.structured_content)
+        log(number, calls, outcome)
+    log(total, "replayed tool calls")
 
 
-def main():
+def sealed_cases():
     if not __debug__:
         raise RuntimeError("Run without -O to keep replay checks enabled.")
     raw = HOLDOUT.read_bytes()
     if hashlib.sha256(raw).hexdigest() != SHA:
         raise ValueError("Unexpected holdout bytes. Use the original LF checkout.")
+    return json.loads(raw)
+
+
+def main():
+    import fl_studio_mcp
+
+    if Path(fl_studio_mcp.__file__).resolve().parents[1] != HOLDOUT.parents[1] / "src":
+        raise RuntimeError("Install this checkout in editable mode before replaying.")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         env = {
@@ -241,7 +253,7 @@ def main():
             with patch.dict(os.environ, env):
                 fixtures()
                 inputs = {path: path.read_bytes() for path in root.iterdir() if path.is_file()}
-                asyncio.run(replay(json.loads(raw)))
+                asyncio.run(replay(sealed_cases()))
                 assert all(path.read_bytes() == data for path, data in inputs.items())
         finally:
             os.chdir(old)
