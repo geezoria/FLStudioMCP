@@ -17,6 +17,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Changed
 
+- DnB mixdowns use smaller temporary buffers. Jam comparisons measure the requested sections and skip the unused whole-song report.
+
 - Offline previews compute the meters they display while still reading the complete WAV. Synthesized saws use fractional cycles and stereo power reductions need less scratch space.
 
 - Mixer checkpoints read up to four plugin parameter pages per wake and reject partial captures or changed plugin names.

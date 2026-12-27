@@ -270,7 +270,8 @@ def _growls(power: Any, grid: Grid, snare: Any, loud: float) -> Any:
 
 def balance(x: Any, from_s: float, to_s: float) -> tuple[dict[str, float], float, float]:
     """RMS per band, overall RMS and side/mid ratio of a stretch of audio, in dB."""
-    part = stereo(np.asarray(x, dtype=float))[max(0, round(from_s * SR)):max(1, round(to_s * SR))]
+    span = slice(max(0, round(from_s * SR)), max(1, round(to_s * SR)))
+    part = stereo(np.asarray(x)[span].astype(float, copy=False))
     if len(part) < 256:
         return dict.fromkeys(BALANCE, -90.0), -90.0, -60.0
     spectrum = (np.abs(np.fft.rfft(part, axis=0)) ** 2).sum(axis=1) / len(part) ** 2
@@ -292,14 +293,15 @@ def beat_gaps(x: Any, starts_s: Any, beat_s: float) -> Any:
     starts = np.asarray(starts_s, dtype=float)
     if not len(starts):
         return np.zeros(0)
-    raw = np.asarray(x, dtype=float)
-    mono = raw.mean(axis=1) if raw.ndim == 2 else raw
+    raw = np.asarray(x)
     size = round(0.008 * SR)
     lo_idx = (max(0, round((float(np.min(starts)) - 0.25) * SR)) // size) * size
-    hi_idx = min(len(mono), round((float(np.max(starts)) + max(0.0, beat_s) + 0.05) * SR))
+    hi_idx = min(len(raw), round((float(np.max(starts)) + max(0.0, beat_s) + 0.05) * SR))
     if hi_idx <= lo_idx:
         return np.zeros(len(starts))
-    segment = mono[lo_idx:hi_idx]
+    segment = np.asarray(raw[lo_idx:hi_idx], dtype=float)
+    if segment.ndim == 2:
+        segment = segment.mean(axis=1)
     shifted = starts - lo_idx / SR
     found = []
     for band in ((300.0, 1000.0), (1000.0, 8000.0)):

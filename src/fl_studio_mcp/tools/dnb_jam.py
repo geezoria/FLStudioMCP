@@ -186,7 +186,8 @@ def _ear(touched: Sequence[str], sections: Sequence[str] | None) -> list[str]:
 
 
 def _heard(jam: Any, sections: Sequence[str], spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    found = jam.measure(sections, spec)
+    # read_audio still validates the entire file. This reply uses only section meters.
+    found = jam.measure(sections, spec, include_loudness=False)
     out = {"sections": [{"name": row["name"], **{name: row[name] for name in _NUMBERS if name in row}} for row in found["sections"]], "remarks": found["remarks"]}
     if found["changes"]:
         out["suggested_changes"] = found["changes"]

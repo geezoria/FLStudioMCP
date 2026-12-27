@@ -114,7 +114,7 @@ def peak_to(x: Any, level_db: float) -> Any:
     return x if peak < 1e-9 else x * (db(level_db) / peak)
 
 
-def read_audio(path: Any, start_s: float = 0.0, length_s: float | None = None) -> Any:
+def read_audio(path: Any, start_s: float = 0.0, length_s: float | None = None, *, min_rate: int = 1) -> Any:
     """Load a stretch of any audio file as `(samples, 2)` float at `SR`."""
     import io
 
@@ -133,7 +133,7 @@ def read_audio(path: Any, start_s: float = 0.0, length_s: float | None = None) -
     try:
         with sf.SoundFile(io.BytesIO(packed) if packed else str(path)) as src:
             rate = src.samplerate
-            if rate <= 0:
+            if rate < min_rate:
                 raise ValueError(f"cannot read audio from {path}: invalid sample rate {rate}")
             src.seek(min(src.frames, max(0, round(start_s * rate))))
             want = -1 if length_s is None else max(1, round(length_s * rate))

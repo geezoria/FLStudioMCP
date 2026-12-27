@@ -189,11 +189,20 @@ def _follow(level: Any, attack_ms: float, release_ms: float) -> Any:
     return out
 
 
+def _block_peaks(x: Any, hop: int) -> Any:
+    count = math.ceil(len(x) / hop)
+    pad = count * hop - len(x)
+    block = np.abs(x)
+    if pad:
+        block = np.pad(block, ((0, pad), (0, 0)))
+    return block.reshape(count, hop * x.shape[1]).max(axis=1)
+
+
 def squash(x: Any, threshold_db: float, ratio: float, attack_ms: float, release_ms: float, gain_db: float = 0.0) -> Any:
     """A plain compressor on both sides at once."""
     hop = _BLOCK // 16
-    count = math.ceil(len(x) / hop)
-    peaks = np.abs(np.pad(x, ((0, count * hop - len(x)), (0, 0)))).max(axis=1).reshape(count, hop).max(axis=1)
+    peaks = _block_peaks(x, hop)
+    count = len(peaks)
     over = np.maximum(0.0, 20.0 * np.log10(np.maximum(peaks, 1e-6)) - threshold_db) * (1.0 - 1.0 / ratio)
     cut = np.interp(np.arange(len(x)), np.arange(count) * hop, _follow(over, attack_ms, release_ms))
     return x * (10.0 ** ((gain_db - cut) / 20.0))[:, None]
@@ -232,13 +241,16 @@ def _delay(x: Any, params: Mapping[str, Any], step_s: float) -> Any:
     gap = max(1, round(float(params.get("time_steps", 3.0)) * step_s * SR))
     feedback = float(params.get("feedback_pct", 35.0)) / 100.0
     bounce = kind == "ping pong"
-    echo = np.repeat(x.mean(axis=1, keepdims=True), 2, axis=1) if bounce else x
+    echo = x.mean(axis=1) if bounce else x
     gain = float(params.get("wet_pct", 40.0)) / 100.0
     for n in range(1, 12):
         if gain < 0.003 or n * gap >= len(x):
             break
-        side = np.array([1.0, 0.0] if n % 2 else [0.0, 1.0]) if bounce else 1.0
-        out[n * gap:] += echo[: len(x) - n * gap] * gain * side
+        tap = echo[: len(x) - n * gap] * gain
+        if bounce:
+            out[n * gap:, (n - 1) % 2] += tap
+        else:
+            out[n * gap:] += tap
         gain *= feedback
     return out
 
@@ -248,16 +260,17 @@ def _soft_clip(x: Any, params: Mapping[str, Any]) -> Any:
     knee = db(float(params.get("threshold_db", 0.0)))
     size = np.abs(x)
     room = max(1e-6, 1.0 - knee)
-    bent = np.where(size > knee, knee + room * np.tanh((size - knee) / room), size)
-    return np.sign(x) * bent * 0.942 * float(params.get("post_pct", 80.0)) / 80.0
+    hot = size > knee
+    size[hot] = knee + room * np.tanh((size[hot] - knee) / room)
+    return np.sign(x) * size * 0.942 * float(params.get("post_pct", 80.0)) / 80.0
 
 
 def _limit(x: Any, params: Mapping[str, Any]) -> Any:
     x = x * db(float(params.get("gain_db", 0.0)))
     top = db(float(params.get("ceiling_db", 0.0)))
     hop = _BLOCK // 16
-    count = math.ceil(len(x) / hop)
-    peaks = np.abs(np.pad(x, ((0, count * hop - len(x)), (0, 0)))).max(axis=1).reshape(count, hop).max(axis=1)
+    peaks = _block_peaks(x, hop)
+    count = len(peaks)
     if peaks.max(initial=0.0) <= top:
         return x
     over = 20.0 * np.log10(np.maximum(peaks / top, 1.0))
