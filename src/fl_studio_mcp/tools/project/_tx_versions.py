@@ -449,6 +449,9 @@ def register(tools: Any) -> None:
                         break
             except Exception:  # noqa: BLE001 - the summary is informational; rollback() validates
                 pass
+            if version_id.strip().lower() == "head" and "resolved_version_id" not in summary:
+                # Never authorize whichever version a peer might create during confirmation.
+                raise ValueError(f"Cannot resolve HEAD for {path}. List versions and retry with a version id.")
             answer = pkg._confirm(
                 ctx,
                 message=f"Restore {version_id} over {path}? The current file is archived first.",
