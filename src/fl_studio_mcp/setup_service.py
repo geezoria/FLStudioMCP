@@ -555,6 +555,8 @@ def _assign_controller(port: str, *, dry_run: bool, fl_running: int, force: bool
     try:
         keys = cli.enable_fl_controller(port)
     except OSError as exc:
+        if isinstance(exc, cli.ControllerAssignmentError):
+            out.update(keys=exc.changed, failed_keys=exc.failures)
         return {
             **out,
             "assigned": False,

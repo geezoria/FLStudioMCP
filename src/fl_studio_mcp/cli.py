@@ -301,6 +301,16 @@ def fl_is_running() -> bool:
 SCRIPT_CONTROLLER_TYPE = "-3"
 
 
+class ControllerAssignmentError(OSError):
+    """Some FL versions may already have the requested assignment."""
+
+    def __init__(self, changed: list[str], failures: dict[str, str]) -> None:
+        self.changed = changed
+        self.failures = failures
+        detail = ", ".join(f"{key} ({reason})" for key, reason in failures.items())
+        super().__init__(f"Assigned {len(changed)} FL version(s). Could not assign {detail}")
+
+
 def enable_fl_controller(port: str = DEFAULT_MIDI_PORT, folder: str = "fLMCP Bridge") -> list[str]:
     """Assign the bridge script to MIDI input `port` in every FL version's settings.
 
@@ -315,6 +325,7 @@ def enable_fl_controller(port: str = DEFAULT_MIDI_PORT, folder: str = "fLMCP Bri
     import winreg
 
     changed = []
+    failures = {}
     for root in _fl_registry_roots():
         key_path = root + "\\Devices\\MIDI input\\" + port
         try:
@@ -323,8 +334,10 @@ def enable_fl_controller(port: str = DEFAULT_MIDI_PORT, folder: str = "fLMCP Bri
                 winreg.SetValueEx(key, "ScriptFolder", 0, winreg.REG_SZ, folder)
                 winreg.SetValueEx(key, "Enabled", 0, winreg.REG_SZ, "1")
             changed.append(key_path)
-        except OSError:
-            continue
+        except OSError as exc:
+            failures[key_path] = str(exc)
+    if failures:
+        raise ControllerAssignmentError(changed, failures)
     return changed
 
 
@@ -726,6 +739,7 @@ def cmd_install(a: argparse.Namespace) -> int:
         _ok(p)
 
     mac_target_port = DEFAULT_MIDI_PORT
+    assignment_failed = False
     if sys.platform == "win32" and not a.no_midi:
         print("\nMIDI")
         if a.install_loopmidi:
@@ -735,11 +749,16 @@ def cmd_install(a: argparse.Namespace) -> int:
             _warn("FL Studio is running - close it and re-run `flmcp install` to enable the "
                   "controller automatically, or enable it by hand (see below).")
         else:
-            keys = enable_fl_controller(a.port)
-            if keys:
-                _ok(f"assigned 'fLMCP Bridge' to MIDI input '{a.port}' ({len(keys)} FL version(s))")
+            try:
+                keys = enable_fl_controller(a.port)
+            except ControllerAssignmentError as exc:
+                _warn(str(exc))
+                assignment_failed = True
             else:
-                _info("FL has not seen any MIDI settings yet - enable the controller by hand.")
+                if keys:
+                    _ok(f"assigned 'fLMCP Bridge' to MIDI input '{a.port}' ({len(keys)} FL version(s))")
+                else:
+                    _info("FL has not seen any MIDI settings yet - enable the controller by hand.")
     elif sys.platform == "darwin" and not a.no_midi:
         print("\nMIDI")
         if a.port.strip().lower() == "virtual":
@@ -827,7 +846,7 @@ def cmd_install(a: argparse.Namespace) -> int:
         print("  3. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
     else:
         print("  2. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
-    return 0
+    return int(assignment_failed)
 
 
 # Optional `[audio]` extra modules doctor looks for. Only located, never imported.
@@ -1103,7 +1122,11 @@ def cmd_doctor(a: argparse.Namespace) -> int:
             port = (os.environ.get("FLMCP_MIDI_PORT") or "").strip() or DEFAULT_MIDI_PORT
             _info(ensure_loopmidi_port(port))
             if not fl_is_running():
-                enable_fl_controller(port)
+                try:
+                    enable_fl_controller(port)
+                except ControllerAssignmentError as exc:
+                    _warn(str(exc))
+                    problems += 1
             else:
                 _info("Reload updated scripts or restart FL Studio to apply file changes.")
         elif sys.platform == "darwin":
