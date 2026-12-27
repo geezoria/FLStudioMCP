@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ._bounded_io import read_bounded
+
 from . import flp_parser, flp_writer, path_guard
 from .flp_writer._events import _atomic_write, _paths_refer_to_same_file
 
@@ -4601,10 +4603,11 @@ def _numeric_sort_key(key: str) -> tuple[int, int, str]:
 def _read_flp_bytes(path: Path) -> bytes:
     """Read an `.flp` file bounded by `flp_parser._MAX_BYTES` without unbounded `read_bytes()`."""
     max_bytes = flp_parser._MAX_BYTES
-    if path.stat().st_size > max_bytes:
+    size = path.stat().st_size
+    if size > max_bytes:
         raise ValueError("source_path exceeds the 256 MiB FLP limit")
     with path.open("rb") as fh:
-        data = fh.read(max_bytes + 1)
+        data = read_bounded(fh, max_bytes, size)
     if len(data) > max_bytes:
         raise ValueError("source_path exceeds the 256 MiB FLP limit")
     return data

@@ -37,6 +37,8 @@ from collections import defaultdict, deque
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ._bounded_io import read_bounded
+
 from . import flp_parser, path_guard
 
 log = logging.getLogger(__name__)
@@ -497,7 +499,7 @@ def _extract_flp_midi_tracks(
 
     # Compute exact FL ticks-per-quarter (accounts for FL's /8 and /16 clock multiplier).
     with guarded_flp.open("rb") as fh:
-        raw_flp = fh.read(flp_parser._MAX_BYTES + 1)
+        raw_flp = read_bounded(fh, flp_parser._MAX_BYTES, guarded_flp.stat().st_size)
     if len(raw_flp) > flp_parser._MAX_BYTES:
         raise ValueError(f"FLP exceeds {flp_parser._MAX_BYTES:,} byte limit")
 

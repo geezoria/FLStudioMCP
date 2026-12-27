@@ -10,6 +10,8 @@ import re
 import struct
 from pathlib import Path
 
+from ._bounded_io import read_bounded
+
 _MAX_BYTES = 256 * 1024 * 1024
 _MAX_RECORDS = 200_000
 
@@ -360,9 +362,10 @@ def _read(file: Path) -> bytes:
     if not file.is_file():
         raise ValueError("Expected a regular .flp file")
     with file.open("rb") as stream:
-        if file.stat().st_size > _MAX_BYTES:
+        size = file.stat().st_size
+        if size > _MAX_BYTES:
             raise ValueError("FLP exceeds the 256 MiB inspection limit")
-        data = stream.read(_MAX_BYTES + 1)
+        data = read_bounded(stream, _MAX_BYTES, size)
     if len(data) > _MAX_BYTES:
         raise ValueError("FLP exceeds the 256 MiB inspection limit")
     return data

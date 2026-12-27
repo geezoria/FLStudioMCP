@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .._bounded_io import read_bounded
+
 from ._events import (
     _CLIP_UID_OFFSET,
     _MAX_MARKER_TICKS,
@@ -85,7 +87,7 @@ def arrange_flp(
     if size > parser._MAX_BYTES:
         return {"ok": False, "error": "FLP exceeds the 256 MiB limit"}
     with src.open("rb") as fh:
-        data = fh.read(parser._MAX_BYTES + 1)
+        data = read_bounded(fh, parser._MAX_BYTES, size)
     if len(data) > parser._MAX_BYTES:
         return {"ok": False, "error": "FLP exceeds the 256 MiB limit"}
     before = parser._inspect(data)

@@ -13,6 +13,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from ._bounded_io import read_bounded
+
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_EVENTS = 250_000
 MAX_NOTES = 50_000
@@ -125,7 +127,7 @@ def _read_file(path):
             raise ValueError("MIDI input must be a regular file")
         if opened.st_size > MAX_FILE_BYTES:
             raise ValueError(f"MIDI exceeds the {MAX_FILE_BYTES:,} byte file size limit")
-        data = stream.read(MAX_FILE_BYTES + 1)
+        data = read_bounded(stream, MAX_FILE_BYTES, opened.st_size)
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"MIDI exceeds the {MAX_FILE_BYTES:,} byte file size limit")
     return data
