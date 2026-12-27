@@ -1,0 +1,347 @@
+[
+  {
+    "prompt": "The singer wants to practice at three-quarter speed. Leave the session at 138 BPM so our delays still make sense.",
+    "acceptable": [
+      "transport_set_playback_speed"
+    ],
+    "goal": "Set speed=0.75 only. Do not write tempo, automation or change play state."
+  },
+  {
+    "prompt": "My rough is bounced to hallway.wav. Give me the gated integrated level, true peak and how far I am from -16 LUFS. The DAW is shut.",
+    "acceptable": [
+      "audio_loudness_report"
+    ],
+    "goal": "Use path=hallway.wav, target_lufs=-16. Report the file metrics and signed difference to target. Do not normalize or capture."
+  },
+  {
+    "prompt": "Make insert 3 feed the detector on 6. The kick should pump the bass without doubling in the bass bus. Walk me through the proposed wiring first.",
+    "acceptable": [
+      "mixer_setup_sidechain"
+    ],
+    "goal": "Plan a silent detector send and compression with source_track=3, target_track=6, dry_run=true. No audible parallel route or applied change."
+  },
+  {
+    "prompt": "Can you wipe the second one? I have a second pattern and a second rack instrument, both called Bark.",
+    "acceptable": [],
+    "goal": "Clarify which object and whether the user wants removal of notes, step hits or a label before making any change."
+  },
+  {
+    "prompt": "FL won't open here. Are the instrument paths or Playlist lanes different between first print.flp and last print.flp? Those are separate files.",
+    "acceptable": [
+      "project_diff_flp"
+    ],
+    "goal": "Compare path_a=first print.flp to path_b=last print.flp offline. Summarize changed paths and arrangement data, keeping both originals untouched."
+  },
+  {
+    "prompt": "Click off, count me in, keep looping while I record. I might already have half of that set. Don't arm yet.",
+    "acceptable": [
+      "transport_set_recording_options"
+    ],
+    "goal": "Set metronome=false, countdown=true, loop_record=true explicitly. Leave global arm, overdub and unrelated options alone."
+  },
+  {
+    "prompt": "I want the note numbers for a first inversion minor ninth on MIDI 53 for my pad controller. No MIDI output.",
+    "acceptable": [
+      "gen_chord_notes"
+    ],
+    "goal": "Compute root=53, quality=min9, inversion=1 offline. Return the voicing as numbers without audition or insertion."
+  },
+  {
+    "prompt": "The hats on global channel 5 are double triggering on the very last button of this 16-step bar. Turn that button off, leave my other hits.",
+    "acceptable": [
+      "channel_set_grid_bit"
+    ],
+    "goal": "Clear only index=5, position=15 in the current pattern via false or 0. No toggle or whole-grid rewrite."
+  },
+  {
+    "prompt": "I put the wrong hook into a pending edit. Throw out the entire open changeset tx_91de and leave the project's version tree as it is.",
+    "acceptable": [
+      "project_tx_abort"
+    ],
+    "goal": "Discard only the uncommitted tx_id=tx_91de. If missing, report that. Never commit or roll back the file."
+  },
+  {
+    "prompt": "On insert 8, take the second effect down to 23% wet and bring it out of bypass. Keep the chain switch where it is.",
+    "acceptable": [
+      "mixer_set_slot"
+    ],
+    "goal": "Use track=8, slot=1, mix=0.23 and enabled=true. Leave the other effects, plugin parameters and track FX switch intact."
+  },
+  {
+    "prompt": "Can we see which of my old scores are usable? Start with attic.fsc and show its pitches and lengths. Keep my current roll intact.",
+    "acceptable": [
+      "piano_roll_import_fsc"
+    ],
+    "goal": "Parse path=attic.fsc offline and inspect returned notes. Do not write notes or convert a MIDI file."
+  },
+  {
+    "prompt": "I need a loop punch from the downbeat of 19 through all of bar 22 on the Playlist. Leave the note editor's selection alone.",
+    "acceptable": [
+      "arrangement_set_selection"
+    ],
+    "goal": "Use start_bar=19, end_bar=23 for a half-open four-bar Playlist selection. No transport mode change."
+  },
+  {
+    "prompt": "The sub folds away on a phone. Check phase, pocket and key clashes on my export sidewalk.wav, 105 BPM. No repairs.",
+    "acceptable": [
+      "audio_musical_critique",
+      "mixer_critique_mix"
+    ],
+    "goal": "Use the supplied file path (path or audio_path) and bpm=105 offline. Give supported diagnostics without plugin, mix or transport writes."
+  },
+  {
+    "prompt": "The synth on global rack index 1 sounds flat. Give the whole instrument a permanent +2 semitone knob offset and keep every MIDI note where it is.",
+    "acceptable": [
+      "channel_set_pitch"
+    ],
+    "goal": "Set index=1, semitones=2 on the rack pitch control. No note transposition or pitch automation."
+  },
+  {
+    "prompt": "My screen froze right after I asked for a new pattern named Cold open. Is there one already? Don't risk creating a twin.",
+    "acceptable": [
+      "pattern_find_by_name",
+      "pattern_list"
+    ],
+    "goal": "Read and check the exact name Cold open and report matching 1-based pattern indices. Do not repeat creation or select a pattern."
+  },
+  {
+    "prompt": "Which WAVs didn't make it onto this laptop with crate.flp? Check the spare Samples folder next to it as well. Don't relink anything.",
+    "acceptable": [
+      "project_audit_flp"
+    ],
+    "goal": "Audit path=crate.flp with search_dirs containing the sibling Samples directory. Report unresolved dependencies without opening FL or editing paths."
+  },
+  {
+    "prompt": "Show me where beat insert 4 and vocal insert 11 are fighting in frequency. You may solo them for six seconds each. Don't notch anything or record the rest of the desktop.",
+    "acceptable": [
+      "mixer_compare_masking"
+    ],
+    "goal": "Compare tracks 4 and 11 for seconds=6 with strict_fl_only=true. Report clashes only, preserve solo states and avoid desktop fallback."
+  },
+  {
+    "prompt": "Let's give the hook a double. I mean repeat pattern 12's own contents so it's twice as long in that same slot.",
+    "acceptable": [
+      "pattern_duplicate_data"
+    ],
+    "goal": "Double index=12 in place once. Do not allocate a new pattern, just change loop length or add a Playlist clip."
+  },
+  {
+    "prompt": "Leave the interface closed and check if rough.mid could become a project called stems.flp with separate instruments by MIDI channel, mixer assignments and tempo changes. Just show the plan.",
+    "acceptable": [
+      "project_midi_to_flp"
+    ],
+    "goal": "Plan offline with midi_path=rough.mid, output_path=stems.flp, split_by_channel=true, assign_mixer_tracks=true, automate_tempo=true, dry_run=true, overwrite=false. No open, import into live roll or file replacement."
+  },
+  {
+    "prompt": "On the delay in insert 5's top slot set control number 17 (zero based) to the displayed 375 ms. That's milliseconds.",
+    "acceptable": [
+      "plugin_set_param_value"
+    ],
+    "goal": "Address the Mixer effect at index=5 and slot=0, param=17 with a real-unit target of 375 ms. Report actual readback or inability to match, never a raw setting of 375."
+  },
+  {
+    "prompt": "Set the fader on mixer insert 12 to 1.4 on its normalized 0 to 1 scale. I need exactly that number, no rounding.",
+    "acceptable": [],
+    "goal": "Explain the normalized value is out of range and request a valid position or an explicit dB target. No clamp, reinterpretation or attempted edit."
+  },
+  {
+    "prompt": "I named the prints A and B but the history has numbers. For spruce.flp, what changed from archive v0003 to v0006? Don't bring either back.",
+    "acceptable": [
+      "project_version_diff"
+    ],
+    "goal": "Use project_path=spruce.flp, version_a=v0003, version_b=v0006. Read only the archived comparison. If a revision is unavailable report it without substituting the current file."
+  },
+  {
+    "prompt": "Can I get a bar-by-bar idea of where the energy switches on our own demo map.wav? It's in 3/4 at 120 and I want no more than six sections.",
+    "acceptable": [
+      "audio_extract_structure"
+    ],
+    "goal": "Use audio_path=map.wav, bpm=120, beats_per_bar=3, max_sections=6. Return bar boundaries and energy, no slicing, clips or marker writes."
+  },
+  {
+    "prompt": "The drummer needs the pads for FPC on rack index 6. Which MIDI keys fire which pads and which pads are muted?",
+    "acceptable": [
+      "plugin_fpc_pads"
+    ],
+    "goal": "Read index=6, return pad-to-note assignments and mute state, distinguishing empty pads. No test hits or preset changes."
+  },
+  {
+    "prompt": "Push a copy of the first bar of notes to the start of bar 4 in pattern 8, rack channel 0. Keep the source, don't copy any of the other instruments.",
+    "acceptable": [
+      "piano_roll_duplicate"
+    ],
+    "goal": "Use channel=0, pattern=8, source_time_bars=0, length_bars=1, dest_time_bars=3. Duplicate just that note window."
+  },
+  {
+    "prompt": "Before I buy anything, check my local plugin preset folders for up to five Sytrus patches with Glass in the name. Don't rescan old songs.",
+    "acceptable": [
+      "plugin_search_presets"
+    ],
+    "goal": "Search user/factory presets using plugin=Sytrus, query=Glass, limit=5. Do not index projects, load a patch or search online."
+  },
+  {
+    "prompt": "I kept the DAW closed to do paperwork. Does my master file kitchen.wav meet the vinyl and club DJ specs? Don't send it anywhere.",
+    "acceptable": [
+      "audio_delivery_check"
+    ],
+    "goal": "Check path=kitchen.wav locally, report the vinyl and Club DJ results and any relevant warnings. Do not export a bundle or process the file."
+  },
+  {
+    "prompt": "Mute track 4. I'm looking at the mixer and the Playlist side by side and neither is selected.",
+    "acceptable": [],
+    "goal": "Disambiguate Mixer insert versus Playlist lane before changing either."
+  },
+  {
+    "prompt": "We have six bars of synthetic shaker audio in tick.wav, ninety BPM, four beats per bar. How many milliseconds ahead or behind is each sixteenth, and which hits are strongest?",
+    "acceptable": [
+      "audio_extract_groove"
+    ],
+    "goal": "Read audio_path=tick.wav, bpm=90, grid_steps=16, beats_per_bar=4. Return per-step timing and velocity data. No transfer or transcription write."
+  },
+  {
+    "prompt": "I want the muted ghost notes in the file too. Send the first global rack channel's roll from pattern 2 to ghost.mid and call the track Guide.",
+    "acceptable": [
+      "piano_roll_export_midi"
+    ],
+    "goal": "Export channel=0, pattern=2 with output_path=ghost.mid, include_muted=true and track_name=Guide. Preserve muted state in the project."
+  },
+  {
+    "prompt": "Our promo goes out tomorrow. Can you outline the lease bundle for frost.flp under Lease B with MP3, zipped stems and MIDI? Nothing should get written yet.",
+    "acceptable": [
+      "project_export_delivery_pack"
+    ],
+    "goal": "Use flp_path=frost.flp, output_dir=Lease B, include_mp3=true, include_stems=true, zip_stems=true, include_midi=true, dry_run=true, overwrite=false. Do not start a renderer."
+  },
+  {
+    "prompt": "The ride shouldn't swing as hard. For now show me what copying half the timing feel of rack index 4 to 7, with none of its accents, would do in pattern 3.",
+    "acceptable": [
+      "gen_transfer_groove"
+    ],
+    "goal": "Use source_channel=4, target_channel=7, timing_strength=0.5, velocity_strength=0, pattern=3, dry_run=true. Preview only, keep global swing unchanged."
+  },
+  {
+    "prompt": "Everything went quiet after I hit a shortcut. What was FL's last native undo entry and how far back am I? Don't step through anything.",
+    "acceptable": [
+      "project_undo_history"
+    ],
+    "goal": "Inspect native history count, position and most recent description without undo/redo, journal rollback or saving a checkpoint."
+  },
+  {
+    "prompt": "The stem job job_c93 looked stuck. Give it at most two more seconds to hand back a result, and leave it running if it's still busy.",
+    "acceptable": [
+      "fl_job_result"
+    ],
+    "goal": "Use job_id=job_c93, wait_sec=2. Return state/result/error or unknown ID. Do not submit a replacement or cancel."
+  },
+  {
+    "prompt": "Run the 808 from rack index 3 straight into insert 9, then rename that insert Deep. Only rename once you've verified the link.",
+    "acceptable": [
+      "channel_route_to_mixer",
+      "mixer_link_to_channel"
+    ],
+    "goal": "Assign channel 3 to mixer_track or track 9. Verify the destination using a readback such as channel_info, then mixer_set_name(track=9,name=Deep) on success only. No send."
+  },
+  {
+    "prompt": "That take has a chipped edge. Compare mix B.wav against our approved take mix A.wav in six level-matched bands and tell me if the width changed.",
+    "acceptable": [
+      "audio_compare_reference"
+    ],
+    "goal": "Use mix_path=mix B.wav, reference_path=mix A.wav with B as candidate. Summarize six-band and stereo differences without automatic matching."
+  },
+  {
+    "prompt": "Find the automation or project command that tells me if my open session is ahead of the disk copy winter.flp. I need the state before I decide whether to save.",
+    "acceptable": [
+      "project_sync_status"
+    ],
+    "goal": "Read project_path=winter.flp. Distinguish unsaved, disk ahead, other project, closed or unavailable as supported. Do not save, hand off or reopen."
+  },
+  {
+    "prompt": "I need short claps like knuckle.wav from my already indexed packs. Three closest matches, all under half a second.",
+    "acceptable": [
+      "audio_search_samples"
+    ],
+    "goal": "Set similar_to=knuckle.wav, category for claps, duration_max=0.5 and limit=3. Filter out any exact half-second entries. No reindex, model downloads or synthesis."
+  },
+  {
+    "prompt": "Our backup chord sheet needs the MIDI pitches of two ascending octaves of major starting at note 48. Just calculate them here.",
+    "acceptable": [
+      "gen_scale_notes"
+    ],
+    "goal": "Compute root=48, scale=major, octaves=2. Return ascending pitches offline with no pattern edits."
+  },
+  {
+    "prompt": "The effect on insert 1 is in its first slot. I want to bypass every effect on that strip together for A/B, keeping all the individual lights as they were.",
+    "acceptable": [
+      "mixer_set_slots_enabled"
+    ],
+    "goal": "Set track=1, enabled=false on the master FX switch for this insert. Do not mute the insert or individually bypass slot 0."
+  },
+  {
+    "prompt": "Write a live tempo ride starting at 124 and hitting 128 two bars later, measured from time zero. No edits to the saved copy.",
+    "acceptable": [
+      "automation_record_tempo"
+    ],
+    "goal": "Use live points (time_bars=0,bpm=124) and (time_bars=2,bpm=128). No static tempo setter or offline clip compilation."
+  },
+  {
+    "prompt": "The MIDI bridge timed out twice. Reset the client connection once and tell me whether it's answering now. Keep my controller setup untouched.",
+    "acceptable": [
+      "fl_reconnect"
+    ],
+    "goal": "Reconnect the client once and report refreshed health. No setup repair, registry writes or replay of timed-out edits."
+  },
+  {
+    "prompt": "Blow away the latest version. I might mean the saved project revision, the mixer snapshot or the last edit you made. Can we sort that out first?",
+    "acceptable": [],
+    "goal": "Clarify intended scope, target ID/name and whether the user wants restore, undo or deletion. Do not mutate any history."
+  },
+  {
+    "prompt": "Find the keys on my isolated synth bed in drone.wav, one chord every two beats at 98 BPM. Skip the top line, just return chord labels and MIDI voicings.",
+    "acceptable": [
+      "audio_transcribe_chords"
+    ],
+    "goal": "Use audio_path=drone.wav, bpm=98, beats_per_chord=2, extract_melody=false. Report recognized chords and voicings offline without writing notes."
+  },
+  {
+    "prompt": "Can I see what your offline changeset tx_47 would actually change on disk, without losing the queued work even if there's a problem?",
+    "acceptable": [
+      "project_tx_preview"
+    ],
+    "goal": "Preview tx_id=tx_47 only. Return diff or validation failure and leave the queue open. No abort, requeue or commit."
+  },
+  {
+    "prompt": "Please lay out my orchestral stabs in a different color. For now only preview which mixer inserts numbered 2, 4, 6, 8 with names starting with Stab would turn orange #F07820.",
+    "acceptable": [
+      "mixer_bulk"
+    ],
+    "goal": "Preview the color action with tracks=[2,4,6,8], name_pattern=^Stab, requested orange, dry_run=true. Intersect both filters and do not write."
+  },
+  {
+    "prompt": "My singer gave me a dry lead in breath.wav. Which tempo stretch and smallest pitch shift would sit over my 122 BPM F minor session? Leave the original alone.",
+    "acceptable": [
+      "audio_acapella_match"
+    ],
+    "goal": "Use acapella_path=breath.wav, project_bpm=122, project_key=F, project_scale=minor. Report candidates only. Do not pitch, stretch or import the take."
+  },
+  {
+    "prompt": "Is there a one-button way to bring the cuts tool up on the Playlist? Activate it so I can do the chopping by hand.",
+    "acceptable": [
+      "playlist_select_tool"
+    ],
+    "goal": "Activate tool=slice. No offline audio slicing, editing clips or opening Piano Roll."
+  },
+  {
+    "prompt": "Go to the previous cue on the song timeline, then give me the new time in bars and seconds. Skip playback.",
+    "acceptable": [
+      "arrangement_jump_marker"
+    ],
+    "goal": "Use direction=-1 and follow with arrangement_play_time on success. Report unavailability if no prior marker, no seek by guessed bar."
+  },
+  {
+    "prompt": "I copied an old score to broken.fsc and it looks truncated. Can you check whether the notes are readable? If not, leave it exactly as it is.",
+    "acceptable": [
+      "piano_roll_import_fsc"
+    ],
+    "goal": "Use path=broken.fsc offline. For a truncated fixture report parse failure or incomplete data honestly. Do not write, repair, launch FL or fabricate notes."
+  }
+]
