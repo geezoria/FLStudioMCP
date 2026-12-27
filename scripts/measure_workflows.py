@@ -18,7 +18,7 @@ from unittest.mock import patch
 import zipfile
 
 BASE = "b5b31c7a7e622130e8ed2efbbec019845a03f7f9"
-CASES = ("agent", "jam", "release", "analysis", "preview", "startup", "live")
+CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live")
 # Ambiguous operations with an explicit target, plus requests where a generic list
 # or color rule would get in the way. Each line is a separate producer request.
 TUNE = """
@@ -86,7 +86,7 @@ mixer_count What's the total number of mixer tracks in this project?
 CONTROL = """
 playlist_list_markers list all markers on the playlist
 channel_route_to_mixer route my kick channel to mixer insert 2
-mixer_set_volume_db lower mixer track 3 by 2 dB
+mixer_set_volume_db set mixer track 3 to -2 dB
 mixer_fx_slots list all effects on mixer insert 6
 channel_get_step_sequence show me the steps of the kick channel
 mixer_load_effect load Fruity Limiter on the mixer
@@ -96,6 +96,13 @@ plugin_search_presets find presets for Sytrus
 project_snapshot get a project snapshot
 piano_roll_add_notes add notes to the piano roll
 audio_delivery_check is my master ready for streaming delivery
+"""
+REVIEW = """
+mixer_bulk unmute all mixer inserts
+mixer_bulk set color for mixer tracks by name
+mix_checkpoint_list list all mixer checkpoints
+mixer_list_chains list all mixer chains
+plugin_show_editor show the plugin UI on mixer track 5
 """
 
 
@@ -169,7 +176,7 @@ async def agent(held):
             assert info == expected
             metrics.update(ping_B=size(ping), full_B=size(full))
         picked = {}
-        groups = [("domain", HOLDOUT if held else TUNE), ("control", CONTROL)]
+        groups = [("domain", HOLDOUT if held else TUNE), ("control", CONTROL), ("review", REVIEW)]
         if held:
             groups.append(("blind", BLIND))
         for label, tasks in groups:
@@ -210,16 +217,39 @@ def audio_file(folder, held):
     return path
 
 
+def fresh_take(folder):
+    """Unseen 20 s mono register sweep with breath gaps and changing harmonics."""
+    import numpy as np
+    import soundfile as sf
+
+    sr = 32000
+    t = np.arange(20 * sr) / sr
+    hz = 275 + 110 * np.sin(1.71 * t) + 4 * np.sin(31 * t)
+    phase = (2 * np.pi / sr) * np.cumsum(hz)
+    gate = np.clip(25 * np.sin(3.2 * t), 0, 1)
+    signal = gate * (0.32 * np.sin(phase) + 0.18 * np.sin(2 * phase) * np.cos(4 * t))
+    signal += np.random.default_rng(4339).normal(0, 0.003, len(t))
+    path = folder / "sweep.wav"
+    sf.write(path, signal, sr)
+    return path
+
+
 def audio_case(case, held, folder):
     from fl_studio_mcp.dnb import jam
 
-    path = audio_file(folder, held)
-    bars = 12 if held else 8
+    path = fresh_take(folder) if case == "jam-fresh" else audio_file(folder, held)
+    bars = 10 if case == "jam-fresh" else (12 if held else 8)
     spec = {"title": "Bench", "bpm": 120, "sections": [{"name": "Cue", "bars": bars}]}
-    if case == "jam":
+    if case in {"jam", "jam-fresh", "jam-path"}:
         from fl_studio_mcp.dnb import jam_server
 
         jam_server._get_ready()
+        if case == "jam-path":
+            # Reproduce the intermediate vectorization without blocking FFTs.
+            from fl_studio_mcp.dnb import listen
+
+            if hasattr(listen, "_YIN_BLOCK"):
+                listen._YIN_BLOCK = sys.maxsize
         session = jam.Jam.begin(spec, folder)
         kind = "bass" if held else "melody"
         query = f"/api/take?track=Bench&kind={kind}&bpm=120&at_s=0&bars={bars}"
@@ -398,6 +428,8 @@ def run(case, held, source, folder):
         PYTHONHASHSEED="0",
         FLMCP_BENCH_ROOT=str(folder.resolve()),
         FLMCP_STATE_DIR=str(folder / "state"),
+        FLMCP_JOURNAL_PATH="",
+        FLMCP_JOURNAL_PERSIST="0",
         FL_MCP_LOG_LEVEL="WARNING",
         FLMCP_TOOLSETS="compact",
         FLMCP_DISABLE_TOOLS="",
