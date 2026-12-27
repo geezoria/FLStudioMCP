@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Changed
 
+- DnB mastering reduces true peaks across channels and oversampling phases in place, keeping the same filter and ceiling.
 - The Jam transcribes pitched takes with bounded FFT scratch space and vectorized pitch transitions. The saved take format and pitch selection rules are unchanged.
 - Tool search uses the requested Playlist, Mixer or Channel Rack when ranking similar actions such as muting, renaming or listing tracks.
 - EQ 2 master fitting reads both stock effects in a single batch after finding their slots. Partial pages still use targeted reads, and writes and verification stay separate.
