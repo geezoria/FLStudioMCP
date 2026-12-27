@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import path_guard, paths
+from .plugin_reads import checked_batch, inventories, validate_param
 
 # ---------------------------------------------------------------------------
 # Canonical 24-control synth/FX ontology + prioritized matching rules
@@ -400,40 +401,45 @@ def _save_cache(data: dict[str, Any]) -> None:
     _atomic_write_json(_cache_path(), data)
 
 
+def _inventory(client, loc, limit=1024):
+    name, total, rows = next(inventories(client, [loc], limit=limit))
+    return name.strip(), total, [
+        {"idx": p["idx"], "name": p["name"].strip(), "value": float(p["value"]),
+         "value_string": str(p.get("value_string") or "")}
+        for p in rows if p["name"].strip()
+    ]
+
+
 def fetch_all_params(client: Any, *, index: int, slot: int, location: str, max_params: int = 1024) -> tuple[str, list[dict[str, Any]]]:
     """Read plugin name and paginate up to `max_params` automatable parameters from FL Studio."""
-    name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-    plugin_name = str(name_resp.get("name") or "").strip()
-    if not plugin_name:
-        raise ValueError(f"No plugin loaded at {location} index={index}, slot={slot}")
+    name, _, rows = _inventory(client, dict(index=index, slot=slot, location=location), max_params)
+    return name, rows
 
-    count_resp = client.call("plugins.paramCount", index=index, slot=slot, location=location)
-    total = min(int(count_resp.get("count") or 0), max_params)
-    all_params: list[dict[str, Any]] = []
-    offset = 0
-    page = 128
-    while offset < total:
-        resp = client.call("plugins.params", index=index, slot=slot, location=location, limit=page, offset=offset)
-        items = resp.get("params") or []
-        if not items:
-            break
-        for it in items:
-            raw_idx = it.get("idx", it.get("index"))
-            if raw_idx is None:
-                continue
-            pname = str(it.get("name") or "").strip()
-            if not pname:
-                continue
-            all_params.append({
-                "idx": int(raw_idx),
-                "name": pname,
-                "value": float(it.get("value", 0.0)),
-                "value_string": str(it.get("value_string") or ""),
-            })
-        offset += len(items)
-        if len(items) < page:
-            break
-    return plugin_name, all_params
+
+def _control_map(loc, name, total, rows, cached=None):
+    mapped = cached if cached is not None else classify_parameters(rows)
+    if cached is None and rows:
+        key = f"{_ONTOLOGY_VERSION}::{name}::{total}"
+        cache = _load_cache()
+        entry = {"plugin": name, "param_count": total, "controls": mapped}
+        if cache.get(key) != entry:
+            cache.pop(key, None)
+            cache[key] = entry
+            _save_cache(dict(list(cache.items())[-128:]))
+    values = {row["idx"]: row for row in rows}
+    enriched = {}
+    for canonical, info in mapped.items():
+        live = values[info["idx"]]
+        enriched[canonical] = {
+            **info,
+            "value": round(float(live["value"]), 4),
+            "value_string": str(live.get("value_string") or ""),
+        }
+    return {
+        "ok": True, "plugin": name, **loc, "param_count": total,
+        "from_cache": cached is not None, "mapped_count": len(enriched),
+        "controls": enriched, "available_intents": sorted(SOUND_INTENTS),
+    }
 
 
 def map_plugin_controls(
@@ -444,66 +450,34 @@ def map_plugin_controls(
     location: str = "channel",
     refresh: bool = False,
 ) -> dict[str, Any]:
-    """Map and cache canonical sound-design controls for a loaded plugin, enriched with live values."""
-    name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-    plugin_name = str(name_resp.get("name") or "").strip()
-    if not plugin_name:
-        raise ValueError(f"No plugin loaded at {location} index={index}, slot={slot}")
-    count_resp = client.call("plugins.paramCount", index=index, slot=slot, location=location)
-    total = int(count_resp.get("count") or 0)
-    cache_key = f"{_ONTOLOGY_VERSION}::{plugin_name}::{total}"
-
-    cache = _load_cache()
-    cached = None if refresh else cache.get(cache_key)
-    live_by_idx: dict[int, dict[str, Any]] = {}
-
-    if cached is None:
-        _, inventory = fetch_all_params(client, index=index, slot=slot, location=location)
-        mapped = classify_parameters(inventory)
-        # Only cache non-empty scans so transient bridge failures never poison the cache.
-        if inventory:
-            cache[cache_key] = {"plugin": plugin_name, "param_count": total, "controls": mapped}
-            _save_cache(cache)
-        live_by_idx = {p["idx"]: p for p in inventory}
-        from_cache = False
-    else:
-        mapped = dict(cached.get("controls") or {})
-        from_cache = True
-        # Read live values for mapped controls in one batch!
+    """Reuse classification only after checking every mapped index against the live plugin."""
+    loc = dict(index=index, slot=slot, location=location)
+    cache = {} if refresh else _load_cache()
+    if cache:
+        identity, count = checked_batch(client, [("plugins.name", loc), ("plugins.paramCount", loc)])
+        name = str(identity.get("name") or "").strip()
+        total = count.get("count")
+        entry = cache.get(f"{_ONTOLOGY_VERSION}::{name}::{total}") or {}
+        mapped = entry.get("controls")
         if mapped:
-            batch = [
-                ("plugins.getParam", {"index": index, "param": info["idx"], "slot": slot, "location": location})
-                for info in mapped.values()
-            ]
-            for info, res in zip(mapped.values(), client.call_batch(batch)):
-                inner = res.get("result") if isinstance(res, dict) else None
-                if res.get("ok") and isinstance(inner, dict) and inner.get("ok") is not False:
-                    live_by_idx[info["idx"]] = {
-                        "value": float(inner.get("value", 0.0)),
-                        "value_string": str(inner.get("value_string") or ""),
-                    }
-
-    enriched: dict[str, dict[str, Any]] = {}
-    for canonical, info in mapped.items():
-        live = live_by_idx.get(info["idx"], {})
-        enriched[canonical] = {
-            **info,
-            "value": round(float(live.get("value", 0.0)), 4),
-            "value_string": live.get("value_string", ""),
-        }
-
-    return {
-        "ok": True,
-        "plugin": plugin_name,
-        "location": location,
-        "index": index,
-        "slot": slot,
-        "param_count": total,
-        "from_cache": from_cache,
-        "mapped_count": len(enriched),
-        "controls": enriched,
-        "available_intents": sorted(SOUND_INTENTS),
-    }
+            # One-element pages include the live parameter label. getParam only
+            # returns a value, which is unsafe after a VST changes its layout.
+            actions = [("plugins.name", loc)]
+            actions.extend(("plugins.params", dict(loc, offset=p["idx"], limit=1)) for p in mapped.values())
+            identity, *pages = checked_batch(client, actions)
+            if identity.get("name", "").strip() == name:
+                rows = []
+                for info, page in zip(mapped.values(), pages, strict=True):
+                    if page.get("total") != total or len(page.get("params", [])) != 1:
+                        raise ValueError("Incomplete or changed plugin parameter list")
+                    item = page["params"][0]
+                    validate_param(item, info["idx"])
+                    if item["name"].strip() != info["name"]:
+                        break
+                    rows.append(item)
+                else:
+                    return _control_map(loc, name, total, rows, mapped)
+    return _control_map(loc, *_inventory(client, loc))
 
 
 def plan_shape_sound(
@@ -634,12 +608,14 @@ def save_patch_snapshot(
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe, path = _resolve_confined_patch_path(name, mode="write")
-    mapped = map_plugin_controls(client, index=index, slot=slot, location=location)
     if mapped_only:
+        mapped = map_plugin_controls(client, index=index, slot=slot, location=location)
         params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
         plugin_name = mapped["plugin"]
     else:
-        plugin_name, inventory = fetch_all_params(client, index=index, slot=slot, location=location)
+        loc = dict(index=index, slot=slot, location=location)
+        plugin_name, total, inventory = _inventory(client, loc)
+        mapped = _control_map(loc, plugin_name, total, inventory)
         params = {str(p["idx"]): round(float(p["value"]), 5) for p in inventory}
 
     if extra_params:

@@ -51,10 +51,10 @@ class FakeSynthClient:
         if action == "plugins.paramCount":
             return {"count": len(self.params)}
         if action == "plugins.params":
-            self.param_scans += 1
+            self.param_scans += int(p.get("limit", 128) > 1)
             off = p.get("offset", 0)
             lim = p.get("limit", 128)
-            return {"params": self.params[off : off + lim]}
+            return {"total": len(self.params), "params": self.params[off : off + lim]}
         if action == "plugins.getParam":
             row = self.params[p["param"]]
             return {"value": row["value"], "value_string": row["value_string"]}
@@ -63,7 +63,9 @@ class FakeSynthClient:
     def call_batch(self, actions):
         out = []
         for act, p in actions:
-            if act == "plugins.getParam":
+            if act in ("plugins.params", "plugins.name", "plugins.paramCount"):
+                out.append({"ok": True, "result": self.call(act, **p)})
+            elif act == "plugins.getParam":
                 row = self.params[p["param"]]
                 out.append({"ok": True, "result": {"value": row["value"], "value_string": row["value_string"]}})
             elif act == "plugins.setParam":
@@ -208,14 +210,7 @@ def test_patch_morph_restore_rejects_empty_slot(tmp_path, monkeypatch):
             return {"ok": True}
 
     # Save a valid snapshot first, then verify restore fails when live slot is empty.
-    snap_client = type("SnapClient", (), {
-        "call": lambda self, action, **p: (
-            {"ok": True, "name": "Serum"} if action == "plugins.name"
-            else {"ok": True, "count": 1} if action == "plugins.paramCount"
-            else {"ok": True, "name": "Cutoff", "value": 0.5, "value_str": "50%"} if action == "plugins.paramInfo"
-            else {"ok": True}
-        ),
-    })()
+    snap_client = FakeSynthClient()
     sound_design.save_patch_snapshot(snap_client, "serum_init", index=0)
     monkeypatch.setattr(plugins_mod, "get_client", lambda: EmptySlotClient())
 
@@ -229,3 +224,28 @@ def test_patch_morph_restore_rejects_empty_slot(tmp_path, monkeypatch):
             assert "no plugin" in str(res.content).lower()
 
     run(exercise)
+
+
+def test_same_name_and_count_cannot_move_a_cutoff_plan_to_master_volume(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    client = FakeSynthClient()
+    before = sound_design.map_plugin_controls(client, index=2)
+    assert before["controls"]["filter_cutoff"]["idx"] == 7
+    client.params[7]["name"], client.params[0]["name"] = client.params[0]["name"], client.params[7]["name"]
+    after = sound_design.map_plugin_controls(client, index=2)
+    assert not after["from_cache"]
+    assert after["controls"]["filter_cutoff"]["idx"] == 0
+    assert after["controls"]["filter_cutoff"]["value"] == .75
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_bad_value_never_publishes_zero_in_a_patch(tmp_path, monkeypatch, warm):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    if warm:
+        sound_design.map_plugin_controls(client, index=2)
+    client.params[7]["value"] = float("nan")
+    with pytest.raises(ValueError, match="parameter 7"):
+        sound_design.save_patch_snapshot(client, "Lead", index=2, mapped_only=warm)
+    assert not (tmp_path / "patches" / "Lead.json").exists()

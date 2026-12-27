@@ -249,7 +249,7 @@ def test_failed_plugin_read_does_not_publish_checkpoint(mixer, broken):
         return rows
 
     mixer.call_batch = corrupt
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError if broken == "error" else ValueError):
         ms.save("incomplete")
     assert not ms._path("incomplete").exists()
     assert not mixer.writes

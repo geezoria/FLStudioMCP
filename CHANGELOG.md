@@ -7,6 +7,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Patch snapshots read values and control labels together. Cached mappings check live labels before use and incomplete reads fail instead of substituting zero.
+
 - Compact named targets wake idle FL sessions and include inserts whose names start with "Insert ". Two names in one call share a single lookup.
 
 - FLP commits refuse edits another client added during confirmation. A rollback to `head` uses the version shown in the confirmation.

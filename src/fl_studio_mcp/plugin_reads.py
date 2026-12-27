@@ -11,8 +11,10 @@ def checked_batch(client, actions):
     results = []
     for (action, _), row in zip(actions, rows):
         result = row.get("result") or {}
-        if not row.get("ok") or result.get("ok") is False:
-            raise ValueError(f"{action} failed: {row.get('error') or result.get('error')}")
+        if not row.get("ok"):
+            raise RuntimeError(f"{action} failed: {row.get('error')}")
+        if result.get("ok") is False:
+            raise ValueError(f"{action} failed: {result.get('error')}")
         results.append(result)
     return results
 

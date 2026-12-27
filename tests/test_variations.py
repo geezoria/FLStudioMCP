@@ -63,7 +63,7 @@ class FakePlugin:
             return {"count": len(PARAM_NAMES)}
         if method == "plugins.params":
             off, lim = p["offset"], p["limit"]
-            return {"params": [{"idx": i, "name": PARAM_NAMES[i], "value": self.values[i]}
+            return {"total": len(PARAM_NAMES), "params": [{"idx": i, "name": PARAM_NAMES[i], "value": self.values[i]}
                                for i in range(off, min(len(PARAM_NAMES), off + lim))]}
         if method == "plugins.getParam":
             return {"value": self.values[p["param"]]}
