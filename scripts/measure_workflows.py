@@ -110,6 +110,11 @@ plugin_fpc_pads count FPC pads on channel 2
 mixer_list_intents list mixer plugin intents
 mixer_gain_stage show mixer gain staging for all tracks
 """
+COMPOUND = """
+channel_load_instrument Load Sytrus as a new channel and rename it Lead
+mixer_bulk unmute mixer insert 1 and insert 2
+mixer_organize set mixer colors based on role
+"""
 
 
 def digest(data):
@@ -184,7 +189,7 @@ async def agent(held):
         picked = {}
         groups = [
             ("domain", HOLDOUT if held else TUNE), ("control", CONTROL),
-            ("review", REVIEW), ("recheck", RECHECK),
+            ("review", REVIEW), ("recheck", RECHECK), ("compound", COMPOUND),
         ]
         if held:
             groups.append(("blind", BLIND))

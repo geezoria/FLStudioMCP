@@ -95,6 +95,7 @@ not sampling uncertainty across users.
 | Mixed controls | 5/12 | 8/12 | +25.0 pp |
 | Additional review regressions | 5/5 | 5/5 | 0 pp |
 | Second review, specialized queries | 4/4 | 4/4 | 0 pp |
+| Third review, compound edits | 3/3 | 3/3 | 0 pp |
 
 Review caught two errors in the first evaluation. The fader setter expects
 an absolute target, so the control now asks for −2 dB instead of a relative
@@ -105,7 +106,11 @@ reported separately from the original 12. A second review found four more
 regressions involving the plugin GUI, FPC pads, plugin intents and gain staging.
 Generic lists and counts now yield to normal search when the request names
 another object. Run `python scripts/measure_workflows.py agent --held --pairs 3 --base a7c20c7`
-to reproduce the repair (0/4 → 4/4). Both review sets are regression controls.
+to reproduce the repair (0/4 → 4/4). A third review caught three more cases
+where a single setter displaced instrument loading, bulk edits or organizing
+tracks by role. The edit boost now requires a single target and operation.
+Run `python scripts/measure_workflows.py agent --held --pairs 3 --base 2e09123`
+to reproduce that repair (0/3 → 3/3). All three review sets are regression controls.
 The driver also clears any inherited journal path and disables journal persistence
 in worker processes.
 
@@ -114,7 +119,7 @@ written with the initial harness. A separate agent supplied the third without
 seeing the search code, benchmark or proposed ranking rule. It includes more
 implicit verbs. I kept its misses rather than adding rules for those examples.
 There is no new catalog entry or schema cost for ranking. Peak memory in the
-held-out comparison after review was 92.4 → 90.8 MiB. This rule only gives an intent
+held-out comparison after review was 92.1 → 90.8 MiB. This rule only gives an intent
 boost when the collection is explicit. Slang, filters and complex requests may
 still need another search. It does not execute the top result.
 
@@ -184,7 +189,7 @@ one of four passes here. I stopped before changing the filtering or validation.
 The individual comparisons used `--base b5b31c7 --head 960fc7d` for live reads,
 `--base b5b31c7 --head 015488f` for the first ping, search and `jam-fresh` checks, `--base 779b0e6 --head a8216ce` for Jam and
 `--base a8216ce --head 696e997` for mastering. Search runs entirely
-outside the Jam path. Ping and search were rerun against `b5b31c7` after the second review.
+outside the Jam path. Ping and search were rerun against `b5b31c7` after each review.
 The default commands compare the entire PR to main. Run the current driver for all comparisons.
 Repeated under varying system load without changing other processes.
 

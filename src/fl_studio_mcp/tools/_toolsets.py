@@ -1379,6 +1379,12 @@ _LIST_VERBS = frozenset({"list", "show", "display", "enumerate"})
 _READ_FILLER = _STOPWORDS | _LIST_VERBS | {
     "count", "many", "each", "every", "total", "altogether", "there", "have", "number", "project",
 }
+_ITEM_WORDS = {"mixer": {"insert", "track"}, "playlist": {"lane", "track"}, "channel": {"channel"}}
+_COMPOUND_EDIT_TERMS = {
+    "and", "or", "then", "also", "plus", "through", "except", "all", "both", "every", "each",
+    "multiple", "by", "per", "based", "bulk", "matching", "role", "group", "range", "auto",
+    "add", "new", "create", "load", "open", "organize", "apply",
+}
 
 
 def _collection_read(tokens: list[str], subject: str, counting: bool) -> str | None:
@@ -1414,23 +1420,34 @@ def _collection_intent(tokens: list[str]) -> str | None:
     subjects = words.intersection(_COLLECTION_OPS)
     listing = bool(words & _LIST_VERBS)
     counting = "count" in words or {"how", "many"} <= words
-    if subjects == {"channel", "mixer"} and "route" in tokens and "to" in words and not (listing or counting):
+    if len(subjects) == 1 and (listing or counting):
+        return _collection_read(tokens, subjects.pop(), counting)
+
+    # A single-item setter cannot create an instrument, edit a group or perform
+    # a second action. Keep the original ranking for compound requests.
+    if not subjects or listing or counting or _COMPOUND_EDIT_TERMS.intersection(tokens):
+        return None
+    actions = words & {"route", "mute", "unmute", "solo", "unsolo", "rename", "name", "color"}
+    if len(actions) != 1:
+        return None
+    if subjects == {"channel", "mixer"} and "route" in tokens and "to" in words:
         destination = tokens.index("to")
-        if "channel" in tokens[:destination] and "mixer" in tokens[destination + 1:]:
+        source, target = tokens[:destination], tokens[destination + 1:]
+        if (source.count("channel") == 1 and target.count("mixer") == 1
+                and sum(t.isdigit() for t in source) <= 1 and sum(t.isdigit() for t in target) <= 1):
             return "channel_route_to_mixer"
     if len(subjects) != 1:
         return None
     subject = subjects.pop()
-    if listing or counting:
-        return _collection_read(tokens, subject, counting)
+    if sum(t in _ITEM_WORDS[subject] for t in tokens) != 1 or sum(t.isdigit() for t in tokens) > 1:
+        return None
     if words & {"param", "parameter", "preset", "editor", "ui", "window", "automate", "clip", "pattern",
                 "note", "marker", "send", "route", "routing", "level", "volume", "meter",
                 "pan", "peak", "record", "undo", "history", "chain", "checkpoint", "version",
                 "slot", "effect", "fx", "plugin", "step"}:
         return None
     mute, solo, rename, color, *_ = _COLLECTION_OPS[subject]
-    if words & {"get", "which", "what", "is", "are", "find", "check", "status",
-                "all", "every", "each", "by", "bulk", "matching"}:
+    if words & {"get", "which", "what", "is", "are", "find", "check", "status"}:
         return None
     elif set(tokens) & {"tracks", "inserts", "channels", "lanes"}:
         return None
@@ -1438,7 +1455,7 @@ def _collection_intent(tokens: list[str]) -> str | None:
         action = mute
     elif words & {"solo", "unsolo"}:
         action = solo
-    elif "rename" in words or ("name" in words and "color" not in words and words & {"set", "change"}):
+    elif "rename" in words or ("name" in words and words & {"set", "change"}):
         action = rename
     elif "color" in words and words & {"set", "change", "make", "to"}:
         action = color

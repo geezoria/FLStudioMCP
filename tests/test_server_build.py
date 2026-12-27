@@ -383,6 +383,12 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                   "show mixer track loudness for all tracks", "count layers on channel 2",
                   "route mixer insert 1 to a channel", "show channel routes to the mixer",
                   "show step parameters on channel 2", "show velocities of the steps of the lead channel",
+                  "create a channel named lead and route it to mixer 1",
+                  "route the new Sytrus channel to mixer insert 4", "set mixer track color by role",
+                  "route channel 2 to mixer tracks 1, 4", "rename mixer track 1, set color",
+                  "solo mixer track 2 or 3", "mute mixer insert 2, 4", "rename every playlist lane",
+                  "rename mixer track kick and track snare", "set mixer track color based on name",
+                  "add a channel then rename it", "mute mixer insert 1 through 5",
                   "display plugin metadata on mixer insert 2", "list all playlist track groups"):
         assert _collection_intent(_tokenize_raw(query)) is None
 
@@ -404,6 +410,9 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                 ("count FPC pads on channel 2", "plugin_fpc_pads"),
                 ("list mixer plugin intents", "mixer_list_intents"),
                 ("show mixer gain staging for all tracks", "mixer_gain_stage"),
+                ("Load Sytrus as a new channel and rename it Lead", "channel_load_instrument"),
+                ("unmute mixer insert 1 and insert 2", "mixer_bulk"),
+                ("set mixer colors based on role", "mixer_organize"),
             ):
                 result = await client.call_tool("fl_search_tools", {"query": query})
                 first = result.structured_content["tools"][0]
