@@ -259,7 +259,11 @@ def audio_case(case, held, folder):
         start = time.perf_counter()
         critique = musical_critique.critique_audio(path, bpm=120)
         metrics["critique_ms"] = elapsed(start)
-        return metrics, digest([report, plan, critique])
+        # Critique includes the input file in both the report and suggested
+        # calls. Only canonicalize that exact path, which differs per worker.
+        payload = json.dumps([report, plan, critique], sort_keys=True, allow_nan=False)
+        payload = payload.replace(json.dumps(str(path)), json.dumps(path.name))
+        return metrics, hashlib.sha256(payload.encode()).hexdigest()
     from fl_studio_mcp.dnb import compose, preview, spec as song
 
     idea = compose.idea(
