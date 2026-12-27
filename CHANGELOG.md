@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- EQ 2 master fitting reads both stock effects in a single batch after finding their slots. Partial pages still use targeted reads, and writes and verification stay separate.
+
 ### Added
 
 - **Instruments load into the open project on Windows (`channel_load_instrument`, `fl_handoff.py`).** The tool takes an instrument or preset name from FL's Plugin database, or a path to an instrument `.fst`, and adds it to the Channel Rack as a new last channel. It can also name the channel and route it to a mixer track. FL's scripting API has no call for this. Running `FL64.exe <file>` while FL is open passes the file to the running FL, and fLMCP confirms the new channel through the bridge. Checked on FL 26.2.3 with stock plugins and presets. Effect presets are refused, because FL would put them on the selected mixer track.

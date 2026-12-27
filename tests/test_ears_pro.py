@@ -1157,6 +1157,60 @@ class _LiveEQChain(FakeChain):
         raise AssertionError(action)
 
 
+@pytest.mark.parametrize("with_width", [True, False])
+@pytest.mark.parametrize("fault", [None, "short", "failed", "error", "duplicate"])
+def test_eq2_pages_match_targeted_reads_and_fall_back_per_slot(with_width, fault):
+    from fl_studio_mcp.tools.mixer import _read_eq2_limiter_state
+
+    read = ep.read_eq2_limiter_state_live if with_width else _read_eq2_limiter_state
+    chain = _LiveEQChain([_EQ, "Fruity Reeverb 2", _EQ, _LIM])
+    chain.shown.update({(2, 0): "-1.2 dB", (2, 1): "1.5 kHz", (3, 0): "-0.7 dB", (3, 1): "2 dB"})
+    chain.norm_values[2, 2] = 0.4
+    expected = read(chain, 4)
+    chain.calls.clear()
+    batches = []
+
+    def batch(actions):
+        batches.append(actions)
+        rows = []
+        for action, loc in actions:
+            assert action == "plugins.params" and loc["index"] == 4 and loc["location"] == "mixer"
+            slot = loc["slot"]
+            names = chain.PARAMS[chain.slots[slot]]
+            params = [dict(idx=i, name=name, value=chain.norm_values.get((slot, i), 0.5),
+                           value_string=chain.shown.get((slot, i))) for i, name in enumerate(names)]
+            rows.append({"ok": True, "result": {"params": params, "total": len(params)}})
+        page = rows[0]["result"]["params"]
+        if fault == "short":
+            page.pop()
+        elif fault == "failed":
+            rows[0] = {"ok": False, "error": "unavailable"}
+        elif fault == "error":
+            page[1] = {"idx": 1, "error": "unavailable"}
+        elif fault == "duplicate":
+            page[1] = page[0]
+        return rows
+
+    chain.call_batch = batch
+    assert read(chain, 4) == expected
+    assert len(batches) == 1 and [loc["slot"] for _, loc in batches[0]] == [2, 3]
+    assert {p["slot"] for name, p in chain.calls if name.startswith("plugins.")} == (
+        {2} if fault else set()
+    )
+
+
+def test_eq2_batch_transport_failures_are_not_partial_fits():
+    chain = _LiveEQChain([_EQ])
+
+    def batch(actions):
+        raise TimeoutError("bridge unavailable")
+
+    chain.call_batch = batch
+    with pytest.raises(TimeoutError, match="bridge unavailable"):
+        ep.read_eq2_limiter_state_live(chain)
+    assert not chain.names("plugins.findParam")
+
+
 def test_apply_eq2_plan_live_writes_gain_freq_and_calibrated_width_with_clamping():
     chain = _LiveEQChain([_EQ, _LIM])
     plan = {
