@@ -129,6 +129,17 @@ channel_load_instrument insert a Sytrus channel, route it to mixer track 5
 mixer_organize set mixer track colors according to roles
 mixer_organize set mixer insert colors according to roles
 """
+INSTRUCTIONS = """
+mixer_load_effect show me how to add effects to mixer track 3
+mixer_load_effect show how to add an FX to a mixer track
+channel_set_step_sequence show me how to set a 16-step sequence on channel 3
+"""
+CAPABILITIES = """
+fl_ping show server capabilities
+fl_ping list server capability groups
+fl_ping list optional extras
+fl_ping show capture capabilities
+"""
 
 
 def digest(data):
@@ -204,7 +215,7 @@ async def agent(held):
         groups = [
             ("domain", HOLDOUT if held else TUNE), ("control", CONTROL),
             ("review", REVIEW), ("recheck", RECHECK), ("compound", COMPOUND),
-            ("qualified", QUALIFIED),
+            ("qualified", QUALIFIED), ("instructions", INSTRUCTIONS), ("capabilities", CAPABILITIES),
         ]
         if held:
             groups.append(("blind", BLIND))
@@ -216,9 +227,17 @@ async def agent(held):
                 assert not response.is_error
                 first = response.structured_content["tools"][0]
                 picked[query] = first["name"]
-                if first["name"] == target and first.get("router_action") in schemas.get(
-                    first.get("router"), {}
-                ).get("properties", {}).get("action", {}).get("enum", []):
+                if first["name"] != target:
+                    continue
+                # Direct discovery tools have no router. Keep checking the
+                # advertised action enum for every routed operation.
+                if target in schemas:
+                    callable_now = first["flat_enabled"] and first["availability"] in {"direct", "direct_and_router"}
+                else:
+                    callable_now = first.get("router_action") in schemas.get(
+                        first.get("router"), {}
+                    ).get("properties", {}).get("action", {}).get("enum", [])
+                if callable_now:
                     correct.append(target)
             metrics[label] = len(correct)
         return metrics, picked

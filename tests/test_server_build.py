@@ -374,6 +374,20 @@ def test_ping_flags_outdated_bridge_and_introspect_filters(monkeypatch):
     run(exercise)
 
 
+def test_search_finds_direct_health_and_capability_checks():
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            assert "fl_ping" in {t.name for t in (await client.list_tools()).tools}
+            for query in ("show server capabilities", "list server capability groups",
+                          "list optional extras", "show capture capabilities"):
+                result = await client.call_tool("fl_search_tools", {"query": query})
+                first = result.structured_content["tools"][0]
+                assert first["name"] == "fl_ping", (query, first["name"])
+                assert first["flat_enabled"] and first["availability"] in {"direct", "direct_and_router"}
+
+    run(exercise)
+
+
 def test_collection_boost_requires_a_complete_direct_edit():
     from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
 
@@ -394,6 +408,12 @@ def test_collection_boost_requires_a_complete_direct_edit():
 
 def test_search_distinguishes_tracks_channels_and_their_contents():
     from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
+
+    for action in ("add", "put", "change", "set", "make", "use", "run"):
+        for form in ("show me how to {} effects on mixer insert 2", "list channels then {} channels",
+                     "show {} steps on channel 3", "show how to {} the steps of the lead channel"):
+            query = form.format(action)
+            assert _collection_intent(_tokenize_raw(query)) is None, query
 
     for query in ("show mixer track 2", "rename a playlist marker", "is channel 4 muted",
                   "set the note colour on a channel", "show all mixer sends",
@@ -446,6 +466,9 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                 ("insert a Sytrus channel, route it to mixer track 5", "channel_load_instrument"),
                 ("set mixer track colors according to roles", "mixer_organize"),
                 ("set mixer insert colors according to roles", "mixer_organize"),
+                ("show me how to add effects to mixer track 3", "mixer_load_effect"),
+                ("show how to add an FX to a mixer track", "mixer_load_effect"),
+                ("show me how to set a 16-step sequence on channel 3", "channel_set_step_sequence"),
             ):
                 result = await client.call_tool("fl_search_tools", {"query": query})
                 first = result.structured_content["tools"][0]

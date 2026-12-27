@@ -649,19 +649,20 @@ def register(
     @tools.read("Check FL Studio Bridge Health")
     def fl_ping(
         include_notes: Annotated[
-            bool, Field(description="Include cached piano-roll notes. Use false for health checks.")
+            bool, Field(description="Include the last exported piano-roll notes.")
         ] = True,
     ) -> dict[str, Any]:
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
 
-        Start with include_notes=False for health checks. It keeps the cached note
-        count and metadata but omits the potentially large piano_roll.last_state.notes
-        array. The default True includes the last exported notes.
+        Verify FL is running, detect bridge version/SHA mismatches and list capability
+        groups. For health checks, include_notes=False skips piano_roll.last_state.notes
+        and keeps counts and metadata.
 
-        Works offline. Returns midi_bridge, piano_roll, available_capabilities and
-        capabilities (versions, bridge_content_match, extras, capture and Patch Mine).
-        Use fl_project actions bridge_info, reconnect or setup (flat fl_bridge_info,
-        fl_reconnect or fl_setup) for details, a stale MIDI handle or repairs.
+        Read-only, works offline. Returns midi_bridge, piano_roll, available_capabilities
+        and capabilities (server/bridge versions, bridge_content_match, optional extras,
+        capture backends, FL version, Patch Mine status). Use fl_project actions
+        bridge_info, reconnect or setup (flat fl_bridge_info, fl_reconnect or fl_setup)
+        for runtime details, a stale MIDI wake handle or repairs.
         """
         compact = _is_compact_mode()
         content_match = _bridge_content_match()

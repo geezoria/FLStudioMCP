@@ -1376,7 +1376,12 @@ _COLLECTION_OPS = {
     "channel":  ("mute",       "solo",       "set_name",       "set_color",       "count",       "all"),
 }
 _LIST_VERBS = frozenset({"list", "show", "display", "enumerate"})
-_READ_FILLER = _STOPWORDS | _LIST_VERBS | {
+# Search stopwords include verbs such as "add" and "set". They change the
+# meaning of a request like "show me how to add effects" and must survive here.
+_READ_FILLER = _LIST_VERBS | {
+    "a", "an", "the", "my", "our", "this", "that", "me", "i", "we", "you",
+    "can", "could", "would", "please", "give", "do", "does", "is", "are",
+    "in", "on", "of", "for", "from", "all",
     "count", "many", "each", "every", "total", "altogether", "there", "have", "number", "project",
 }
 # Only complete, direct edit requests qualify. Keep the ordinary ranking when
@@ -1396,9 +1401,12 @@ def _collection_read(tokens: list[str], subject: str, counting: bool) -> str | N
     if subject == "channel" and tokens[-1] == "channel" and "of" in tokens:
         # A channel name can qualify the steps, e.g. "steps of the bass channel".
         owner = tokens.index("of")
-        if owner and tokens[owner - 1] in {"steps", "sequence"}:
+        if (owner and tokens[owner - 1] in {"steps", "sequence"}
+                and re.fullmatch(r"(?:the |my )?" + _SHORT_LABEL, " ".join(tokens[owner + 1:-1]))):
             tokens = tokens[:owner]
     objects = {_stem(t) for t in tokens if t not in _READ_FILLER and not t.isdigit()}
+    if "many" in tokens:
+        objects.discard("how")
     objects -= {subject, "rack" if subject == "channel" else "track"}
     if subject == "mixer":
         objects.discard("insert")

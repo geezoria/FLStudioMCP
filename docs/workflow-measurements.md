@@ -73,8 +73,8 @@ Installation paths affect absolute sizes. No token count or model success is inf
 
 | Cached notes | Default B | With `include_notes=False` B | Change | Compact tools/list B |
 |---|---|---|---|---|
-| 128 | 97,405 | 1,849 | −98.10% | 24,948 → 24,870 |
-| 511 (`--held`) | 384,523 | 1,849 | −99.52% | 24,948 → 24,870 |
+| 128 | 97,405 | 1,849 | −98.10% | 24,948 → 24,904 |
+| 511 (`--held`) | 384,523 | 1,849 | −99.52% | 24,948 → 24,904 |
 
 Zero IQR for all sizes. The default still returned the full array on each side.
 The short form keeps diagnostics and metadata, reports the number omitted and
@@ -82,10 +82,11 @@ still reads the local file. Clients must opt in. The prompt and server instructi
 recommend it for health checks. Asking for the actual score still costs the full
 response. The remaining bytes mostly carry diagnostics and duplicated MCP data.
 
-For discovery the first search result must name the expected flat tool and its
-action must be in the advertised router enum. The control queries test for
-collateral losses. No external model was used. Repetition checks determinism,
-not sampling uncertainty across users.
+The first search result must name the expected flat tool. For routed tools its
+action must be in the advertised router enum. The four new direct discovery
+controls require the tool in `tools/list` and enabled for direct calls in the
+result. No external model was used. Repetition checks determinism. It does
+not estimate sampling uncertainty across users.
 
 | Requests | Before | After | Absolute change |
 |---|---|---|---|
@@ -97,6 +98,8 @@ not sampling uncertainty across users.
 | Second review, specialized queries | 4/4 | 4/4 | 0 pp |
 | Third review, compound edits | 3/3 | 3/3 | 0 pp |
 | Fourth review, qualified requests | 12/12 | 12/12 | 0 pp |
+| Fifth review, instructions | 3/3 | 3/3 | 0 pp |
+| Fifth review, server capabilities | 4/4 | 4/4 | 0 pp |
 
 Review caught two errors in the first evaluation. The fader setter expects
 an absolute target, so the control now asks for −2 dB instead of a relative
@@ -120,7 +123,15 @@ search. Run `python scripts/measure_workflows.py agent --held --pairs 3 --base 1
 to check all 12 cases (0/12 → 12/12). The narrower rule also lost one previous
 gain on the independent set, a request to solo a lane identified by a descriptive
 name. The score fell from 9/18 to 8/18, still five more correct than main.
-All four review sets are regression controls and do not count as new gains.
+
+A fifth review found that generic search stopwords hid edit verbs in instructions
+such as “show me how to add effects”. Read recognition now ignores only a small
+set of filler words. The shorter ping description had also lost terms used to
+find the server's capabilities. Restoring those terms costs 34 bytes compared
+with the intermediate catalog. Run
+`python scripts/measure_workflows.py agent --held --pairs 3 --base 73edf05`
+for both repairs (0/3 → 3/3 and 0/4 → 4/4).
+All 31 review cases are regression controls and do not count as new gains.
 The driver also clears any inherited journal path and disables journal persistence
 in worker processes.
 
@@ -129,7 +140,7 @@ written with the initial harness. A separate agent supplied the third without
 seeing the search code, benchmark or proposed ranking rule. It includes more
 implicit verbs. Its misses remain in the score.
 There is no new catalog entry or schema cost for ranking. Peak memory in the
-held-out comparison after review was 92.4 → 90.9 MiB. This rule only gives an intent
+held-out comparison after review was 92.0 → 90.8 MiB. This rule only gives an intent
 boost when the collection is explicit. Slang, filters and complex requests may
 still need another search. It does not execute the top result.
 
