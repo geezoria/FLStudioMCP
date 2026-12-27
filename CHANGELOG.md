@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Piano Roll replacements prepare the whole score before clearing and restore native notes if insertion fails.
 - Direct MCP calls reject unknown argument names before running. A typo such as `filter` instead of `filters` can no longer broaden a Piano Roll edit to the entire score.
 
 ### Changed
