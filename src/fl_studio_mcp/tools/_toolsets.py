@@ -1375,33 +1375,62 @@ _COLLECTION_OPS = {
     "mixer":    ("mute",       "solo",       "set_name",       "set_color",       "count",       "all_tracks"),
     "channel":  ("mute",       "solo",       "set_name",       "set_color",       "count",       "all"),
 }
+_LIST_VERBS = frozenset({"list", "show", "display", "enumerate"})
+_READ_FILLER = _STOPWORDS | _LIST_VERBS | {
+    "count", "many", "each", "every", "total", "altogether", "there", "have", "number", "project",
+}
+
+
+def _collection_read(tokens: list[str], subject: str, counting: bool) -> str | None:
+    # Boost a generic list/count only when the collection itself is the object.
+    # Extra nouns (including ones we don't know yet) should go to normal search.
+    if subject == "channel" and tokens[-1] == "channel" and "of" in tokens:
+        # A channel name can qualify the steps, e.g. "steps of the bass channel".
+        owner = tokens.index("of")
+        if owner and tokens[owner - 1] in {"steps", "sequence"}:
+            tokens = tokens[:owner]
+    objects = {_stem(t) for t in tokens if t not in _READ_FILLER and not t.isdigit()}
+    objects -= {subject, "rack" if subject == "channel" else "track"}
+    if subject == "mixer":
+        objects.discard("insert")
+        if not counting and objects and objects <= {"plugin", "effect", "fx", "slot"}:
+            return "mixer_fx_slots"
+    elif subject == "playlist":
+        objects.discard("lane")
+    elif not counting and objects in ({"step"}, {"step", "sequence"}):
+        return "channel_get_step_sequence"
+    if objects:
+        return None
+    *_, count, show = _COLLECTION_OPS[subject]
+    if counting:
+        return f"{subject}_{count}"
+    if set(tokens) & {"every", "each", "tracks", "inserts", "channels", "lanes"}:
+        return f"{subject}_{show}"
+    return None
 
 
 def _collection_intent(tokens: list[str]) -> str | None:
     words = {_stem(t) for t in tokens}
     subjects = words.intersection(_COLLECTION_OPS)
-    listing = bool(words & {"list", "show", "display", "enumerate"})
-    if subjects == {"channel", "mixer"} and "route" in words and "to" in words:
-        return "channel_route_to_mixer"
+    listing = bool(words & _LIST_VERBS)
+    counting = "count" in words or {"how", "many"} <= words
+    if subjects == {"channel", "mixer"} and "route" in tokens and "to" in words and not (listing or counting):
+        destination = tokens.index("to")
+        if "channel" in tokens[:destination] and "mixer" in tokens[destination + 1:]:
+            return "channel_route_to_mixer"
     if len(subjects) != 1:
         return None
     subject = subjects.pop()
-    if words & {"param", "parameter", "preset", "editor", "ui", "window", "automation", "clip", "pattern",
+    if listing or counting:
+        return _collection_read(tokens, subject, counting)
+    if words & {"param", "parameter", "preset", "editor", "ui", "window", "automate", "clip", "pattern",
                 "note", "marker", "send", "route", "routing", "level", "volume", "meter",
-                "pan", "peak", "record", "undo", "history", "chain", "checkpoint", "version"}:
+                "pan", "peak", "record", "undo", "history", "chain", "checkpoint", "version",
+                "slot", "effect", "fx", "plugin", "step"}:
         return None
-    if words & {"slot", "effect", "fx", "plugin"}:
-        return "mixer_fx_slots" if listing and subject == "mixer" else None
-    if "step" in words:
-        return "channel_get_step_sequence" if listing and subject == "channel" else None
-
-    mute, solo, rename, color, count, show = _COLLECTION_OPS[subject]
-    if "count" in words or {"how", "many"} <= words:
-        action = count
-    elif listing and set(tokens) & {"every", "each", "tracks", "inserts", "channels", "lanes"}:
-        action = show
-    elif listing or words & {"get", "which", "what", "is", "are", "find", "check", "status",
-                             "all", "every", "each", "by", "bulk", "matching"}:
+    mute, solo, rename, color, *_ = _COLLECTION_OPS[subject]
+    if words & {"get", "which", "what", "is", "are", "find", "check", "status",
+                "all", "every", "each", "by", "bulk", "matching"}:
         return None
     elif set(tokens) & {"tracks", "inserts", "channels", "lanes"}:
         return None

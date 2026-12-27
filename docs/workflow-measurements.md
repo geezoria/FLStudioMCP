@@ -94,21 +94,27 @@ not sampling uncertainty across users.
 | Independent wording (`--held`, blind) | 3/18 | 9/18 | +33.3 pp |
 | Mixed controls | 5/12 | 8/12 | +25.0 pp |
 | Additional review regressions | 5/5 | 5/5 | 0 pp |
+| Second review, specialized queries | 4/4 | 4/4 | 0 pp |
 
 Review caught two errors in the first evaluation. The fader setter expects
 an absolute target, so the control now asks for −2 dB instead of a relative
 decrease. Both revisions still pass that request. Five additional queries
 about bulk edits, chains, checkpoints and plugin UI regressed on the first
 implementation. Narrowing the collection boost recovered all five. They are
-reported separately from the original 12. The driver also clears any inherited
-journal path and disables journal persistence in worker processes.
+reported separately from the original 12. A second review found four more
+regressions involving the plugin GUI, FPC pads, plugin intents and gain staging.
+Generic lists and counts now yield to normal search when the request names
+another object. Run `python scripts/measure_workflows.py agent --held --pairs 3 --base a7c20c7`
+to reproduce the repair (0/4 → 4/4). Both review sets are regression controls.
+The driver also clears any inherited journal path and disables journal persistence
+in worker processes.
 
 All counts had zero IQR. No correct control was lost. The first two sets were
 written with the initial harness. A separate agent supplied the third without
 seeing the search code, benchmark or proposed ranking rule. It includes more
 implicit verbs. I kept its misses rather than adding rules for those examples.
 There is no new catalog entry or schema cost for ranking. Peak memory in the
-held-out comparison was 92.0 → 90.9 MiB. This small rule only gives an intent
+held-out comparison after review was 92.4 → 90.8 MiB. This rule only gives an intent
 boost when the collection is explicit. Slang, filters and complex requests may
 still need another search. It does not execute the top result.
 
@@ -176,9 +182,10 @@ one of four passes here. I stopped before changing the filtering or validation.
 ## Run details
 
 The individual comparisons used `--base b5b31c7 --head 960fc7d` for live reads,
-`--base b5b31c7 --head 015488f` for final ping, search and `jam-fresh`, `--base 779b0e6 --head a8216ce` for Jam and
+`--base b5b31c7 --head 015488f` for the first ping, search and `jam-fresh` checks, `--base 779b0e6 --head a8216ce` for Jam and
 `--base a8216ce --head 696e997` for mastering. Search runs entirely
-outside the Jam path. The default commands compare the entire PR to main. Run the current driver for all comparisons.
+outside the Jam path. Ping and search were rerun against `b5b31c7` after the second review.
+The default commands compare the entire PR to main. Run the current driver for all comparisons.
 Repeated under varying system load without changing other processes.
 
 Python 3.12.10 x64, MCP 2.3.0, NumPy 2.4.4, SciPy 1.17.1 and SoundFile

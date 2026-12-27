@@ -379,7 +379,11 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
 
     for query in ("show mixer track 2", "rename a playlist marker", "is channel 4 muted",
                   "set the note colour on a channel", "show all mixer sends",
-                  "mute the effect in mixer slot 2", "count patterns on playlist track 9"):
+                  "mute the effect in mixer slot 2", "count patterns on playlist track 9",
+                  "show mixer track loudness for all tracks", "count layers on channel 2",
+                  "route mixer insert 1 to a channel", "show channel routes to the mixer",
+                  "show step parameters on channel 2", "show velocities of the steps of the lead channel",
+                  "display plugin metadata on mixer insert 2", "list all playlist track groups"):
         assert _collection_intent(_tokenize_raw(query)) is None
 
     async def exercise():
@@ -396,6 +400,10 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                 ("list all mixer checkpoints", "mix_checkpoint_list"),
                 ("list all mixer chains", "mixer_list_chains"),
                 ("show the plugin UI on mixer track 5", "plugin_show_editor"),
+                ("show the plugin GUI on mixer track 5", "plugin_show_editor"),
+                ("count FPC pads on channel 2", "plugin_fpc_pads"),
+                ("list mixer plugin intents", "mixer_list_intents"),
+                ("show mixer gain staging for all tracks", "mixer_gain_stage"),
             ):
                 result = await client.call_tool("fl_search_tools", {"query": query})
                 first = result.structured_content["tools"][0]

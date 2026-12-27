@@ -104,6 +104,12 @@ mix_checkpoint_list list all mixer checkpoints
 mixer_list_chains list all mixer chains
 plugin_show_editor show the plugin UI on mixer track 5
 """
+RECHECK = """
+plugin_show_editor show the plugin GUI on mixer track 5
+plugin_fpc_pads count FPC pads on channel 2
+mixer_list_intents list mixer plugin intents
+mixer_gain_stage show mixer gain staging for all tracks
+"""
 
 
 def digest(data):
@@ -176,7 +182,10 @@ async def agent(held):
             assert info == expected
             metrics.update(ping_B=size(ping), full_B=size(full))
         picked = {}
-        groups = [("domain", HOLDOUT if held else TUNE), ("control", CONTROL), ("review", REVIEW)]
+        groups = [
+            ("domain", HOLDOUT if held else TUNE), ("control", CONTROL),
+            ("review", REVIEW), ("recheck", RECHECK),
+        ]
         if held:
             groups.append(("blind", BLIND))
         for label, tasks in groups:
