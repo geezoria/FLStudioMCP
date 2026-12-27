@@ -258,9 +258,18 @@ def packed(pickled):
     """What torch saves today: a zip with a pickle and a file for every block of numbers."""
     file = io.BytesIO()
     with zipfile.ZipFile(file, "w") as out:
-        out.writestr("small/data.pkl", pickled)
-        out.writestr("small/data/0", NUMBERS.tobytes())
+        # Expected and downloaded archives are built separately. ZipInfo uses a
+        # fixed timestamp even when the two writes straddle a ZIP clock tick.
+        out.writestr(zipfile.ZipInfo("small/data.pkl"), pickled)
+        out.writestr(zipfile.ZipInfo("small/data/0"), NUMBERS.tobytes())
     return file.getvalue()
+
+
+def test_packed_model_bytes_are_independent_of_wall_clock(monkeypatch):
+    monkeypatch.setattr("time.time", lambda: 1_750_000_000)
+    first = packed(TENSOR)
+    monkeypatch.setattr("time.time", lambda: 1_750_000_002)
+    assert packed(TENSOR) == first
 
 
 def in_a_row(pickled):

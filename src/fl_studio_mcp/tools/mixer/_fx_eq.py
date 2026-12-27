@@ -90,11 +90,16 @@ def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
     None) and a JSON-clean `readback` summary. Display strings that don't parse
     (or a missing plugin) leave the value None, so the planner uses its defaults.
     """
+    from ...ears_pro._profiles import _eq2_pages
+
     pkg = _pkg()
     picked = pkg._eq2_limiter_slots(client, track)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
+    pages = _eq2_pages(client, track, eq_slot, limiter_slot)
 
     def displays(slot: int, needle: str, wanted: set[str]) -> dict[str, str | None]:
+        if slot in pages:
+            return {k: p["value_string"] for k, p in pages[slot].items() if k in wanted}
         loc = {"index": track, "slot": slot, "location": "mixer"}
         found = client.call("plugins.findParam", **loc, name_contains=needle)
         out: dict[str, str | None] = {}

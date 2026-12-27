@@ -304,6 +304,35 @@ def _pick_eq2_limiter_slots(bridge: Any, track: int) -> dict[str, Any]:
     return {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "eq_slots": eq_slots, "limiter_slots": limiter_slots}
 
 
+def _eq2_pages(bridge: Any, track: int, eq: int | None, limiter: int | None) -> dict:
+    """Fetch both stock effects in one tick. Only trust complete, readable pages.
+
+    FL 26.2 exposes 36 and 18 controls respectively. For larger layouts, a
+    per-control error, or adapters without batch support, keep using the
+    targeted reads below. Never turn a transport failure into a partial fit.
+    """
+    slots = [slot for slot in (eq, limiter) if slot is not None]
+    batch = getattr(bridge, "call_batch", None)
+    if not slots or not callable(batch):
+        return {}
+    rows = batch([
+        ("plugins.params", {"location": "mixer", "index": track, "slot": slot, "limit": 64})
+        for slot in slots
+    ])
+    pages = {}
+    for slot, row in zip(slots, rows, strict=True):
+        page = row.get("result") or {}
+        params = page.get("params") or []
+        if (row.get("ok") and page.get("ok") is not False and len(params) == page.get("total")
+                and all(p.get("idx") == i and "name" in p and "value" in p and "value_string" in p
+                        and "error" not in p for i, p in enumerate(params))):
+            by_name = {}
+            for param in params:
+                by_name.setdefault(str(param["name"]).casefold(), param)
+            pages[slot] = by_name
+    return pages
+
+
 def read_eq2_limiter_state_live(bridge: Any, track: int = 0) -> dict[str, Any]:
     """Read live Parametric EQ 2 frequencies, levels, and calibrated widths plus Limiter ceiling."""
     if isinstance(track, bool) or not isinstance(track, int) or track < 0:
@@ -313,8 +342,11 @@ def read_eq2_limiter_state_live(bridge: Any, track: int = 0) -> dict[str, Any]:
     bridge_call = _attr("_bridge_call", _bridge_call)
     picked = pick_slots(bridge, track)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
+    pages = _eq2_pages(bridge, track, eq_slot, limiter_slot)
 
     def read_params(slot: int, needle: str, wanted: set[str]) -> dict[str, dict[str, Any]]:
+        if slot in pages:
+            return pages[slot]
         loc = {"index": track, "slot": slot, "location": "mixer"}
         found = bridge_call(bridge, "plugins.findParam", **loc, name_contains=needle)
         out: dict[str, dict[str, Any]] = {}

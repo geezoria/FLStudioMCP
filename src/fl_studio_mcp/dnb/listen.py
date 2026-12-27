@@ -20,6 +20,7 @@ RATE = SR // 2
 HOP = 256
 FRAME_S = HOP / RATE
 _WINDOW = 1024
+_YIN_BLOCK = 128
 _LOW_HZ, _HIGH_HZ = 60.0, 1900.0
 
 
@@ -53,6 +54,20 @@ def _yin(x: Any) -> Any:
     lags = math.ceil(RATE / _LOW_HZ) + 2
     frames = _frames(x, _WINDOW + lags)
     size = fft.next_fast_len(_WINDOW + 2 * lags)
+    # Each row is independent. Bound the scratch space for the two spectra
+    # and cumulative power instead of retaining a full take's worth of each.
+    block = _YIN_BLOCK
+    if len(frames) <= block:
+        return _yin_frames(frames, size, lags)
+    first = _yin_frames(frames[:block], size, lags)
+    out = np.empty((len(frames), lags), dtype=first.dtype)
+    out[:block] = first
+    for i in range(block, len(frames), block):
+        out[i:i + block] = _yin_frames(frames[i:i + block], size, lags)
+    return out
+
+
+def _yin_frames(frames: Any, size: int, lags: int) -> Any:
     power = np.cumsum(np.pad(frames ** 2, ((0, 0), (1, 0))), axis=1)
     both = fft.irfft(fft.rfft(frames, size) * np.conj(fft.rfft(frames[:, :_WINDOW], size)), size)[:, :lags]
     energy = power[:, _WINDOW:_WINDOW + lags] - power[:, :lags]
@@ -84,15 +99,22 @@ def _path(cost: Any) -> Any:
     came = np.zeros((count, bins), dtype=np.int32)
     total = cost[0].copy()
     index = np.arange(bins)
+    # Each destination has the same neighbours in every frame. Keep shifts
+    # in ascending order so argmin picks the same origin for tied glides.
+    shifts = np.arange(-reach, reach + 1)
+    source = np.clip(index[:, None] + shifts, 0, bins - 1)
+    # Match the scalar promotion of total[source] + Python float, including
+    # float32 ties. Production paths through follow() use float64.
+    fees = (np.abs(shifts) * _GLIDE).astype(np.result_type(total, _GLIDE), copy=False)
     for t in range(1, count):
         best = int(total.argmin())
-        value, origin = np.full(bins, total[best] + _JUMP), np.full(bins, best)
-        for shift in range(-reach, reach + 1):
-            source = np.clip(index + shift, 0, bins - 1)
-            glide = total[source] + abs(shift) * _GLIDE
-            better = glide < value
-            value[better], origin[better] = glide[better], source[better]
-        came[t], total = origin, value + cost[t]
+        jump = total[best] + _JUMP
+        glide = total[source] + fees
+        choice = glide.argmin(axis=1)
+        local = glide[index, choice]
+        better = local < jump  # Equal cost favours the jump.
+        came[t] = np.where(better, source[index, choice], best)
+        total = np.where(better, local, jump) + cost[t]
     out = np.empty(count, dtype=np.int32)
     out[-1] = int(total.argmin())
     for t in range(count - 1, 0, -1):

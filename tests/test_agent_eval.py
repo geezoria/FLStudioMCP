@@ -548,7 +548,10 @@ def test_live_llm_gemini_wire_format_loop(monkeypatch: pytest.MonkeyPatch) -> No
     # preserving empty `properties: {}`, `args` objects, `anyOf`, and `additionalProperties`.
     assert all("parametersJsonSchema" in d and "parameters" not in d for d in decls)
     by_name = {d["name"]: d["parametersJsonSchema"] for d in decls}
-    assert by_name["fl_ping"].get("properties") == {}
+    assert by_name["fl_list_toolsets"].get("properties") == {}
+    ping = by_name["fl_ping"]["properties"]
+    assert set(ping) == {"include_notes"}
+    assert ping["include_notes"]["type"] == "boolean" and ping["include_notes"]["default"] is True
     assert "args" in (by_name["fl_compose"].get("properties") or {})
     dumped = json.dumps(decls)
     assert '"anyOf"' in dumped

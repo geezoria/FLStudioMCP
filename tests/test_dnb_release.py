@@ -15,6 +15,22 @@ from fl_studio_mcp import fl_render  # noqa: E402
 from fl_studio_mcp.dnb import analysis, dsp, master, project, release  # noqa: E402
 from fl_studio_mcp.dnb.spec import load  # noqa: E402
 
+@pytest.mark.parametrize("channels", [None, 1, 2, 6])
+def test_true_peaks_match_unsplit_oversampling_at_chunk_edges(monkeypatch, channels):
+    monkeypatch.setattr(master, "_CHUNK", 257)
+    rng = np.random.default_rng(952)
+    for size in (1, 257, 258, 1539):
+        x = rng.standard_normal((size, channels or 1)).astype(np.float32)
+        x[::257] = -3.0
+        fine = dsp.signal.resample_poly(x, 4, 1, axis=0)
+        expected = np.maximum(np.abs(x).max(axis=1), np.abs(fine).max(axis=1).reshape(-1, 4).max(axis=1))
+        original = x.copy()
+        actual = master.true_peaks(x if channels else x[:, 0])
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(x, original)
+        assert actual.dtype == np.float32
+
+
 SR = dsp.SR
 SPEC = {
     "title": "Out", "bpm": 174, "key": "F minor", "breath_ms": 50,

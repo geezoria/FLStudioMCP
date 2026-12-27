@@ -22,7 +22,7 @@ from ..action_journal import ActionJournal, get_journal
 from ..bridge_client import BridgeClient, get_client
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
 from ..paths import piano_roll_dir
-from ._meta import ToolRegistrar
+from ._meta import ResponseOption, ToolRegistrar
 
 log = logging.getLogger(__name__)
 
@@ -647,7 +647,13 @@ def register(
             return True
 
     @tools.read("Check FL Studio Bridge Health")
-    def fl_ping() -> dict[str, Any]:
+    def fl_ping(
+        include_notes: Annotated[
+            bool,
+            Field(description="Include cached piano-roll notes. False keeps counts and metadata for health checks."),
+            ResponseOption,
+        ] = True,
+    ) -> dict[str, Any]:
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
 
         Call this first at the start of a session to verify that FL Studio is running,
@@ -656,16 +662,21 @@ def register(
         `fl_bridge_info` / `fl_reconnect` tools when enabled) for low-level runtime
         details or resetting a stale MIDI wake handle.
 
-        Read-only; never modifies FL Studio state and never raises when FL Studio is
-        offline. Returns `{midi_bridge, piano_roll, available_capabilities, capabilities}`;
+        Read-only. Never modifies FL Studio state and never raises when FL Studio is
+        offline. Returns `{midi_bridge, piano_roll, available_capabilities, capabilities}`.
         `capabilities` reports server/bridge versions, `bridge_content_match`, optional
         extras, capture backends, FL version and Patch Mine status. Use
-        `fl_project(action='setup', ...)` (flat: `fl_setup`) to check or repair setup.
+        `fl_project(action='setup', ...)` (flat `fl_setup`) to check or repair setup.
         """
         compact = _is_compact_mode()
         content_match = _bridge_content_match()
         midi = _midi_status(compact=compact, content_match=content_match)
         pr = _piano_roll_status()
+        state = pr.get("last_state")
+        if not include_notes and isinstance(state, dict) and isinstance(state.get("notes"), list):
+            summary = state.copy()
+            summary["notes_omitted"] = len(summary.pop("notes"))
+            pr = {**pr, "last_state": summary}
         caps = []
         if midi.get("online"):
             caps.extend(["transport", "mixer", "channels", "patterns",

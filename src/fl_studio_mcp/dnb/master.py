@@ -32,11 +32,20 @@ def _as_2d(x: Any, dtype: Any = float) -> tuple[Any, bool]:
 def true_peaks(x: Any) -> Any:
     """The highest level around every sample, between the samples too (4x oversampled)."""
     arr, _ = _as_2d(x, np.float32)
-    out = np.abs(arr).max(axis=1).astype(np.float32)
+    out = np.zeros(len(arr), dtype=np.float32)
     for start in range(0, len(arr), _CHUNK):
         low, high, stop = max(0, start - _EDGE), min(len(arr), start + _CHUNK + _EDGE), min(len(arr), start + _CHUNK)
-        fine = np.abs(signal.resample_poly(arr[low:high], 4, 1, axis=0)).max(axis=1)
-        out[start:stop] = np.maximum(out[start:stop], fine.reshape(-1, 4).max(axis=1)[start - low:stop - low])
+        # Reduce long vectors in place. Per-frame reductions over just two
+        # channels, then four phases, dominate the cost on stereo material.
+        block = np.ascontiguousarray(arr[low:high].T)
+        fine = signal.resample_poly(block, 4, 1, axis=-1)
+        np.abs(fine, out=fine)
+        peaks = out[start:stop]
+        for channel, phases in zip(block, fine):
+            np.maximum(peaks, np.abs(channel[start - low:stop - low]), out=peaks)
+            for phase in range(4):
+                samples = phases[phase::4][start - low:stop - low]
+                np.maximum(peaks, samples, out=peaks)
     return out
 
 

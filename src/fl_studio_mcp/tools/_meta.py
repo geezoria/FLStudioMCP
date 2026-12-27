@@ -20,6 +20,14 @@ _Tool = TypeVar("_Tool", bound=Callable[..., Any])
 log = logging.getLogger(__name__)
 
 
+class ResponseOption:
+    """Mark a parameter that only controls how much of a result is returned.
+
+    It stays in the MCP schema. Its name and help text are excluded from tool
+    ranking so that describing an optional field cannot change discovery.
+    """
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """Full registration descriptor for one tool (whether currently active or deferred)."""

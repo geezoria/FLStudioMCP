@@ -30,7 +30,7 @@ from ._compact import (
     compact_args_schema,
     register_compact_routers,
 )
-from ._meta import ToolRegistrar, ToolSpec
+from ._meta import ResponseOption, ToolRegistrar, ToolSpec
 
 log = logging.getLogger(__name__)
 
@@ -1343,8 +1343,10 @@ def _extract_param_metadata(fn: Any) -> tuple[list[str], list[str], list[str]]:
     for pname, param in sig.parameters.items():
         if pname == "ctx" or str(param.annotation).endswith("Context"):
             continue
-        param_names.append(pname)
         ann = hints.get(pname, param.annotation)
+        if get_origin(ann) is Annotated and ResponseOption in get_args(ann)[1:]:
+            continue
+        param_names.append(pname)
         _walk_ann(ann)
     return param_names, literal_values, field_descs
 
@@ -1365,6 +1367,121 @@ class _ToolDoc:
     doc_tf: Counter[str]
     all_tokens: frozenset[str]
     dl: float
+
+
+# These operations share vocabulary across three independent collections.
+# Resolve an explicit subject before fuzzy matching can turn names into verbs.
+_COLLECTION_OPS = {
+    #             mute          solo          rename            color              count          list
+    "playlist": ("mute_track", "solo_track", "set_track_name", "set_track_color", "track_count", "all_tracks"),
+    "mixer":    ("mute",       "solo",       "set_name",       "set_color",       "count",       "all_tracks"),
+    "channel":  ("mute",       "solo",       "set_name",       "set_color",       "count",       "all"),
+}
+_LIST_VERBS = frozenset({"list", "show", "display", "enumerate"})
+# Search stopwords include verbs such as "add" and "set". They change the
+# meaning of a request like "show me how to add effects" and must survive here.
+_READ_FILLER = _LIST_VERBS | {
+    "a", "an", "the", "my", "our", "this", "that", "me", "i", "we", "you",
+    "can", "could", "would", "please", "give", "do", "does", "is", "are",
+    "in", "on", "of", "for", "from", "all",
+    "count", "many", "each", "every", "total", "altogether", "there", "have", "number", "project",
+}
+# Only complete, direct edit requests qualify. Keep the ordinary ranking when
+# other words specify a different operation, destination, selector or preview.
+_EDIT_FILLER = {"a", "an", "the", "my", "this", "that", "please", "just", "selected", "number"}
+_EDIT_TARGETS = {
+    "playlist": ("playlist", r"(?:track|lane)"),
+    "mixer": ("mixer", r"(?:insert|track)"),
+    "channel": ("channel rack", r"(?:rack )?channel"),
+}
+_SHORT_LABEL = r"[a-z][a-z0-9]*(?: [a-z][a-z0-9]*)?"
+
+
+def _collection_read(tokens: list[str], subject: str, counting: bool) -> str | None:
+    # Boost a generic list/count only when the collection itself is the object.
+    # Extra nouns (including ones we don't know yet) should go to normal search.
+    if subject == "channel" and tokens[-1] == "channel" and "of" in tokens:
+        # A channel name can qualify the steps, e.g. "steps of the bass channel".
+        owner = tokens.index("of")
+        if (owner and tokens[owner - 1] in {"steps", "sequence"}
+                and re.fullmatch(r"(?:the |my )?" + _SHORT_LABEL, " ".join(tokens[owner + 1:-1]))):
+            tokens = tokens[:owner]
+    objects = {_stem(t) for t in tokens if t not in _READ_FILLER and not t.isdigit()}
+    if "many" in tokens:
+        objects.discard("how")
+    objects -= {subject, "rack" if subject == "channel" else "track"}
+    if subject == "mixer":
+        objects.discard("insert")
+        if (not counting and set(tokens) & {"plugins", "effects", "fx", "slots"}
+                and objects <= {"plugin", "effect", "fx", "slot"}):
+            return "mixer_fx_slots"
+    elif subject == "playlist":
+        objects.discard("lane")
+    elif not counting and (objects == {"step", "sequence"} or (objects == {"step"} and "steps" in tokens)):
+        return "channel_get_step_sequence"
+    if objects:
+        return None
+    *_, count, show = _COLLECTION_OPS[subject]
+    if counting:
+        return f"{subject}_{count}"
+    if set(tokens) & {"every", "each", "tracks", "inserts", "channels", "lanes"}:
+        return f"{subject}_{show}"
+    return None
+
+
+def _collection_intent(tokens: list[str]) -> str | None:
+    words = {_stem(t) for t in tokens}
+    subjects = words.intersection(_COLLECTION_OPS)
+    listing = bool(words & _LIST_VERBS)
+    counting = "count" in words or {"how", "many"} <= words
+    # "Show the number of tracks" needs a count. Default lists skip unnamed
+    # tracks, and "show track number 2" asks about a single item.
+    if listing and ("total" in tokens or ("number", "of") in zip(tokens, tokens[1:])):
+        counting = True
+    if len(subjects) == 1 and (listing or counting):
+        return _collection_read(tokens, subjects.pop(), counting)
+
+    if not subjects or listing or counting:
+        return None
+    # Labels can be free text. Never consume a scope or mode as part of a name.
+    if words & {"any", "all", "both", "each", "every", "dry", "preview", "offline", "flp", "regex"}:
+        return None
+    request = " ".join(t for t in tokens if t not in _EDIT_FILLER)
+    request = re.sub(r"^(?:can|could|would) you ", "", request)
+    if subjects == {"channel", "mixer"}:
+        if re.fullmatch(r"route (?:[a-z]+ )?channel(?: \d+)? to mixer (?:insert|track) \d+", request):
+            return "channel_route_to_mixer"
+        return None
+    if len(subjects) != 1 or sum(t.isdigit() for t in tokens) > 1:
+        return None
+    subject = subjects.pop()
+    location, item = _EDIT_TARGETS[subject]
+    # Require the domain on the item or in a location phrase, never just in its new name.
+    command = request.removeprefix(f"in {location} ").removesuffix(f" in {location}").removesuffix(f" on {location}")
+    if command == request and subject != "channel":
+        item = rf"{location} {item}"
+    target = rf"{item}(?: \d+| (?:called|named) {_SHORT_LABEL})?"
+    if command != request:
+        target = rf"(?:{target}|\d+)"
+    mute, solo, rename, color, *_ = _COLLECTION_OPS[subject]
+    toggle = re.fullmatch(
+        rf"(mute|unmute|solo|unsolo) {target}(?: for (?:now|take|moment))?", command,
+    )
+    if toggle:
+        action = solo if "solo" in toggle[1] else mute
+    elif re.fullmatch(rf"i (?:need|want) (?:{_SHORT_LABEL} )?{target} (?:muted|soloed)", command):
+        action = solo if command.endswith("soloed") else mute
+    elif re.fullmatch(rf"{target} needs (?:muting|soloing)", command):
+        action = solo if command.endswith("soloing") else mute
+    elif re.fullmatch(rf"(?:rename|(?:set|change) name of) {target}(?: to {_SHORT_LABEL})?", command):
+        action = rename
+    elif re.fullmatch(rf"(?:set|change) {target} colou?r|(?:(?:set|change) )?{target} colou?r to {_SHORT_LABEL}", command):
+        action = color
+    elif re.fullmatch(rf"(?:make|set|change) colou?r of {target}(?: [a-z]+| to {_SHORT_LABEL})?", command):
+        action = color
+    else:
+        return None
+    return f"{subject}_{action}"
 
 
 class _SearchIndex:
@@ -1857,7 +1974,10 @@ class _SearchIndex:
         ):
             intent_boosts["audio_analyze"] = intent_boosts.get("audio_analyze", 0.0) + 24.0
 
-        if "mute" in q_match_set:
+        target = _collection_intent(raw_tokens)
+        if target:
+            intent_boosts[target] = intent_boosts.get(target, 0.0) + 32.0
+        elif "mute" in q_match_set:
             if "channel" in q_match_set and "track" not in q_match_set:
                 intent_boosts["channel_mute"] = intent_boosts.get("channel_mute", 0.0) + 20.0
                 intent_boosts["mixer_mute"] = intent_boosts.get("mixer_mute", 0.0) + 12.0
@@ -1865,7 +1985,7 @@ class _SearchIndex:
                 intent_boosts["mixer_mute"] = intent_boosts.get("mixer_mute", 0.0) + 18.0
                 intent_boosts["channel_mute"] = intent_boosts.get("channel_mute", 0.0) + 14.0
 
-        if "solo" in q_match_set:
+        if not target and "solo" in q_match_set:
             if "channel" in q_match_set and "track" not in q_match_set:
                 intent_boosts["channel_solo"] = intent_boosts.get("channel_solo", 0.0) + 20.0
                 intent_boosts["mixer_solo"] = intent_boosts.get("mixer_solo", 0.0) + 12.0

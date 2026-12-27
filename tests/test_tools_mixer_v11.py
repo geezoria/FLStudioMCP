@@ -252,6 +252,15 @@ class _FakeMixerBridge:
                 return {"ok": False, "error": f"{pname} unavailable in test stub"}
             sl = self.add_plugin(tr, pname)
             return {"ok": True, "track": tr, "loaded": [{"slot": sl, "name": pname}]}
+        if action == "plugins.params":
+            tr, sl = int(p["index"]), int(p["slot"])
+            names = self.PLUGIN_PARAMS[self.fx_slots[tr][sl]["name"]]
+            assert p["location"] == "mixer"
+            return {"total": len(names), "params": [
+                {"idx": i, "name": name, "value": self.norm.get((tr, sl, i), 0.5),
+                 "value_string": self.shown.get((tr, sl, i))}
+                for i, name in enumerate(names[:p["limit"]])
+            ]}
         if action == "plugins.findParam":
             tr, sl = int(p["index"]), int(p["slot"])
             plugin_name = self.fx_slots[tr][sl]["name"]
@@ -986,6 +995,8 @@ def test_mixer_fit_eq2_master_apply_width_and_multi_iteration_ab_audio(tmp_path,
                 progress_callback=on_progress,
             )
             assert not conv.is_error
+            assert any([action for action, _ in batch] == ["plugins.params", "plugins.params"]
+                       for batch in bridge.batches)
             csc = conv.structured_content
             assert csc["ok"] is True and csc["converged"] is True
             assert csc["final_rms_error_db"] < csc["baseline_rms_error_db"]

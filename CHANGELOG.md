@@ -5,8 +5,16 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- DnB mastering reduces true peaks across channels and oversampling phases in place, keeping the same filter and ceiling.
+- The Jam transcribes pitched takes with bounded FFT scratch space and vectorized pitch transitions. The saved take format and pitch selection rules are unchanged.
+- Tool search uses the requested Playlist, Mixer or Channel Rack when ranking similar actions such as muting, renaming or listing tracks.
+- EQ 2 master fitting reads both stock effects in a single batch after finding their slots. Partial pages still use targeted reads, and writes and verification stay separate.
+
 ### Added
 
+- `fl_ping(include_notes=False)` keeps diagnostics and cached piano-roll metadata without sending the exported note list. Existing calls still include the notes.
 - **Instruments load into the open project on Windows (`channel_load_instrument`, `fl_handoff.py`).** The tool takes an instrument or preset name from FL's Plugin database, or a path to an instrument `.fst`, and adds it to the Channel Rack as a new last channel. It can also name the channel and route it to a mixer track. FL's scripting API has no call for this. Running `FL64.exe <file>` while FL is open passes the file to the running FL, and fLMCP confirms the new channel through the bridge. Checked on FL 26.2.3 with stock plugins and presets. Effect presets are refused, because FL would put them on the selected mixer track.
 - **Saved projects open in the running FL on Windows (`project_sync_handoff(mode="reload_after_edit")` and the `flp_*` reopen options).** Until now this needed FL closed or *File > Recent files* by hand. It refuses while FL has unsaved changes, records, shows a dialog or runs twice, and it never answers *Yes* to FL's "Save changes?" question.
 - **Extensions: groups of tools that are off until you ask for them (`EXTENSIONS` in `tools/_toolsets.py`).** No preset turns one on, not even `all`, and while it is off its tools aren't listed or searched and none of its code runs. Turn one on with `flmcp install --with <name>`, `FLMCP_TOOLSETS=compact,<name>` or `fl_enable_toolsets`. The default surface stays at 15 tools.

@@ -374,6 +374,185 @@ def test_ping_flags_outdated_bridge_and_introspect_filters(monkeypatch):
     run(exercise)
 
 
+def test_response_options_leave_search_terms_unchanged():
+    from test_fl_windows import Registrar
+    from fl_studio_mcp.tools._toolsets import _extract_param_metadata
+
+    reg = Registrar()
+    meta_tools.register(reg, lambda: {})
+    assert _extract_param_metadata(reg.tools["fl_ping"]) == ([], [], [])
+    names, actions, descriptions = _extract_param_metadata(reg.tools["fl_setup"])
+    assert "action" in names and "install_bridge" in actions and descriptions
+
+
+def test_search_distinguishes_bridge_capabilities_from_project_reports():
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            schemas = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+            option = schemas["fl_ping"]["properties"]["include_notes"]
+            assert option["default"] is True and option["description"]
+            for query in (
+                "show server capabilities", "list server capability groups",
+                "list optional extras", "show capture capabilities",
+                "show the server's current capabilities", "show server capabilities in this session",
+                "which optional audio extras are available", "report optional extras and capture backends",
+                "show available optional audio extras", "display current capabilities",
+            ):
+                result = await client.call_tool("fl_search_tools", {"query": query})
+                first = result.structured_content["tools"][0]
+                assert first["name"] == "fl_ping", (query, first["name"])
+                assert first["flat_enabled"] and first["availability"] in {"direct", "direct_and_router"}
+
+            for query in ("report the project metadata", "project metadata report",
+                          "report project metadata and counts"):
+                result = await client.call_tool("fl_search_tools", {"query": query})
+                first = result.structured_content["tools"][0]
+                assert first["name"] == "project_metadata", (query, first["name"])
+                assert first["router"] == "fl_project" and first["router_action"] == "metadata"
+
+    run(exercise)
+
+
+def test_collection_boost_requires_a_complete_direct_edit():
+    from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
+
+    for edit, expected in (
+        ("mute playlist lane 5", "playlist_mute_track"),
+        ("solo mixer track 6", "mixer_solo"),
+        ("rename channel 2 to Rhodes", "channel_set_name"),
+        ("set mixer insert 3 color to orange", "mixer_set_color"),
+        ("route channel 2 to mixer track 4", "channel_route_to_mixer"),
+    ):
+        assert _collection_intent(_tokenize_raw(edit)) == expected
+        for template in ("inspect {}", "simulate {}", "dry run {}", "can I undo {}",
+                         "create a copy then {}", "{} offline", "{} where the name matches Lead",
+                         "{} in a saved project", "{} and restore the previous state"):
+            query = template.format(edit)
+            assert _collection_intent(_tokenize_raw(query)) is None, query
+
+
+def test_collection_totals_are_distinct_from_lists_and_item_numbers():
+    from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
+
+    for collection, count, listing in (
+        ("playlist tracks", "playlist_track_count", "playlist_all_tracks"),
+        ("playlist lanes", "playlist_track_count", "playlist_all_tracks"),
+        ("mixer inserts", "mixer_count", "mixer_all_tracks"),
+        ("mixer tracks", "mixer_count", "mixer_all_tracks"),
+        ("channels", "channel_count", "channel_all"),
+    ):
+        for verb in ("show", "list", "display", "enumerate"):
+            for scope in ("the total number of", "the number of", "total"):
+                query = f"{verb} {scope} {collection}"
+                assert _collection_intent(_tokenize_raw(query)) == count, query
+            assert _collection_intent(_tokenize_raw(f"{verb} all {collection}")) == listing
+
+    for query in ("show mixer track number 2", "display playlist lane number 4",
+                  "show the number of effects on mixer insert 3", "list total steps on channel 2",
+                  "display the total number of playlist markers", "show number of FPC pads on channel 4"):
+        assert _collection_intent(_tokenize_raw(query)) is None, query
+
+
+def test_search_distinguishes_tracks_channels_and_their_contents():
+    from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
+
+    for action in ("add", "put", "change", "set", "make", "use", "run"):
+        for form in ("show me how to {} effects on mixer insert 2", "list channels then {} channels",
+                     "show {} steps on channel 3", "show how to {} the steps of the lead channel"):
+            query = form.format(action)
+            assert _collection_intent(_tokenize_raw(query)) is None, query
+
+    for query in ("show mixer track 2", "rename a playlist marker", "is channel 4 muted",
+                  "set the note colour on a channel", "show all mixer sends",
+                  "mute the effect in mixer slot 2", "count patterns on playlist track 9",
+                  "show mixer track loudness for all tracks", "count layers on channel 2",
+                  "route mixer insert 1 to a channel", "show channel routes to the mixer",
+                  "show step parameters on channel 2", "show velocities of the steps of the lead channel",
+                  "create a channel named lead and route it to mixer 1",
+                  "route the new Sytrus channel to mixer insert 4", "set mixer track color by role",
+                  "route channel 2 to mixer tracks 1, 4", "rename mixer track 1, set color",
+                  "solo mixer track 2 or 3", "mute mixer insert 2, 4", "rename every playlist lane",
+                  "rename mixer track kick and track snare", "set mixer track color based on name",
+                  "add a channel then rename it", "mute mixer insert 1 through 5",
+                  "show plugin on mixer track 3", "show step 3 on channel 5", "channel color",
+                  "rename track 2 to Mixer", "i need every mixer track muted",
+                  "route each channel to mixer insert 4", "in the mixer mute 1, 2",
+                  "display plugin metadata on mixer insert 2", "list all playlist track groups"):
+        assert _collection_intent(_tokenize_raw(query)) is None
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            for query, name in (
+                ("mute the selected playlist lane", "playlist_mute_track"),
+                ("list the mixer tracks please", "mixer_all_tracks"),
+                ("rename rack channel 7", "channel_set_name"),
+                ("show steps on channel 5", "channel_get_step_sequence"),
+                ("list all playlist markers", "playlist_list_markers"),
+                ("list the plugins on mixer track 2", "mixer_fx_slots"),
+                ("unmute all mixer inserts", "mixer_bulk"),
+                ("set color for mixer tracks by name", "mixer_bulk"),
+                ("list all mixer checkpoints", "mix_checkpoint_list"),
+                ("list all mixer chains", "mixer_list_chains"),
+                ("show the plugin UI on mixer track 5", "plugin_show_editor"),
+                ("show the plugin GUI on mixer track 5", "plugin_show_editor"),
+                ("count FPC pads on channel 2", "plugin_fpc_pads"),
+                ("list mixer plugin intents", "mixer_list_intents"),
+                ("show mixer gain staging for all tracks", "mixer_gain_stage"),
+                ("Load Sytrus as a new channel and rename it Lead", "channel_load_instrument"),
+                ("unmute mixer insert 1 and insert 2", "mixer_bulk"),
+                ("set mixer colors based on role", "mixer_organize"),
+                ("read FPC pad mute flags on channel 2", "plugin_fpc_pads"),
+                ("read pad mute states on an FPC drum channel", "plugin_fpc_pads"),
+                ("dry run unmute mixer insert 1", "mixer_bulk"),
+                ("unmute mixer track regex ^Drum", "mixer_bulk"),
+                ("unmute any mixer insert containing kick", "mixer_bulk"),
+                ("unmute mixer insert one, two, three", "mixer_bulk"),
+                ("rename playlist track 4 to Drums in a saved .flp file", "project_flp_arrange"),
+                ("rename a playlist lane offline in a copy of a saved .flp project", "project_flp_arrange"),
+                ("insert Sytrus as a channel, rename it Lead", "channel_load_instrument"),
+                ("insert a Sytrus channel, route it to mixer track 5", "channel_load_instrument"),
+                ("set mixer track colors according to roles", "mixer_organize"),
+                ("set mixer insert colors according to roles", "mixer_organize"),
+                ("show me how to add effects to mixer track 3", "mixer_load_effect"),
+                ("show how to add an FX to a mixer track", "mixer_load_effect"),
+                ("show me how to set a 16-step sequence on channel 3", "channel_set_step_sequence"),
+                ("show the total number of playlist tracks", "playlist_track_count"),
+                ("show me the number of playlist lanes", "playlist_track_count"),
+                ("list the total number of mixer inserts", "mixer_count"),
+                ("display total mixer inserts", "mixer_count"),
+            ):
+                result = await client.call_tool("fl_search_tools", {"query": query})
+                first = result.structured_content["tools"][0]
+                assert first["name"] == name, (query, first["name"])
+                assert first["router"] and first["router_action"]
+
+    run(exercise)
+
+
+def test_ping_can_omit_cached_notes_without_altering_state(monkeypatch):
+    state = {"noteCount": 1, "notes": [{"midi": 64}], "ppq": 96, "warnings": ["old"]}
+    monkeypatch.setattr(meta_tools, "pr_state", lambda: state)
+    monkeypatch.setattr(meta_tools, "_midi_status", lambda **kw: {"online": False})
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            short = await client.call_tool("fl_ping", {"include_notes": False})
+            full = await client.call_tool("fl_ping")
+            assert not short.is_error and not full.is_error
+            expected = full.structured_content
+            cached = expected["piano_roll"]["last_state"]
+            assert cached == state and cached.pop("notes") == [{"midi": 64}]
+            cached["notes_omitted"] = 1
+            assert short.structured_content == json.loads(short.content[0].text) == expected
+
+            for other in (None, {"error": "failed export"}):
+                monkeypatch.setattr(meta_tools, "pr_state", lambda: other)
+                result = await client.call_tool("fl_ping", {"include_notes": False})
+                assert result.structured_content["piano_roll"]["last_state"] == other
+
+    run(exercise)
+
+
 def test_tool_errors_reach_the_model(monkeypatch):
     from fl_studio_mcp.protocol import RPCError
     from fl_studio_mcp.tools import mixer as mixer_tools
