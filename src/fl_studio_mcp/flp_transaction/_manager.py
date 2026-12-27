@@ -79,7 +79,8 @@ class FlpTransactionManager:
         self._persist_pending = bool(persist_pending)
         self._load_failed = False
         if self._persist_pending and _pkg().state_store.is_persistence_enabled():
-            self._load_pending()
+            with self._lock:
+                self._sync_pending_from_disk_locked(initial=True)
 
     def _safe_rehydrate_row(self, row: Any, *, now: float) -> tuple[str, _Transaction | None]:
         if not isinstance(row, dict):
@@ -226,10 +227,6 @@ class FlpTransactionManager:
             revision=revision, clock_schema_version=clock_ver, needs_repreview=needs_repreview,
             asset_missing=bool(missing_assets), missing_assets=missing_assets,
         )
-
-    def _load_pending(self) -> None:
-        with self._lock:
-            self._sync_pending_from_disk_locked(initial=True)
 
     def _store_lock(self, root: Path) -> Iterator[None]:
         return _persistence._store_lock(root, self._lock_timeout)
