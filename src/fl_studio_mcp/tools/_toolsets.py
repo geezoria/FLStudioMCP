@@ -1379,12 +1379,15 @@ _LIST_VERBS = frozenset({"list", "show", "display", "enumerate"})
 _READ_FILLER = _STOPWORDS | _LIST_VERBS | {
     "count", "many", "each", "every", "total", "altogether", "there", "have", "number", "project",
 }
-_ITEM_WORDS = {"mixer": {"insert", "track"}, "playlist": {"lane", "track"}, "channel": {"channel"}}
-_COMPOUND_EDIT_TERMS = {
-    "and", "or", "then", "also", "plus", "through", "except", "all", "both", "every", "each",
-    "multiple", "by", "per", "based", "bulk", "matching", "role", "group", "range", "auto",
-    "add", "new", "create", "load", "open", "organize", "apply",
+# Only complete, direct edit requests qualify. Keep the ordinary ranking when
+# other words specify a different operation, destination, selector or preview.
+_EDIT_FILLER = {"a", "an", "the", "my", "this", "that", "please", "just", "selected", "number"}
+_EDIT_TARGETS = {
+    "playlist": ("playlist", r"(?:track|lane)"),
+    "mixer": ("mixer", r"(?:insert|track)"),
+    "channel": ("channel rack", r"(?:rack )?channel"),
 }
+_SHORT_LABEL = r"[a-z][a-z0-9]*(?: [a-z][a-z0-9]*)?"
 
 
 def _collection_read(tokens: list[str], subject: str, counting: bool) -> str | None:
@@ -1399,11 +1402,12 @@ def _collection_read(tokens: list[str], subject: str, counting: bool) -> str | N
     objects -= {subject, "rack" if subject == "channel" else "track"}
     if subject == "mixer":
         objects.discard("insert")
-        if not counting and objects and objects <= {"plugin", "effect", "fx", "slot"}:
+        if (not counting and set(tokens) & {"plugins", "effects", "fx", "slots"}
+                and objects <= {"plugin", "effect", "fx", "slot"}):
             return "mixer_fx_slots"
     elif subject == "playlist":
         objects.discard("lane")
-    elif not counting and objects in ({"step"}, {"step", "sequence"}):
+    elif not counting and (objects == {"step", "sequence"} or (objects == {"step"} and "steps" in tokens)):
         return "channel_get_step_sequence"
     if objects:
         return None
@@ -1423,41 +1427,43 @@ def _collection_intent(tokens: list[str]) -> str | None:
     if len(subjects) == 1 and (listing or counting):
         return _collection_read(tokens, subjects.pop(), counting)
 
-    # A single-item setter cannot create an instrument, edit a group or perform
-    # a second action. Keep the original ranking for compound requests.
-    if not subjects or listing or counting or _COMPOUND_EDIT_TERMS.intersection(tokens):
+    if not subjects or listing or counting:
         return None
-    actions = words & {"route", "mute", "unmute", "solo", "unsolo", "rename", "name", "color"}
-    if len(actions) != 1:
+    # Labels can be free text. Never consume a scope or mode as part of a name.
+    if words & {"any", "all", "both", "each", "every", "dry", "preview", "offline", "flp", "regex"}:
         return None
-    if subjects == {"channel", "mixer"} and "route" in tokens and "to" in words:
-        destination = tokens.index("to")
-        source, target = tokens[:destination], tokens[destination + 1:]
-        if (source.count("channel") == 1 and target.count("mixer") == 1
-                and sum(t.isdigit() for t in source) <= 1 and sum(t.isdigit() for t in target) <= 1):
+    request = " ".join(t for t in tokens if t not in _EDIT_FILLER)
+    request = re.sub(r"^(?:can|could|would) you ", "", request)
+    if subjects == {"channel", "mixer"}:
+        if re.fullmatch(r"route (?:[a-z]+ )?channel(?: \d+)? to mixer (?:insert|track) \d+", request):
             return "channel_route_to_mixer"
-    if len(subjects) != 1:
+        return None
+    if len(subjects) != 1 or sum(t.isdigit() for t in tokens) > 1:
         return None
     subject = subjects.pop()
-    if sum(t in _ITEM_WORDS[subject] for t in tokens) != 1 or sum(t.isdigit() for t in tokens) > 1:
-        return None
-    if words & {"param", "parameter", "preset", "editor", "ui", "window", "automate", "clip", "pattern",
-                "note", "marker", "send", "route", "routing", "level", "volume", "meter",
-                "pan", "peak", "record", "undo", "history", "chain", "checkpoint", "version",
-                "slot", "effect", "fx", "plugin", "step"}:
-        return None
+    location, item = _EDIT_TARGETS[subject]
+    # Require the domain on the item or in a location phrase, never just in its new name.
+    command = request.removeprefix(f"in {location} ").removesuffix(f" in {location}").removesuffix(f" on {location}")
+    if command == request and subject != "channel":
+        item = rf"{location} {item}"
+    target = rf"{item}(?: \d+| (?:called|named) {_SHORT_LABEL})?"
+    if command != request:
+        target = rf"(?:{target}|\d+)"
     mute, solo, rename, color, *_ = _COLLECTION_OPS[subject]
-    if words & {"get", "which", "what", "is", "are", "find", "check", "status"}:
-        return None
-    elif set(tokens) & {"tracks", "inserts", "channels", "lanes"}:
-        return None
-    elif words & {"mute", "unmute"}:
-        action = mute
-    elif words & {"solo", "unsolo"}:
-        action = solo
-    elif "rename" in words or ("name" in words and words & {"set", "change"}):
+    toggle = re.fullmatch(
+        rf"(mute|unmute|solo|unsolo) {target}(?: for (?:now|take|moment))?", command,
+    )
+    if toggle:
+        action = solo if "solo" in toggle[1] else mute
+    elif re.fullmatch(rf"i (?:need|want) (?:{_SHORT_LABEL} )?{target} (?:muted|soloed)", command):
+        action = solo if command.endswith("soloed") else mute
+    elif re.fullmatch(rf"{target} needs (?:muting|soloing)", command):
+        action = solo if command.endswith("soloing") else mute
+    elif re.fullmatch(rf"(?:rename|(?:set|change) name of) {target}(?: to {_SHORT_LABEL})?", command):
         action = rename
-    elif "color" in words and words & {"set", "change", "make", "to"}:
+    elif re.fullmatch(rf"(?:set|change) {target} colou?r|(?:(?:set|change) )?{target} colou?r to {_SHORT_LABEL}", command):
+        action = color
+    elif re.fullmatch(rf"(?:make|set|change) colou?r of {target}(?: [a-z]+| to {_SHORT_LABEL})?", command):
         action = color
     else:
         return None

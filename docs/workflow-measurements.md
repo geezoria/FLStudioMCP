@@ -91,11 +91,12 @@ not sampling uncertainty across users.
 |---|---|---|---|
 | Six operations × three domains | 8/18 | 18/18 | +55.6 pp |
 | Alternate wording (`--held`) | 12/18 | 18/18 | +33.3 pp |
-| Independent wording (`--held`, blind) | 3/18 | 9/18 | +33.3 pp |
+| Independent wording (`--held`, blind) | 3/18 | 8/18 | +27.8 pp |
 | Mixed controls | 5/12 | 8/12 | +25.0 pp |
 | Additional review regressions | 5/5 | 5/5 | 0 pp |
 | Second review, specialized queries | 4/4 | 4/4 | 0 pp |
 | Third review, compound edits | 3/3 | 3/3 | 0 pp |
+| Fourth review, qualified requests | 12/12 | 12/12 | 0 pp |
 
 Review caught two errors in the first evaluation. The fader setter expects
 an absolute target, so the control now asks for −2 dB instead of a relative
@@ -110,16 +111,25 @@ to reproduce the repair (0/4 → 4/4). A third review caught three more cases
 where a single setter displaced instrument loading, bulk edits or organizing
 tracks by role. The edit boost now requires a single target and operation.
 Run `python scripts/measure_workflows.py agent --held --pairs 3 --base 2e09123`
-to reproduce that repair (0/3 → 3/3). All three review sets are regression controls.
+to reproduce that repair (0/3 → 3/3).
+
+A fourth review found that words such as “mute” in a request to read pad flags
+or preview a change could still promote a setter. Edits now have to match a
+complete, direct command. The new rules leave qualified requests to ordinary
+search. Run `python scripts/measure_workflows.py agent --held --pairs 3 --base 1f3acce`
+to check all 12 cases (0/12 → 12/12). The narrower rule also lost one previous
+gain on the independent set, a request to solo a lane identified by a descriptive
+name. The score fell from 9/18 to 8/18, still five more correct than main.
+All four review sets are regression controls and do not count as new gains.
 The driver also clears any inherited journal path and disables journal persistence
 in worker processes.
 
 All counts had zero IQR. No correct control was lost. The first two sets were
 written with the initial harness. A separate agent supplied the third without
 seeing the search code, benchmark or proposed ranking rule. It includes more
-implicit verbs. I kept its misses rather than adding rules for those examples.
+implicit verbs. Its misses remain in the score.
 There is no new catalog entry or schema cost for ranking. Peak memory in the
-held-out comparison after review was 92.1 → 90.8 MiB. This rule only gives an intent
+held-out comparison after review was 92.4 → 90.9 MiB. This rule only gives an intent
 boost when the collection is explicit. Slang, filters and complex requests may
 still need another search. It does not execute the top result.
 

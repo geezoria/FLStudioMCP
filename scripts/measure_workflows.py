@@ -115,6 +115,20 @@ channel_load_instrument Load Sytrus as a new channel and rename it Lead
 mixer_bulk unmute mixer insert 1 and insert 2
 mixer_organize set mixer colors based on role
 """
+QUALIFIED = """
+plugin_fpc_pads read FPC pad mute flags on channel 2
+plugin_fpc_pads read pad mute states on an FPC drum channel
+mixer_bulk dry run unmute mixer insert 1
+mixer_bulk unmute mixer track regex ^Drum
+mixer_bulk unmute any mixer insert containing kick
+mixer_bulk unmute mixer insert one, two, three
+project_flp_arrange rename playlist track 4 to Drums in a saved .flp file
+project_flp_arrange rename a playlist lane offline in a copy of a saved .flp project
+channel_load_instrument insert Sytrus as a channel, rename it Lead
+channel_load_instrument insert a Sytrus channel, route it to mixer track 5
+mixer_organize set mixer track colors according to roles
+mixer_organize set mixer insert colors according to roles
+"""
 
 
 def digest(data):
@@ -190,6 +204,7 @@ async def agent(held):
         groups = [
             ("domain", HOLDOUT if held else TUNE), ("control", CONTROL),
             ("review", REVIEW), ("recheck", RECHECK), ("compound", COMPOUND),
+            ("qualified", QUALIFIED),
         ]
         if held:
             groups.append(("blind", BLIND))

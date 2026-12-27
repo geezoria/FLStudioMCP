@@ -374,6 +374,24 @@ def test_ping_flags_outdated_bridge_and_introspect_filters(monkeypatch):
     run(exercise)
 
 
+def test_collection_boost_requires_a_complete_direct_edit():
+    from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
+
+    for edit, expected in (
+        ("mute playlist lane 5", "playlist_mute_track"),
+        ("solo mixer track 6", "mixer_solo"),
+        ("rename channel 2 to Rhodes", "channel_set_name"),
+        ("set mixer insert 3 color to orange", "mixer_set_color"),
+        ("route channel 2 to mixer track 4", "channel_route_to_mixer"),
+    ):
+        assert _collection_intent(_tokenize_raw(edit)) == expected
+        for template in ("inspect {}", "simulate {}", "dry run {}", "can I undo {}",
+                         "create a copy then {}", "{} offline", "{} where the name matches Lead",
+                         "{} in a saved project", "{} and restore the previous state"):
+            query = template.format(edit)
+            assert _collection_intent(_tokenize_raw(query)) is None, query
+
+
 def test_search_distinguishes_tracks_channels_and_their_contents():
     from fl_studio_mcp.tools._toolsets import _collection_intent, _tokenize_raw
 
@@ -389,6 +407,9 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                   "solo mixer track 2 or 3", "mute mixer insert 2, 4", "rename every playlist lane",
                   "rename mixer track kick and track snare", "set mixer track color based on name",
                   "add a channel then rename it", "mute mixer insert 1 through 5",
+                  "show plugin on mixer track 3", "show step 3 on channel 5", "channel color",
+                  "rename track 2 to Mixer", "i need every mixer track muted",
+                  "route each channel to mixer insert 4", "in the mixer mute 1, 2",
                   "display plugin metadata on mixer insert 2", "list all playlist track groups"):
         assert _collection_intent(_tokenize_raw(query)) is None
 
@@ -413,6 +434,18 @@ def test_search_distinguishes_tracks_channels_and_their_contents():
                 ("Load Sytrus as a new channel and rename it Lead", "channel_load_instrument"),
                 ("unmute mixer insert 1 and insert 2", "mixer_bulk"),
                 ("set mixer colors based on role", "mixer_organize"),
+                ("read FPC pad mute flags on channel 2", "plugin_fpc_pads"),
+                ("read pad mute states on an FPC drum channel", "plugin_fpc_pads"),
+                ("dry run unmute mixer insert 1", "mixer_bulk"),
+                ("unmute mixer track regex ^Drum", "mixer_bulk"),
+                ("unmute any mixer insert containing kick", "mixer_bulk"),
+                ("unmute mixer insert one, two, three", "mixer_bulk"),
+                ("rename playlist track 4 to Drums in a saved .flp file", "project_flp_arrange"),
+                ("rename a playlist lane offline in a copy of a saved .flp project", "project_flp_arrange"),
+                ("insert Sytrus as a channel, rename it Lead", "channel_load_instrument"),
+                ("insert a Sytrus channel, route it to mixer track 5", "channel_load_instrument"),
+                ("set mixer track colors according to roles", "mixer_organize"),
+                ("set mixer insert colors according to roles", "mixer_organize"),
             ):
                 result = await client.call_tool("fl_search_tools", {"query": query})
                 first = result.structured_content["tools"][0]
