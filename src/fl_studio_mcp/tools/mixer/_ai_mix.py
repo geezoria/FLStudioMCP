@@ -2283,9 +2283,18 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             if not target_cp:
                 return {"ok": False, "error": "Missing mix checkpoint"}
             try:
-                out_rb = pkg.mix_session.restore(target_cp)
+                # The mix diff normally tolerates float noise. Use the actual
+                # checkpoint precision for a ceiling we attempted to change.
+                exact_control = None
+                if limiter_touched:
+                    exact_control = dict(index=0, slot=init_limiter["slot"], param=init_limiter["param"],
+                                         **init_limiter["guard"])
+                out_rb = pkg.mix_session.restore(target_cp, exact_control=exact_control)
                 if out_rb.get("ok") is not True:
                     reason = out_rb.get("error") or out_rb.get("verification_error") or "Mixer differences remain"
+                    if out_rb.get("remaining"):
+                        first = out_rb["remaining"][0]
+                        reason = f"{reason} ({first['field']}, got {first['before']}, expected {first['after']})"
                     return {**out_rb, "ok": False, "error": f"{target_cp}: {reason}"}
                 # mix_session already verified the full plugin diff. Never
                 # overwrite that result with a separate discovery reading.

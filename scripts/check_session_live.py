@@ -473,23 +473,40 @@ async def check_mix(pid, bridge, call):
 
     def record_batch(actions):
         restores.extend(p for a, p in actions if a == "plugins.setParam")
-        return batch(actions)
+        replies = batch(actions)
+        if miss and restores:
+            for (action, p), reply in zip(actions, replies, strict=True):
+                if action == "plugins.params" and p["index"] == 0 and p["slot"] == limiter["slot"]:
+                    row = next(r for r in reply["result"]["params"] if r["idx"] == limiter["param"])
+                    assert row["value"] == limiter["value"]
+                    row["value"] -= 2**-21
+                    injected.append(row["value"])
+        return replies
 
     def drive(**callbacks):
         scratch(pid)
         assert callbacks["apply_fn"]([{"kind": "limiter_ceiling_db", "after_db": -1.}])["ok"]
         current = _ai_mix._find_master_limiter_ceiling(bridge, _parse_display)
         assert abs(current["ceiling_db"] + 1.) < .1, current
-        assert callbacks["restore_fn"](None)["ok"]
+        outcome = callbacks["restore_fn"](None)
+        assert outcome["ok"] == (not miss), outcome
+        if miss:
+            assert injected and str(injected[0]) in outcome["error"], outcome
+            return {"ok": False, "rollback_error": outcome["error"], "error": outcome["error"]}
         return {"ok": True, "rolled_back_to_best": True}
 
     try:
-        with (replace.object(closed_loop_mix, "converge_multitrack_mix", drive),
-              replace.object(bridge, "call", record), replace.object(bridge, "call_batch", record_batch)):
-            await call("mixer_converge_mix", mode="full", dry_run=False)
-        assert len(restores) == 1 and restores[0]["expected_label"] == limiter["guard"]["expected_label"], restores
-        assert not mix_session.diff("BeforeCeiling")["changes"]
-        print("PASS real Master ceiling 0 to -1 dB and one guarded restore, forced decision", flush=True)
+        for miss in (False, True):
+            restores.clear()
+            injected = []
+            with (replace.object(closed_loop_mix, "converge_multitrack_mix", drive),
+                  replace.object(bridge, "call", record), replace.object(bridge, "call_batch", record_batch)):
+                outcome = await call("mixer_converge_mix", mode="full", dry_run=False, failure=miss)
+            assert outcome["rolled_back_to_best"] == (not miss)
+            assert len(restores) == 1 and restores[0]["expected_label"] == limiter["guard"]["expected_label"], restores
+            assert not mix_session.diff("BeforeCeiling")["changes"]
+            assert _ai_mix._find_master_limiter_ceiling(bridge, _parse_display)["value"] == limiter["value"]
+            print("PASS real Master ceiling 0 to -1 dB and one guarded restore, simulated residual", miss, flush=True)
     finally:
         scratch(pid)
         assert mix_session.restore("BeforeCeiling")["ok"]

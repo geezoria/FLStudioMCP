@@ -84,6 +84,24 @@ def mixer(tmp_path, monkeypatch):
     return client
 
 
+@pytest.mark.parametrize("mismatch", [None, "expected_name", "expected_label", "expected_count", "param", "slot"])
+def test_exact_restore_scopes_precision_to_guarded_parameter(mixer, mismatch):
+    ms.save("Initial")
+    mixer.param += 2**-21
+    mixer.track["pan"] += 2**-21
+    assert not ms.restore("Initial")["changes"] and not mixer.writes
+    identity = dict(index=1, slot=2, param=131, expected_name="EQ", expected_count=132, expected_label="P131")
+    if mismatch:
+        identity[mismatch] = {"expected_count": 131, "param": 130, "slot": 3}.get(mismatch, "Other")
+    result = ms.restore("Initial", exact_control=identity)
+    if mismatch:
+        assert not result["ok"] and not mixer.writes
+    else:
+        assert result["ok"] and mixer.param == .4
+        assert [action for action, _ in mixer.writes] == ["plugins.setParam"]
+    assert mixer.track["pan"] == .1 + 2**-21
+
+
 @pytest.mark.parametrize("bad", [-1, 1.01, True])
 @pytest.mark.parametrize("operation", ["capture", "restore"])
 def test_invalid_checkpoint_plugin_value(mixer, operation, bad):

@@ -207,12 +207,12 @@ _CONTROLS = {"name": ("setName", "name"), "color": ("setColor", "color"),
              "slots_enabled": ("setSlotsEnabled", "enabled")}
 
 
-def _changes(before, after, *, restoring=False):
+def _changes(before, after, *, restoring=False, exact_param=None):
     """Yield live field differences and an optional action to reach 'after'."""
     changes = []
 
-    def add(track_index, field, old, new, action=None, **params):
-        if old == new or (isinstance(old, float) and isinstance(new, float)
+    def add(track_index, field, old, new, action=None, *, exact=False, **params):
+        if old == new or (not exact and isinstance(old, float) and isinstance(new, float)
                           and math.isclose(old, new, abs_tol=1e-6, rel_tol=1e-6)):
             return
         row = {"track": int(track_index), "field": field, "before": old, "after": new}
@@ -278,6 +278,7 @@ def _changes(before, after, *, restoring=False):
                     continue
                 add(track, field+"."+right["name"], left["value"], right["value"],
                     None if changed_layout else "plugins.setParam",
+                    exact=exact_param == (track, int(slot), int(idx)),
                     index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"],
                     expected_name=old["name"], expected_count=len(old["params"]), expected_label=left["name"])
     before_channels, after_channels = before.get("channel_routes"), after.get("channel_routes")
@@ -314,20 +315,34 @@ def diff(name, other=None):
     return {"from": name, "to": other or "live", "changes": [r for r, _ in _changes(before, after)]}
 
 
-def restore(name, dry_run=False):
+def restore(name, dry_run=False, *, exact_control=None):
+    """Optionally require an exact checkpoint match for a guarded plugin control."""
     saved = _load(name)
     for track in saved["tracks"].values():
         _validate_fx_controls(track)
+    exact_param = None
+    if exact_control is not None:
+        track, slot, param = (exact_control[k] for k in ("index", "slot", "param"))
+        fx = saved["tracks"].get(str(track), {}).get("slots", {}).get(str(slot), {})
+        params = fx.get("params", {})
+        if (not saved["include_plugin_params"] or fx.get("name") != exact_control["expected_name"]
+                or len(params) != exact_control["expected_count"]
+                or params.get(str(param), {}).get("name") != exact_control["expected_label"]):
+            return {"ok": False, "error": "Checkpoint does not contain the expected plugin control"}
+        exact_param = (track, slot, param)
     channel_indices = saved.get("channel_routes", ())
     scoped = saved.get("scoped_tracks")
 
     def read_live():
         return capture(saved["include_plugin_params"], channel_indices, track_indices=scoped)
 
+    def compare(current):
+        return _changes(current, saved, restoring=True, exact_param=exact_param)
+
     live = read_live()
     if saved["project"] and live["project"] and saved["project"] != live["project"]:
         return {"ok": False, "error": "The current project title differs from the checkpoint"}
-    plan = _changes(live, saved, restoring=True)
+    plan = compare(live)
     response = {"name": name, "dry_run": dry_run, "changes": [r for r, _ in plan]}
     if dry_run:
         mismatches = [row for row, _ in plan if row.get("error")]
@@ -340,7 +355,7 @@ def restore(name, dry_run=False):
     try:
         if solos:
             list(_actions(client, solos))
-            plan = _changes(read_live(), saved, restoring=True)
+            plan = compare(read_live())
         actions = [action for _, action in plan if action and action[0] != "mixer.solo"]
         # Remove obsolete sends before enabling new routes to avoid transient feedback.
         actions.sort(key=lambda a: 0 if a[0] == "mixer.route" and not a[1]["enabled"] else 1)
@@ -348,7 +363,7 @@ def restore(name, dry_run=False):
     except Exception as exc:
         response["error"] = str(exc)
     try:
-        remaining = [r for r, _ in _changes(read_live(), saved, restoring=True)]
+        remaining = [r for r, _ in compare(read_live())]
     except Exception as exc:
         return {**response, "ok": False, "verification_error": str(exc)}
     return {**response, "ok": not remaining and "error" not in response, "remaining": remaining}
