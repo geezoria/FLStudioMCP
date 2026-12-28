@@ -389,18 +389,8 @@ class FlpTransactionManager:
             tx = self._get_tx(tx_id)
             if validate_for_commit is not None:
                 validate_for_commit()
-            counts, op_names = _pkg()._summarize_ops(tx.ops)
+            out = _pkg()._tx_summary(tx)
             path = tx.path
-            out: dict[str, Any] = {
-                "ok": True, "tx_id": tx.tx_id, "path": str(path), "project_path": str(path),
-                "label": tx.label, "created": tx.created, "beats_per_bar": tx.beats_per_bar,
-                "base_sha256": tx.base_sha256, "op_count": len(op_names),
-                "ops": counts, "op_sequence": op_names, "clock_schema_version": tx.clock_schema_version,
-            }
-            if tx.asset_missing:
-                out["asset_missing"], out["missing_assets"] = True, list(tx.missing_assets)
-            if tx.needs_repreview:
-                out["needs_repreview"] = True
         with contextlib.suppress(Exception):
             if validate_for_commit is None:
                 out["current_head"] = self.list_versions(path).get("head")
