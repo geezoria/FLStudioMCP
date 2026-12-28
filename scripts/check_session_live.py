@@ -743,12 +743,63 @@ async def check_mix(pid, bridge, call):
                 return {"ok": False, "error": str(exc)}
         raise AssertionError("Accepted a changed Master layout")
 
+    def interrupt_preflight(**callbacks):
+        scratch(pid)
+        loc = dict(index=0, slot=limiter["slot"], location="mixer")
+        gain = next(i for i, label in limiter["layout"] if label == "Gain")
+        if trim:
+            assert callbacks["apply_fn"]([dict(kind="master_volume_db", track=0, after_db=-4.)])["ok"]
+            assert abs(direct("mixer.trackInfo", track=0)["volume_db"] + 4.) < .1
+        # A separate edit outside the convergence call, on the real scratch
+        # limiter. Only the single bad reading below is synthetic.
+        direct("plugins.setParam", **loc, param=gain, value=.375, expected_label="Gain",
+               expected_count=len(limiter["layout"]), expected_name="Fruity Limiter")
+        rejected = direct("plugins.setParamValue", **loc, param=limiter["param"], target="-1 dB",
+                          **dict(limiter["guard"], expected_name="Other FX"), report_rejection=True)
+        assert rejected.get("not_run") is True and rejected["ok"] is False, rejected
+        injected = []
+
+        def intercept(action, **p):
+            scratch(pid)
+            if action.startswith("plugins.set"):
+                probes.append(action)
+                raise AssertionError("Unexpected plugin write")
+            reply = direct(action, **p)
+            if action == "plugins.params" and p["index"] == 0 and p["slot"] == limiter["slot"]:
+                row = next(r for r in reply["params"] if r["idx"] == gain)
+                assert row["value"] == .375
+                injected.append(gain)
+                row["value"] = -1
+            return reply
+
+        with replace.object(bridge, "call", intercept):
+            try:
+                callbacks["apply_fn"]([dict(kind="limiter_ceiling_db", after_db=-1.)])
+            except ValueError as exc:
+                assert injected == [gain] and "Invalid value" in str(exc)
+            else:
+                raise AssertionError("Accepted a missing limiter reading")
+        result = callbacks["restore_fn"](None)
+        assert not result["ok"] and "Gain" in result["error"], result
+        return {"ok": False, "error": "interrupted preflight", "rollback_error": result["error"]}
+
     try:
         probes = []
         with replace.object(closed_loop_mix, "converge_multitrack_mix", reject_changed_layout):
             failed = await call("mixer_converge_mix", mode="full", dry_run=False, failure=True)
         assert not probes and "limiter changed" in failed["error"] and not mix_session.diff("BeforeCeiling")["changes"]
         print("PASS simulated Master sibling rename, no real-unit probes or changes", flush=True)
+        for trim in (False, True):
+            miss = False
+            restores.clear()
+            with (replace.object(closed_loop_mix, "converge_multitrack_mix", interrupt_preflight),
+                  replace.object(bridge, "call_batch", record_batch)):
+                outcome = await call("mixer_converge_mix", mode="full", dry_run=False, failure=True)
+            assert not probes and not restores and outcome["rollback_error"] and not outcome["rolled_back_to_best"]
+            changes = mix_session.diff("BeforeCeiling")["changes"]
+            assert len(changes) == 1 and changes[0]["field"].endswith(".Gain") and changes[0]["after"] == .375, changes
+            assert mix_session.restore("BeforeCeiling")["ok"]
+            print("PASS real Gain preserved, refused probe, reported residual, fader trim", trim, flush=True)
         for miss in (False, True):
             restores.clear()
             injected = []

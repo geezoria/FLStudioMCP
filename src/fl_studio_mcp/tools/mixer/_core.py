@@ -889,7 +889,12 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         """
         client = _pkg().get_client()
         result = client.call("mixer.setVolumeDb", track=track, db=db)
+        if result.get("ok") is False:
+            return result
         info = client.call("mixer.trackInfo", track=result["track"])
+        if info.get("ok") is False:
+            # A rejected readback cannot retract the earlier fader write.
+            return {"ok": False, "error": info.get("error") or "Could not read the applied fader"}
         shown = info.get("volume_db")
         expected = result.get("expected_db")
         info["clamped"] = result.get("clamped", False)

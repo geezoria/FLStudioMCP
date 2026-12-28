@@ -328,8 +328,32 @@ def diff(name, other=None):
     return {"from": name, "to": other or "live", "changes": [r for r, _ in _changes(before, after)]}
 
 
-def restore(name, dry_run=False, *, exact_control=None):
-    """Optionally require an exact checkpoint match for a guarded plugin control."""
+def _control_reset(client, live, saved, control):
+    """Read the entire label map, but only the value we can actually reset."""
+    track, slot, param = (control[k] for k in ("index", "slot", "param"))
+    loc = dict(index=track, slot=slot, location="mixer")
+    fx = saved["tracks"][str(track)]["slots"][str(slot)]
+    current = live["tracks"][str(track)]["slots"].get(str(slot))
+    if not current or current["name"] != fx["name"]:
+        raise ValueError("Master limiter slot changed before recovery")
+    order = tuple(i for i, _ in control["layout"])
+    sparse = any(i != pos for pos, i in enumerate(order))
+    name, count, rows, _ = next(inventories(client, [loc], resetting={param}, order=order, direct=sparse))
+    if (name != fx["name"] or count != len(fx["params"])
+            or tuple((p["idx"], p["name"]) for p in rows) != control["layout"]):
+        raise ValueError("Master limiter layout changed before recovery")
+    old = next(p["value"] for p in rows if p["idx"] == param)
+    new = fx["params"][str(param)]["value"]
+    if old == new:
+        return []
+    label = control["expected_label"]
+    row = dict(track=track, field=f"slots.{slot}.params.{param}.{label}", before=old, after=new)
+    params = dict(**loc, param=param, value=new, expected_name=name, expected_count=count, expected_label=label)
+    return [(row, ("plugins.setParam", params))]
+
+
+def restore(name, dry_run=False, *, exact_control=None, only_fields=None):
+    """Limit automatic writes to dispatched controls. Always verify the full checkpoint."""
     saved = _load(name)
     for track in saved["tracks"].values():
         _validate_fx_controls(track)
@@ -347,15 +371,30 @@ def restore(name, dry_run=False, *, exact_control=None):
     def compare(current):
         return _changes(current, saved, restoring=True, exact_param=exact_param)
 
-    live = read_live()
+    live = read_live() if only_fields is None else capture(False, channel_indices, track_indices=scoped)
     if saved["project"] and live["project"] and saved["project"] != live["project"]:
         return {"ok": False, "error": "The current project title differs from the checkpoint"}
     plan = compare(live)
+    control_error = None
+    if only_fields is not None:
+        # A full-mix EQ action sets all three knobs of one band. Never admit
+        # slot switches, routes or other producers' changes to this plan.
+        plan = [(row, action) for row, action in plan if action and
+                (row.get("track"), row["field"].rsplit(".", 1)[0]) in only_fields]
+        if exact_control is not None and (exact_control["index"], "ceiling") in only_fields:
+            try:
+                plan.extend(_control_reset(get_client(), live, saved, exact_control))
+            except Exception as exc:
+                # Still undo earlier mixer edits when a plugin becomes unreadable.
+                control_error = str(exc)
     response = {"name": name, "dry_run": dry_run, "changes": [r for r, _ in plan]}
+    if control_error is not None:
+        response["error"] = control_error
     if dry_run:
         mismatches = [row for row, _ in plan if row.get("error")]
-        return {**response, "ok": not mismatches, **({"remaining": mismatches} if mismatches else {})}
-    if not plan:
+        return {**response, "ok": not mismatches and control_error is None,
+                **({"remaining": mismatches} if mismatches else {})}
+    if not plan and only_fields is None:
         return {**response, "ok": True}
     client = get_client()
     # Solo changes can alter mutes on other tracks. Re-read those after soloing.

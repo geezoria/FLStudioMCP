@@ -88,6 +88,18 @@ def test_full_mix_restore(monkeypatch, rack, route, fault):
     rack.fault = fault
     rack.display = fault in ("changed", "swap-on-write")
     measurements = []
+    probes = []
+    send = rack.call
+
+    def call(action, **p):
+        if fault == "changed" and action == "plugins.setParamValue":
+            # The changed ceiling belongs to this run only after an actual dispatch.
+            probes.append(p["param"])
+            rack.values[0] = .44
+            return {"value": .44, "verified": True}
+        return send(action, **p)
+
+    monkeypatch.setattr(rack, "call", call)
 
     def perturb():
         if fault in ("replace", "relabel"):
@@ -95,8 +107,6 @@ def test_full_mix_restore(monkeypatch, rack, route, fault):
                 rack.name = "Other FX"
             rack.labels[0] = "Gain"
             rack.values[0] = .63
-        if fault == "changed":
-            rack.values[0] = .44
         if fault == "expanded":
             rack.labels.append("Extra")
             rack.values[:] = [.63, .18]
@@ -105,10 +115,11 @@ def test_full_mix_restore(monkeypatch, rack, route, fault):
         measurements.append(True)
         if len(measurements) == 2:
             perturb()
-        return {"integrated_lufs": -8., "true_peak_dbtp": -2., "low_end_correlation": .9}
+        return {"integrated_lufs": -8., "true_peak_dbtp": .5 if fault == "changed" else -2.,
+                "low_end_correlation": .9}
 
     def driver(**callbacks):
-        if fault == "swap-on-write":
+        if fault in ("swap-on-write", "changed"):
             result = callbacks["apply_fn"]([{"kind": "limiter_ceiling_db", "after_db": -1.}])
             if result.get("ok") is False:
                 raise RuntimeError(result["error"])
@@ -133,6 +144,7 @@ def test_full_mix_restore(monkeypatch, rack, route, fault):
         assert result["rolled_back_to_best"] and result["ok"] == (route != "exception"), result
         assert rack.values == [.850000123]
         assert len(rack.writes) == int(fault == "changed")
+        assert probes == ([0] if fault == "changed" else [])
 
 
 @pytest.mark.parametrize("display", [True, False])
@@ -590,7 +602,7 @@ def test_master_layout(monkeypatch, rack, peak, case):
 @pytest.mark.parametrize("initial_db", [-20., 0.])
 @pytest.mark.parametrize("fault", [
     "throw", "negative", "persistent", "bypass", "manual-ceiling", "lost", "cancelled",
-    "guard", "getter", "readback", "stale-name",
+    "guard", "getter", "readback", "stale-name", "lost-sibling", "lost-layout", "lost-target",
 ])
 def test_full_mix_preflight(monkeypatch, rack, initial_db, fault):
     """Run the planner. A rejected ceiling probe must never undo a producer's edit."""
@@ -605,6 +617,7 @@ def test_full_mix_preflight(monkeypatch, rack, initial_db, fault):
     setters = []
     reads = 0
     triggered = []
+    lost = fault.startswith("lost")
 
     def call(action, **p):
         nonlocal reads, gain, bypass
@@ -622,7 +635,7 @@ def test_full_mix_preflight(monkeypatch, rack, initial_db, fault):
             raise getattr(protocol, "CommandNotRun", protocol.RPCError)(action, "read cancelled")
         if action == "plugins.params":
             reads += 1
-            if reads == 4 and fault not in ("lost", "cancelled", "guard", "getter", "readback"):
+            if reads == 4 and not lost and fault not in ("cancelled", "guard", "getter", "readback"):
                 triggered.append(True)
                 rack.values[1] = .33
                 if fault == "bypass":
@@ -633,12 +646,22 @@ def test_full_mix_preflight(monkeypatch, rack, initial_db, fault):
                     rack.labels[1] = "Changed Drive"
                 if fault == "throw":
                     raise OSError("transient read")
-        if action == "plugins.setParamValue" and fault in ("lost", "cancelled", "guard", "getter"):
+        if action == "plugins.setParamValue" and (lost or fault in ("cancelled", "guard", "getter")):
             triggered.append(True)
             rack.values[:] = [.73, .33]
             if fault == "cancelled":
                 raise getattr(protocol, "CommandNotRun", protocol.RPCError)(action, "cancelled")
-            if fault == "lost":
+            if lost:
+                if fault == "lost-layout":
+                    rack.labels[1] = "Other"
+                if fault == "lost-target":
+                    rack.values[0] = -1
+                if fault == "lost-sibling":
+                    def broken(i, *_):
+                        if i == 1:
+                            raise ValueError("unreadable sibling")
+                        return rack.values[i]
+                    monkeypatch.setattr(bridge.plugins, "getParamValue", broken)
                 raise TimeoutError("probe reply lost")
             with monkeypatch.context() as m:
                 if fault == "guard":
@@ -664,18 +687,18 @@ def test_full_mix_preflight(monkeypatch, rack, initial_db, fault):
         assert not triggered and rack.values == [.85, .41] and result["rolled_back_to_best"]
         return
     assert triggered and not result["ok"] and result.get("error"), result
-    assert rack.values == ([.73, .33] if fault in ("manual-ceiling", "cancelled", "guard", "getter")
-                           else [.85, .33]), (setters, result)
+    expected = .73 if fault in ("manual-ceiling", "cancelled", "guard", "getter", "lost-layout") else .85
+    assert rack.values == ([-1, .33] if fault == "lost-target" else [expected, .33]), (setters, result)
     assert bypass == (fault == "bypass") and not rack.enabled
     assert gain == initial_db
     assert [a for a, _ in setters if a.startswith("mixer.")] == (
         [] if initial_db == -20. else ["mixer.setVolumeDb", "mixer.setVolume"])
-    assert [(i, v) for _, i, v in rack.writes] == ([(0, .85)] if fault == "lost" else [])
+    assert [(i, v) for _, i, v in rack.writes] == ([(0, .85)] if fault in ("lost", "lost-sibling") else [])
     assert not result["rolled_back_to_best"] and result.get("rollback_error"), result
 
 
 @pytest.mark.parametrize("field", ["pan", "stereo_separation", "eq", "volume"])
-@pytest.mark.parametrize("failure", ["cancelled", "lost", "failed", "after-best", "after-reset"])
+@pytest.mark.parametrize("failure", ["cancelled", "rejected", "lost", "failed", "after-best", "after-reset"])
 def test_full_mix_scope(monkeypatch, rack, field, failure):
     """Scope belongs to a checkpoint. Include uncertain writes, exclude later rejected ones."""
     from fl_studio_mcp import protocol
@@ -703,13 +726,15 @@ def test_full_mix_scope(monkeypatch, rack, field, failure):
             controls["volume"] = p["volume"]
         if action == setter:
             attempts.append(action)
-            cancel = failure == "cancelled" or failure.startswith("after-") and len(attempts) > 1
+            cancel = len(attempts) == {"cancelled": 1, "rejected": 1, "after-best": 2, "after-reset": 3}.get(failure)
             if field == "eq":
                 assert p["band"] == 2, "wrong EQ band"
                 bands["2"]["gain"] = .9 if cancel else (.6 if p.get("gain_db") else p[arg])
             else:
                 controls[field] = .9 if cancel else (.6 if field == "volume" else p[arg])
             if cancel:
+                if failure == "rejected":
+                    return {"ok": False, "not_run": True, "error": "setter rejected"}
                 raise getattr(protocol, "CommandNotRun", protocol.RPCError)(action, "unpublished")
             if len(attempts) == 1 and failure == "lost":
                 raise TimeoutError("unknown setter outcome")
@@ -718,7 +743,9 @@ def test_full_mix_scope(monkeypatch, rack, field, failure):
     def drive(**cb):
         initial.append(cb["measure_fn"]()["snapshot"])
         try:
-            cb["apply_fn"]([act])
+            applied = cb["apply_fn"]([act])
+            if failure == "rejected":
+                assert applied == {"ok": False, "error": "setter rejected"}
             if failure == "after-best":
                 initial.append(cb["measure_fn"]()["snapshot"])
             if failure == "after-reset":
@@ -740,7 +767,8 @@ def test_full_mix_scope(monkeypatch, rack, field, failure):
     expected = old if failure in ("lost", "failed") else .9
     assert (bands["2"]["gain"] if field == "eq" else controls[field]) == expected
     assert bands["0"]["gain"] == .7 and rack.values == [.66] and not rack.writes
-    assert len(attempts) == {"cancelled": 1, "lost": 2, "failed": 2, "after-best": 2, "after-reset": 3}[failure]
+    assert len(attempts) == {"cancelled": 1, "rejected": 1, "lost": 2, "failed": 2,
+                             "after-best": 2, "after-reset": 3}[failure]
 
 
 @pytest.mark.parametrize("key", ["idx", "index", "separate"])

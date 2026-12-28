@@ -2018,7 +2018,10 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         scoped_tracks = sorted({0, *(t["track"] for t in tracks_spec)})
         init_limiter = _find_master_limiter_ceiling(client, pkg._parse_display, full_layout=not dry_run)
         limiter_snapshots: dict[str, dict[str, Any]] = {}
-        limiter_touched = False
+        # A checkpoint describes everything we must verify, but it doesn't
+        # authorize undoing producer edits to controls we never sent.
+        dispatches: list[tuple[int, str]] = []
+        positions: dict[str, int] = {}
 
         init_cp = None
         expected_control = None
@@ -2037,6 +2040,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         "rolled_back_to_best": False, "error": str(exc)}
             if init_limiter is not None:
                 limiter_snapshots[init_cp] = init_limiter
+            positions[init_cp] = 0
             client.call("project.saveUndo", name="fLMCP converge multi-track mix")
 
         snap_counter = [0]
@@ -2189,6 +2193,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     )
                     if cur_limiter is not None:
                         limiter_snapshots[snap_tag] = cur_limiter
+                    positions[snap_tag] = len(dispatches)
 
             stereo_imb = float(_finite_float(listen.get("stereo_imbalance_db")) or 0.0)
             stereo_bias = float(_finite_float(listen.get("stereo_lr_bias_db")) or 0.0)
@@ -2225,37 +2230,56 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 meas_out["limiter_ceiling_db"] = cur_limiter_db
             return meas_out
 
+        def _dispatch(action, field, send, /, *args, **kwargs):
+            from ...protocol import CommandNotRun
+
+            dispatches.append((kwargs.get("track", 0), field))
+            try:
+                reply = send(*args, **kwargs)
+            except CommandNotRun as exc:
+                # The fader/EQ write can succeed before a *readback* is cancelled.
+                if exc.action == action:
+                    dispatches.pop()
+                raise
+            if isinstance(reply, dict) and reply.get("ok") is False and reply.get("not_run") is True:
+                dispatches.pop()
+            return reply
+
         def _apply_full(actions: list[dict[str, Any]]) -> dict[str, Any]:
-            nonlocal limiter_touched
             master_trimmed_down = False
             for act in actions:
                 kind = act.get("kind")
                 if kind == "eq_band":
-                    r = _apply_eq(
+                    band = int(act["band"])
+                    r = _dispatch(
+                        "mixer.setEQBand", f"eq.{band}", _apply_eq,
                         track=int(act["track"]),
-                        band=int(act["band"]),
+                        band=band,
                         freq_hz=float(act["freq_hz"]),
                         gain_db=float(act["after_db"]),
                         bandwidth=float(act.get("bandwidth", 0.5)),
                     )
                 elif kind in ("gain_db", "master_volume_db"):
                     t_id = int(act["track"])
-                    r = _apply_gain(track=t_id, gain_db=float(act["after_db"]))
+                    r = _dispatch("mixer.setVolumeDb", "volume", _apply_gain,
+                                  track=t_id, gain_db=float(act["after_db"]))
                     if kind == "master_volume_db" and t_id == 0:
                         delta_v = _finite_float(act.get("delta_db"))
                         if delta_v is not None and delta_v < -0.05:
                             master_trimmed_down = True
                 elif kind == "pan":
-                    r = tool_refs["mixer_set_pan"](track=int(act["track"]), pan=float(act["after"]))
+                    r = _dispatch("mixer.setPan", "pan", tool_refs["mixer_set_pan"],
+                                  track=int(act["track"]), pan=float(act["after"]))
                 elif kind == "stereo_separation":
-                    r = tool_refs["mixer_set_stereo_separation"](track=int(act["track"]), separation=float(act["after"]))
+                    r = _dispatch("mixer.setStereoSep", "stereo_separation", tool_refs["mixer_set_stereo_separation"],
+                                  track=int(act["track"]), separation=float(act["after"]))
                 elif kind == "limiter_ceiling_db":
                     target_ceil = float(act["after_db"])
                     lim = _checked_limiter()
                     if lim is not None:
-                        limiter_touched = True
-                        r = client.call(
-                            "plugins.setParamValue",
+                        r = _dispatch(
+                            "plugins.setParamValue", "ceiling", client.call, "plugins.setParamValue",
+                            report_rejection=True,
                             index=0,
                             slot=lim["slot"],
                             location="mixer",
@@ -2290,7 +2314,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                                 "ok": False,
                                 "error": "No Master limiter plugin found to adjust ceiling_db and Master fader is already at floor",
                             }
-                        r = _apply_gain(track=0, gain_db=target_m_vol)
+                        r = _dispatch("mixer.setVolumeDb", "volume", _apply_gain, track=0, gain_db=target_m_vol)
                         if not (isinstance(r, dict) and r.get("ok") is False):
                             limiter_fallback_used[0] = "master_volume_db"
                             warn_msg = (
@@ -2314,7 +2338,11 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             try:
                 # The mix diff normally tolerates float noise. Use the actual
                 # checkpoint precision for a ceiling we attempted to change.
-                out_rb = pkg.mix_session.restore(target_cp, exact_control=expected_control if limiter_touched else None)
+                position = positions[target_cp]
+                fields = set(dispatches[position:])
+                limiter_touched = (0, "ceiling") in fields
+                out_rb = pkg.mix_session.restore(target_cp, only_fields=fields,
+                                                 exact_control=expected_control if limiter_touched else None)
                 if out_rb.get("ok") is not True:
                     reason = out_rb.get("error") or out_rb.get("verification_error") or "Mixer differences remain"
                     if out_rb.get("remaining"):
@@ -2336,6 +2364,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                                               param=saved["param"], value=saved["value"], **saved["guard"])
                         if written.get("ok") is False or _checked_limiter()["value"] != saved["value"]:
                             raise ValueError(written.get("error") or "Master limiter restore not verified")
+                del dispatches[position:]
                 return out_rb
             except Exception as exc:
                 return {"ok": False, "error": f"{target_cp}: {exc}"}

@@ -2408,6 +2408,20 @@ def h_plugins_set_param_value(p):
     """Set a parameter to a real-unit value ("-6 dB", "2.5 kHz", "30%") by searching the
     normalized value whose display text matches. FL's display string updates inside the
     callback, so the whole search runs in this one call."""
+    attempted = [False]
+    report = p.get("report_rejection") is True
+    try:
+        result = _set_param_value(p, attempted)
+    except Exception as exc:
+        if attempted[0] or not report:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
+    if report and not attempted[0] and result.get("ok") is False:
+        return dict(result, not_run=True)
+    return result
+
+
+def _set_param_value(p, attempted):
     target, error = _plugin_target(p)
     if error:
         return error
@@ -2442,12 +2456,9 @@ def h_plugins_set_param_value(p):
                 "hint": "Use a parameter with a recognized unit or set a normalized value with plugin_set_param."}
     shown = {}
 
-    attempted = False
-
     def write(v):
-        nonlocal attempted
         _check_param_target(p, pid, idx, slot, ug)
-        attempted = True
+        attempted[0] = True
         plugins.setParamValue(v, pid, idx, slot, 0, ug)
 
     def read(v):
@@ -2479,7 +2490,7 @@ def h_plugins_set_param_value(p):
                     "verified": _close_enough(reading, *want),
                     "range": [shown[0.], shown[1.]]}
     except Exception as exc:
-        if attempted:
+        if attempted[0]:
             restore(exc)
         raise
     reason = "parameter shows %r and %r at its ends, not a number in %r" % (

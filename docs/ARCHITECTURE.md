@@ -464,13 +464,25 @@ Master limiter discovery still searches 512 controls for the ceiling.
 Full layout checks also compare the remaining IDs and labels with the
 checkpoint, using page offsets only to locate rows.
 
+Full mix convergence records each attempted write and saves a position in
+that list with each checkpoint. Automatic rollback considers only the
+faders, pans, stereo controls, complete EQ bands and limiter ceiling
+dispatched since the selected checkpoint. A cancelled readback leaves the
+write in the list. A verified rollback discards that suffix. The server
+can restore earlier faders even if the ceiling's value or layout becomes
+unreadable. It verifies all saved controls and reports residual differences
+without writing to unrelated controls. Explicit checkpoint restores retain
+their full scope. A manual edit to the very same dispatched control is
+indistinguishable from an unconfirmed write.
+
 Automatic design and variation recovery tracks the controls in each published
 batch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
 could not publish the file or confirmed that FL acknowledged a replacement
 no-op. A missing reply alone leaves execution uncertain. Recovery includes
 those uncertain controls and excludes commands known never to have run.
 For automated recovery the server also requests `report_rejection` on
-`plugins.setParam`. The bridge returns an application error with `not_run`
+`plugins.setParam` and the full mix's real-unit `plugins.setParamValue`.
+The bridge returns an application error with `not_run`
 only if the read-only guard refused the edit before entering the setter.
 Refusals never erase earlier writes to the same address. An exception in
 the setter leaves execution uncertain, even if the message looks identical.
