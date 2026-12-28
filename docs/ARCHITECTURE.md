@@ -475,6 +475,14 @@ without writing to unrelated controls. Explicit checkpoint restores retain
 their full scope. A manual edit to the very same dispatched control is
 indistinguishable from an unconfirmed write.
 
+Automatic recovery passes the dispatched `recovery_fields` and optional
+limiter `recovery_slot` on the existing `mixer.checkpointTrack` read.
+Unrelated FX getters cannot block the reset. A missing limiter identity
+blocks the ceiling reset while allowing independent fader recovery.
+Initial capture and final verification still read the complete checkpoint.
+An older bridge ignores the options and can fail recovery on a broken FX
+read. Updating both sides enables the narrower read and refusal reporting.
+
 Automatic design and variation recovery tracks the controls in each published
 batch. Accepting a better audition starts a new record for recovery to that
 sound. The outer tool retains a separate record for exceptional recovery to
@@ -483,7 +491,8 @@ could not publish the file or confirmed that FL acknowledged a replacement
 no-op. A missing reply alone leaves execution uncertain. Recovery includes
 those uncertain controls and excludes commands known never to have run.
 For automated recovery the server also requests `report_rejection` on
-`plugins.setParam` and the full mix's `plugins.setParamValue` and `mixer.setEQBand`.
+`plugins.setParam` and the full mix's `plugins.setParamValue`, `mixer.setEQBand`,
+`mixer.setVolumeDb`, `mixer.setPan` and `mixer.setStereoSep`.
 The EQ preflight ends before the first setter, including a frequency
 probe on older versions of FL. Ordinary EQ requests keep their error handling.
 The bridge returns an application error with `not_run`

@@ -712,7 +712,7 @@ async def check_mix(pid, bridge, call):
         await call("mixer_load_effect", track=0, plugin="Fruity Limiter")
     limiter = _ai_mix._find_master_limiter_ceiling(bridge, _parse_display)
     assert limiter and limiter["plugin"] == "Fruity Limiter" and limiter["ceiling_db"] == 0., limiter
-    mix_session.save("BeforeCeiling", track_indices=[0])
+    mix_session.save("BeforeCeiling", track_indices=[0, 1])
     direct, batch = bridge.call, bridge.call_batch
     restores = []
 
@@ -830,7 +830,47 @@ async def check_mix(pid, bridge, call):
         assert not result["ok"] and "Gain" in result["error"], result
         return {"ok": False, "error": "interrupted preflight", "rollback_error": result["error"]}
 
+    def scoped_recovery(**callbacks):
+        scratch(pid)
+        applied = callbacks["apply_fn"]([
+            dict(kind="master_volume_db", track=0, after_db=-4.),
+            dict(kind="pan", track=1, after=.2),
+            dict(kind="stereo_separation", track=1, after=.25),
+            dict(kind="eq_band", track=1, band=0, freq_hz=220., after_db=-2., bandwidth=.55),
+            dict(kind="limiter_ceiling_db", after_db=-1.),
+        ])
+        assert applied["ok"], applied
+        assert abs(direct("mixer.trackInfo", track=0)["volume_db"] + 4.) < .1
+        track = direct("mixer.trackInfo", track=1)
+        assert abs(track["pan"] - .2) < .01 and abs(track["stereo_separation"] - .25) < .01, track
+        assert abs(direct("mixer.getEQ", track=1)["bands"][0]["gain_db"] + 2.) < .1
+        assert abs(_ai_mix._find_master_limiter_ceiling(bridge, _parse_display)["ceiling_db"] + 1.) < .1
+
+        def intercept(actions):
+            scratch(pid)
+            rows = batch(actions)
+            for (action, p), row in zip(actions, rows, strict=True):
+                if action == "mixer.checkpointTrack" and "recovery_fields" not in p:
+                    row.update(ok=False, error="simulated unrelated FX read failure")
+            return rows
+
+        with replace.object(bridge, "call_batch", intercept):
+            result = callbacks["restore_fn"](None)
+        assert not result["ok"] and "simulated unrelated FX" in result["verification_error"], result
+        return {"ok": False, "error": result["error"], "rollback_error": result["error"]}
+
     try:
+        for action, args in (("mixer.setVolumeDb", {"db": -3.}), ("mixer.setPan", {"pan": .3}),
+                             ("mixer.setStereoSep", {"separation": .4})):
+            scratch(pid)
+            refusal = direct(action, track=999, report_rejection=True, **args)
+            assert refusal["ok"] is False and refusal["not_run"] and "out of range" in refusal["error"]
+        with replace.object(closed_loop_mix, "converge_multitrack_mix", scoped_recovery):
+            result = await call("mixer_converge_mix", mode="full", kick_track=1, dry_run=False, failure=True)
+        assert "simulated unrelated FX" in result["rollback_error"] and not result["rolled_back_to_best"], result
+        assert not mix_session.diff("BeforeCeiling")["changes"]
+        assert _ai_mix._find_master_limiter_ceiling(bridge, _parse_display)["value"] == limiter["value"]
+        print("PASS three range refusals and five real controls restored despite simulated FX failure", flush=True)
         probes = []
         with replace.object(closed_loop_mix, "converge_multitrack_mix", reject_changed_layout):
             failed = await call("mixer_converge_mix", mode="full", dry_run=False, failure=True)
