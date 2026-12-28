@@ -346,7 +346,12 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         actual = rb.get("value")
                         require_normalized(actual, pid)
                         row["readback"] = actual
-                        if not matches_normalized(actual, val):
+                        # Pitcher 26.2.3 truncates Correction Speed to 8 bits
+                        # plus the endpoint. Do not widen other controls' tolerance.
+                        speed_step = (expected_name.casefold() == "pitcher" and lname == "speed"
+                                      and pname.strip().casefold() == "correction speed"
+                                      and actual == int(val * 256) / 256)
+                        if not speed_step and not matches_normalized(actual, val):
                             raise ValueError(f"Requested {val}, read {actual}. Check {pname} before retrying.")
                         row["verified"] = True
                     elif tspec.get("display_hint"):

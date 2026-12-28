@@ -395,7 +395,101 @@ async def check_shape_recovery(pid, synth, client, bridge, call, baseline):
         print("PASS backup display failure, late label change", late_change, "writes", len(written), flush=True)
 
 
-async def check(pid, synth=None):
+async def check_mix(pid, bridge, call):
+    """Exercise the actual controls, with a forced rollback and a lost Pitcher edit."""
+    from fl_studio_mcp import closed_loop_mix, mix_session, vocal_engine
+    from fl_studio_mcp.tools.mixer import _ai_mix, _parse_display
+
+    def slots(track):
+        scratch(pid)
+        return [s for s in bridge.call("mixer.fxSlots", track=track)["slots"] if s["valid"]]
+
+    if not slots(0):
+        await call("mixer_load_effect", track=0, plugin="Fruity Limiter")
+    limiter = _ai_mix._find_master_limiter_ceiling(bridge, _parse_display)
+    assert limiter and limiter["plugin"] == "Fruity Limiter" and limiter["ceiling_db"] == 0., limiter
+    mix_session.save("BeforeCeiling", track_indices=[0])
+    direct, batch = bridge.call, bridge.call_batch
+    restores = []
+
+    def record(action, **p):
+        if action == "plugins.setParam":
+            restores.append(p)
+        return direct(action, **p)
+
+    def record_batch(actions):
+        restores.extend(p for a, p in actions if a == "plugins.setParam")
+        return batch(actions)
+
+    def drive(**callbacks):
+        scratch(pid)
+        assert callbacks["apply_fn"]([{"kind": "limiter_ceiling_db", "after_db": -1.}])["ok"]
+        current = _ai_mix._find_master_limiter_ceiling(bridge, _parse_display)
+        assert abs(current["ceiling_db"] + 1.) < .1, current
+        assert callbacks["restore_fn"](None)["ok"]
+        return {"ok": True, "rolled_back_to_best": True}
+
+    try:
+        with (replace.object(closed_loop_mix, "converge_multitrack_mix", drive),
+              replace.object(bridge, "call", record), replace.object(bridge, "call_batch", record_batch)):
+            await call("mixer_converge_mix", mode="full", dry_run=False)
+        assert len(restores) == 1 and restores[0]["expected_label"] == limiter["guard"]["expected_label"], restores
+        assert not mix_session.diff("BeforeCeiling")["changes"]
+        print("PASS real Master ceiling 0 to -1 dB and one guarded restore, forced decision", flush=True)
+    finally:
+        scratch(pid)
+        assert mix_session.restore("BeforeCeiling")["ok"]
+
+    if not slots(5):
+        await call("mixer_load_effect", track=5, plugin="Pitcher")
+    assert [s["name"] for s in slots(5)] == ["Pitcher"]
+    mix_session.save("BeforeSpeed", track_indices=[5])
+    loc = dict(index=5, slot=0, location="mixer", param=0, expected_name="Pitcher",
+               expected_label="Correction Speed", expected_count=150)
+    targets = [s["normalized"] for s in vocal_engine.PITCH_SPEEDS.values()] + [0., 1.]
+    targets += [(n + off) / 256 for n in (1, 33, 96, 164, 215, 255) for off in (-.01, 0, .49, .99)]
+    try:
+        for value in targets:
+            scratch(pid)
+            direct("plugins.setParam", **loc, value=value)
+            actual = direct("plugins.getParam", **loc)["value"]
+            print("Speed grid", value, actual, flush=True)
+            assert actual == int(value * 256) / 256
+    finally:
+        scratch(pid)
+        assert mix_session.restore("BeforeSpeed")["ok"]
+
+    for preset in [*vocal_engine.PITCH_SPEEDS, None]:
+        ignore = preset is None
+        plan = vocal_engine.plan_vocal_chain(style="modern_pop", pitch_speed=preset or "natural", pitch_correction=True)
+        pitch, = [s for s in plan["chain"] if s["role"] == "pitch_correction"]
+        speed, = [t for t in pitch["param_targets"] if t["logical_name"] == "speed"]
+        isolated = {**plan, "chain": [{**pitch, "param_targets": [speed]}]}
+
+        def intercept(action, **p):
+            scratch(pid)
+            if ignore and action == "plugins.setParam":
+                return {"value": p["value"]}
+            return direct(action, **p)
+
+        try:
+            with (replace.object(vocal_engine, "plan_vocal_chain", return_value=isolated),
+                  replace.object(bridge, "call", intercept)):
+                outcome = await call("mixer_vocal_chain", track=5, pitch_speed=preset or "natural",
+                                     auto_load=False, dry_run=False, failure=ignore)
+            stage, = outcome["applied_stages"]
+            row, = stage["parameters"]
+            print("Pitcher", "ignored" if ignore else "actual", row, flush=True)
+            assert row["matched"] and stage["ok"] == row["verified"] == (not ignore)
+            assert row["readback"] == (1. if ignore else int(speed["value_normalized"] * 256) / 256)
+        finally:
+            scratch(pid)
+            assert mix_session.restore("BeforeSpeed")["ok"]
+            assert not mix_session.diff("BeforeSpeed")["changes"]
+    print("PASS Pitcher Speed and simulated ignored setter with live readback and restore", flush=True)
+
+
+async def check(pid, synth=None, mix=False):
     from mcp.client import Client
     from fl_studio_mcp import bridge_client, mix_session, sound_design, variations
     from fl_studio_mcp.server import build_app
@@ -414,6 +508,8 @@ async def check(pid, synth=None):
                 raise RuntimeError(f"{name}: {str(result.content)[:350]}")
             return data
 
+        if mix:
+            return await check_mix(pid, bridge_client.get_client(), call)
         plan = await call("fl_setup", action="install_bridge", dry_run=True)
         assert plan["controller"]["skipped"] == "fl_running" and all(f["action"] == "keep" for f in plan["files"])
         print("PASS matching scripts, controller skipped while FL runs", flush=True)
@@ -707,6 +803,7 @@ if __name__ == "__main__":
     parser.add_argument("--scratch-pid", type=int, required=True)
     parser.add_argument("--synth", type=int, help="3x Osc index to exercise with FL-only capture")
     parser.add_argument("--builtin-eq", action="store_true", help="Only repeat 120 built-in EQ writes and restore")
+    parser.add_argument("--mix", action="store_true", help="Use Fruity Limiter on Master and Pitcher on insert 5")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Use normal Python mode to keep all assertions")
@@ -718,4 +815,4 @@ if __name__ == "__main__":
         if args.builtin_eq:
             check_builtin_eq(args.scratch_pid)
         else:
-            asyncio.run(check(args.scratch_pid, args.synth))
+            asyncio.run(check(args.scratch_pid, args.synth, args.mix))

@@ -191,3 +191,27 @@ def test_vocal_readback(rack, display, fault):
         assert [p for _, p, _ in rack.writes].count(0) == 1
     if fault in ("ignored", "quantized", "wrong-step"):
         assert row["readback"] == rack.values[0]
+
+
+@pytest.mark.parametrize(("preset", "observed"), [
+    ("subtle", .77734375), ("natural", .546875), ("tight", .296875),
+    ("fast", .1171875), ("hard", .02734375),
+])
+@pytest.mark.parametrize("delta", [0., -1 / 256, 1 / 256, 1 / 65536])
+def test_pitcher_speed_grid(rack, preset, observed, delta):
+    """Fixed live FL 26.2.3 readings, plus adjacent steps that must fail."""
+    rack.track = 1
+    rack.name, rack.labels, rack.values = "Pitcher", ["Correction Speed"], [1.]
+    send = rack.call
+
+    def call(action, **p):
+        if action == "plugins.getParam":
+            rack.values[0] = observed + delta
+        return send(action, **p)
+
+    rack.call = call
+    result = rack.tools["mixer_vocal_chain"](track=1, pitch_speed=preset, dry_run=False, auto_load=False)
+    pitch = next(s for s in result["applied_stages"] if s["role"] == "pitch_correction")
+    row = next(r for r in pitch["parameters"] if r["logical_name"] == "speed")
+    assert len(rack.writes) == 1 and row["matched"]
+    assert row["verified"] == pitch["ok"] == (delta == 0.)
