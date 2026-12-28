@@ -24,7 +24,7 @@ def scratch(pid):
 
 async def check(pid, synth=None):
     from mcp.client import Client
-    from fl_studio_mcp import bridge_client, mix_session, sound_design
+    from fl_studio_mcp import bridge_client, mix_session, sound_design, variations
     from fl_studio_mcp.server import build_app
 
     scratch(pid)
@@ -152,6 +152,15 @@ async def check(pid, synth=None):
                         assert set((Path(tempfile.gettempdir()) / "fLMCP_takes").glob("*.wav")) == files
                         assert len(files) == 2 or result["warnings"]
                         print("Live registered recordings", len(files), result["warnings"], flush=True)
+                        if len(files) == 2:
+                            await call(patch_tool, action="restore", name="Osc", dry_run=False, **target)
+                            store = variations.get_takes_store()
+                            with replace.object(store, "console_takes_payload", side_effect=RuntimeError("test reply")):
+                                await call(operation, dry_run=False, failure=True, **kwargs)
+                            retained = {Path(t["audio_path"]) for t in store.list_takes() if t.get("audio_path")}
+                            assert files <= retained and len(retained - files) == 2
+                            assert all(path.stat().st_size > 0 for path in retained)
+                            print("PASS both new files retained after a simulated console failure", flush=True)
                     if result.get("ok") is False:
                         print("BLOCKED actual design audition", result["error"], flush=True)
                         await call(patch_tool, action="snapshot", name="Silent", **target)

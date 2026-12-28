@@ -7,6 +7,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Patch writes count only confirmed changes. Failed batches distinguish rejected, unconfirmed and unsent controls.
+- Failed or interrupted variation recording cleans up its own temporary WAVs while preserving registered takes and explicit output destinations.
+- Mixer checkpoints reject unlinked FX controls before they can be stored as a bypass or zero gain. Restore rejects out-of-range values in older snapshots.
+
 - Long patch restores recheck controls between batches. The refreshed bridge also checks the intended FX slot or parameter just before writing. Auditions and variations reject a plugin change during the final capture.
 - The updated FL bridge refuses to save a mixer checkpoint when it cannot read the FX rack reliably. A temporary slot read failure can no longer make an existing effect look like a new one to bypass on restore.
 
