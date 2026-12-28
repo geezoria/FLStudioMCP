@@ -1277,7 +1277,9 @@ def test_eq2_fit_observes_physical_limits_on_display_failure(
 
 @pytest.mark.parametrize("with_width", [False, True])
 @pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("failure", ["omitted", "blank", "garbled", "frequency", "ceiling", "gain", "retry"])
+@pytest.mark.parametrize("failure", [
+    "omitted", "blank", "garbled", "frequency", "ceiling", "gain", "pair", "no_ceiling", "no_gain", "retry",
+])
 def test_eq2_incomplete_units(tmp_path, monkeypatch, checkpoints, with_width, batch, failure):
     """A failed findParam getter used to hide a +6 dB level from the planner."""
     from test_bridge_handlers import bridge
@@ -1295,7 +1297,8 @@ def test_eq2_incomplete_units(tmp_path, monkeypatch, checkpoints, with_width, ba
         chain.shown[0, names[0].index(f"Band {band} level")] = "0 dB"
         chain.shown[0, names[0].index(f"Band {band} freq")] = f"{60 * 2**band} Hz"
     chain.shown.update({key: "+6 dB", (0, key[1]+1): "12 kHz", (1, 0): "-3 dB", (1, 1): "1 dB"})
-    broken = {"frequency": (0, key[1]+1), "ceiling": (1, 0), "gain": (1, 1)}.get(failure, key)
+    broken = {"frequency": (0, key[1]+1), "ceiling": (1, 0), "gain": (1, 1),
+              "no_ceiling": (1, 0), "no_gain": (1, 1)}.get(failure, key)
     attempts = []
 
     def value(pid, idx, slot, *args):
@@ -1303,9 +1306,13 @@ def test_eq2_incomplete_units(tmp_path, monkeypatch, checkpoints, with_width, ba
             attempts.append(pid)
             if len(attempts) <= (2 if failure == "omitted" else int(batch)):
                 raise RuntimeError("unit value unavailable")
-        return .7 if (slot, pid) == key else .5
+        return .7 if (slot, pid) in {key, (1, 0), (1, 1)} else .5
 
     def display(pid, idx, slot, *args):
+        if failure == "pair" and (slot, pid) == (0, key[1]+1):
+            return ""
+        if failure.startswith("no_") and (slot, pid) == broken:
+            return None
         if (slot, pid) == broken and failure not in ("retry", "omitted"):
             return "unavailable" if failure == "garbled" else ""
         return chain.shown.get((slot, pid), "")

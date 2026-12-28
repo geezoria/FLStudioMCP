@@ -228,7 +228,7 @@ if __name__ == "__main__":
     if args.sparse or args.eq_read:
         cases = (("test_sound_design.py::test_sparse_plugin_backup",) if args.sparse
                  else ("test_ears_pro.py::test_eq2_incomplete_units",))
-        refs = [BASE, "2ec9f5b", args.head]
+        refs = [BASE, "2ec9f5b", *(["32f9fa8"] if args.eq_read else []), args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

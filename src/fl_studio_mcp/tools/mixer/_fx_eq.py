@@ -87,36 +87,22 @@ def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
     """Read the live EQ 2 band freqs/levels and the limiter ceiling the master fit would edit.
 
     Returns `current_bands` (list or None), `current_limiter_ceiling_db` (float or
-    None) and a JSON-clean `readback` summary. Display strings that don't parse
-    (or a missing plugin) leave the value None, so the planner uses its defaults.
+    None) and a JSON-clean `readback` summary. An incomplete band cannot
+    establish a safe starting point for the planner.
     """
-    from ...ears_pro._profiles import _eq2_pages, _eq2_read
+    from ...ears_pro._profiles import _band_readings, _eq2_pages, _fit_controls, _fit_reading, _gain_reading
 
     pkg = _pkg()
     picked = pkg._eq2_limiter_slots(client, track)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
     pages = _eq2_pages(client, track, eq_slot, limiter_slot)
 
-    def displays(slot: int, needle: str, wanted: set[str]) -> dict[str, str | None]:
-        if slot in pages:
-            return {k: p["value_string"] for k, p in pages[slot].items() if k in wanted}
-        loc = {"index": track, "slot": slot, "location": "mixer"}
-        found = _eq2_read(client, "plugins.findParam", **loc, name_contains=needle)
-        out: dict[str, str | None] = {}
-        for match in found.get("matches") or []:
-            name = str(match.get("name", ""))
-            if name.casefold() in wanted and name.casefold() not in out:
-                got = _eq2_read(client, "plugins.getParam", **loc, param=match["idx"])
-                out[name.casefold()] = got.get("value_string")
-        return out
-
     bands: list[dict[str, Any]] = []
     if eq_slot is not None:
         wanted = {f"band {b} {k}" for b in range(1, 8) for k in ("freq", "level")}
-        shown = displays(eq_slot, "Band", wanted)
+        shown = _fit_controls(client, pages, track, eq_slot, "Band", wanted)
         for band in range(1, 8):
-            freq = pkg._parse_display(shown.get(f"band {band} freq"), "hz")
-            gain = pkg._parse_display(shown.get(f"band {band} level"), "db")
+            freq, gain = _band_readings(shown, band)
             row: dict[str, Any] = {"band": band}
             if freq is not None and freq > 0:
                 row["freq_hz"] = freq
@@ -127,12 +113,10 @@ def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
     ceiling = None
     limiter_gain = None
     if limiter_slot is not None:
-        shown = displays(limiter_slot, "Limiter ceiling", {"limiter ceiling"})
-        ceiling = pkg._parse_display(shown.get("limiter ceiling"), "db")
-        gain_shown = displays(limiter_slot, "Gain", {"gain", "limiter gain"})
-        limiter_gain = pkg._parse_display(
-            gain_shown.get("gain") or gain_shown.get("limiter gain"), "db",
-        )
+        shown = _fit_controls(client, pages, track, limiter_slot, "Limiter ceiling", {"limiter ceiling"})
+        ceiling = _fit_reading(shown["limiter ceiling"], "limiter ceiling", "db")
+        gain_shown = _fit_controls(client, pages, track, limiter_slot, "Gain", {"gain", "limiter gain"})
+        limiter_gain = _gain_reading(gain_shown)
     readback_info: dict[str, Any] = {
         "eq_slot": eq_slot,
         "limiter_slot": limiter_slot,
