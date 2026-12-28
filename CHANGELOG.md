@@ -9,8 +9,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 - Automatic sound design keeps the actual settings heard in FL, including stepped controls. Sound design and variations skip recovery writes for unpublished or confirmed cancelled commands. Refresh the bridge to also skip edits rejected inside FL before the setter runs and to recover when reading an untouched control throws. Recovery checks the full patch for linked changes and identifies the backup if verification fails.
 - Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
-- Adapters with gaps in parameter numbering can save and restore mixer checkpoints and full patches, including unmapped controls. Semantic edits verify the right address and automatic recovery skips unrelated value getters. Direct-only readers can still scan and save patches.
-
+- Adapters with gaps in parameter numbering can save and restore mixer checkpoints and full patches, including unmapped controls. Semantic edits verify the right address and automatic recovery skips unrelated value getters. Direct-only readers can still scan and save patches. Both `idx` and `index` work with inline or separately reported counts, including on limiter pages beyond 512 controls.
 - Full mix convergence checks the entire Master limiter layout before adjusting the ceiling, including unrelated labels beyond the semantic search window. It requires an exact match when restoring that ceiling and reports failed recovery.
 - The vocal chain checks Pitcher values on a second FL callback before enabling the stage. An ignored edit or a changed plugin no longer counts as verified. Refresh the bridge for the in-callback identity checks.
 - Sound design checks the complete parameter order across the first audition, including controls that had no assigned role. A changed layout stops the edit before it creates a backup or an undo entry.
@@ -21,7 +20,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 - A locked audition file no longer masks an interrupted edit or its recovery snapshot. Missing recordings at note-off produce a warning for each failed capture.
 - Semantic sound shaping reads back normalized controls after FL acknowledges a write. It reports quantization and display warnings separately and never retries a setter after an uncertain read.
 - Mastering retries a flagged dB or Hz display failure once per affected plugin page. A missing EQ level, incomplete frequency and gain pair, or unreadable limiter display now stops the fit before a write. Older adapters may omit the displays on a flat band at the verified 0 dB position.
-- Refresh the bridge for strict FX slot discovery during mastering. A one-step fit using live readings stops if the EQ or limiter slot changes between planning and application.
+- Refresh the bridge for strict FX slot discovery during mastering. Both single and iterative fits stop if the EQ or limiter slot changes between measurement and application.
 - Changing a display format no longer blocks shaping or generating variations. The backup check compares full-precision normalized values, and missing audition attachments now appear in warnings.
 - A failed audition or plugin layout check after an edit now reports acknowledged writes and the recovery snapshot. The client can distinguish a rejected reset from a completed one.
 - Plugin snapshots and rollback keep working when a control's numeric value is readable but its display text fails. If a failed variation cannot be rolled back, the error identifies the saved baseline and both failures.

@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 697 kontrol prošlo na výchozí verzi 104, po úpravách všech 697.
+Z celkem 796 kontrol prošlo na výchozí verzi 120, po úpravách všech 796.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -133,6 +133,21 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Neúplný odečet EQ nebo limiteru před úpravou | 4/40 | 40/40 | 36 | `Test-Session --eq-read` |
 | Obnova mixu a zvuku, ověření zápisů a čtení bez dávkování | 16/48 | 48/48 | 32 | `Test-Session --adapters` |
 | Výpadek nebo změna slotu EQ a limiteru | 8/28 | 28/28 | 20 | `Test-Session --fit-slots` |
+| Starší názvy identifikátorů a samostatné čtení počtu parametrů | 9/63 | 63/63 | 54 | `Test-Session --page-formats` |
+| Limiter s nesouvislým číslováním kolem hranice 512 parametrů | 3/24 | 24/24 | 21 | `Test-Session --limiter-pages` |
+| Ověření výběru efektů při každém kroku ladění | 4/12 | 12/12 | 8 | `Test-Session --iterations` |
+
+Na `2e62a72` odhalila další kontrola tři problémy s kompatibilitou.
+Plugin mohl potvrdit změnu, ale při následném čtení se odmítlo označení
+`index` místo `idx`. Chyběla podpora samostatného počtu parametrů a čtení
+limiteru mohlo selhat od 513. ovladače. Tři původní testy z PR #44 jsou
+zpět v původním znění. Starší adaptéry bez položky `total` potřebují
+jeden dotaz navíc na stránku. Při živé zkoušce ve FL čtyři varianty
+adaptéru obnovily všech 114 hodnot. Při vynechání efektu v prvním čtení
+zůstalo sedmé pásmo EQ na +6 dB i při vícekolovém ladění.
+Test velkého limiteru zachoval skutečné hodnoty Fruity Limiteru a
+doplnil simulované řádky do 513 parametrů. Následná skutečná změna
+stropu z 0 na −1 dB a návrat proběhly na původním pluginu.
 
 Verze `231ee69` prošla 21 ze 48 kontrol adaptérů. Čtyři dříve funkční
 obnovy mixu a osm samostatných čtení se podařilo znovu zprovoznit.
@@ -238,6 +253,10 @@ přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
   mají příponu `-adapters`. Další opakování po sjednocení kontrol
   (`-addresses`) naměřilo 493 → 278 ms za celý postup a 141 → 181 ms
   za samotnou obnovu. Záloha čtyř stop s osmi efekty trvala 357 → 169 ms.
+  V posledním opakování (`-formats`) vyšel celý postup 867 → 502 ms
+  (13/13), samotná obnova 257 → 324 ms a záloha čtyř stop 531 → 269 ms
+  (7/7). U všech sedmi měřených postupů zůstal průkazný rozdíl proti
+  PR #44. Proti `2e62a72` žádný další časový přínos nevyšel.
 - Snímek EQ 2 zabírá 1 205 → 1 482 bajtů a přesně uchovává 17 → 36 hodnot
   z 36. U Limiteru jde o 1 229 → 1 339 bajtů a 16 → 18 z 18.
   [První měření 3x Osc](../benchmarks/osc-recall-initial.txt) odhalilo,
@@ -273,7 +292,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 5 093 případů. Všech pět testů
+testů najdou oba spouštěče stejných 5 189 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 

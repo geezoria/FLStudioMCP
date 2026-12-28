@@ -451,6 +451,12 @@ IDs must translate this list as well as setters. Final verification reads
 all values. Semantic edits use the position from the original scan and
 verify the returned ID. Single-call clients can inspect and save via
 direct pages. No failed batch is replayed as individual writes.
+The inventory accepts integer IDs under `idx` or `index`. Without a
+page `total` the server asks `plugins.paramCount` and also checks a
+legacy page `count` if present. Contradictions and short pages fail.
+Master limiter discovery still searches 512 controls for the ceiling.
+Full layout checks also compare the remaining IDs and labels with the
+checkpoint, using page offsets only to locate rows.
 
 Automatic design and variation recovery tracks the controls in each published
 batch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
@@ -477,6 +483,10 @@ planning, including all seven frequency and level pairs, even on fallback.
 Legacy adapters can leave both displays unset for a flat band. The 0 dB
 default requires the stock normalized centre of 0.5. The same restriction
 applies to an absent display for the Limiter gain and ceiling.
+The one-step fit and every iteration recheck both measured slot choices
+before applying edits. An iterative fit that cannot confirm the slots
+stops before writing and reports the last good checkpoint. Restoring it
+automatically at that point could overwrite a manual adjustment.
 
 Higher-level mixing engines (`mix_doctor.py`, `mix_balance.py`,
 `mix_converge.py`, `vocal_engine.py`, `ears_pro.py`) build checkpointed
