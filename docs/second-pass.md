@@ -137,6 +137,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --adapter-contracts
 .venv/Scripts/python.exe scripts/check_session_regressions.py --count-rpc
 .venv/Scripts/python.exe scripts/check_session_regressions.py --mix-scope
+.venv/Scripts/python.exe scripts/check_session_regressions.py --best-scope
+.venv/Scripts/python.exe scripts/check_session_regressions.py --eq-refusal
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -345,10 +347,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc','mix-scope') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc','mix-scope','best-scope','eq-refusal') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 40 modes pass 159/927 on #44 and 927/927 on the candidate. The default 29 are already part of
+These 42 modes pass 165/957 on #44 and 957/957 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -815,6 +817,30 @@ Use them to verify behavior, not to predict real-world failure rates.
   callback and assert the dispatch too. The original restore assertions
   and counts of 13/27 on #44 and 27/27 on 205b68f and 5f09936 still hold.
   The new group also tests preserving a genuinely external ceiling edit.
+* `--best-scope` passed 2/16 on #44, 4/16 on 8d08fcc and 16/16 on
+  a7c8185. On 8d08fcc a cutoff-only probe after a better audition led
+  to resetting resonance as well. A manual change to 0.91 was lost.
+  Acceptance now resets the set of knobs eligible for automatic recovery.
+  The original backup remains available. The checks include unreadable
+  resonance, an interrupted audition, denied and uncertain writes and
+  proposals that really did move both controls. FL 26.2.3 with 3x Osc
+  and scripted scores accepted 12 writes, probed one and reset just one
+  (`--synth 4`). A separate edit of parameter 1 to 1.0 survived. The
+  reported discrepancy and the explicit restore of all 114 controls were
+  verified against actual FL readings.
+* `--eq-refusal` passed 4/14 on #44 and 8d08fcc and 14/14 on 036f8f4.
+  The first fixture used persistent count errors and passed 6/14 on each
+  old revision because those errors also prevented an accidental reset.
+  Making the errors transient before the fix exposed both extra writes.
+  The bridge distinguishes preflight refusals from a failed probe, an
+  exception after moving a knob and a lost reply. Full mix requests the
+  distinction without adding a round trip. A refreshed bridge is required.
+  The FL getter failures are simulated against the actual handlers.
+  On the disposable FL 26.2.3 project, `--mix` submitted an invalid
+  frequency with a valid gain. FL reported the refusal and the next
+  callback showed the same frequency, gain and width. A separate
+  `--builtin-eq` run on 036f8f4 passed all 120 writes (maximum
+  frequency error 0.341796875 Hz).
 
 On the disposable FL 26.2.3 project, `--mix` set Fruity Limiter Gain to
 0.375 outside the planner, injected one unreadable Gain result and checked
@@ -1795,6 +1821,82 @@ Held catalog
 411/285 463/408 387/473 419/356 385/364 373/309
 ```
 
+### Review of 8d08fcc
+
+The independent reviewer reproduced all 40 groups then available
+(159/927 → 927/927), plus 144 matching DSP outputs, 36 matching full meter
+reports and the 783-event FLP comparison. They found two more ways a
+rollback could overwrite manual work. See the accepted audition and EQ
+refusal tests above.
+
+These are additional measurements on a shared Windows host, including
+overlap with some regression workers. The two loops come from the preview
+run. The first four workflows passed the timing gate. Catalog and request
+timings varied too much to count as repeatable savings in this review.
+The held catalog median got worse. Observations below are rounded.
+
+```powershell
+Measure-Session edit --head 8d08fcc --held
+Measure-Session sketch --head 8d08fcc --held
+Measure-Session preview --head 8d08fcc --held --pairs 13
+Measure-Session revisions --head 8d08fcc
+Measure-Session requests --head 8d08fcc --held --pairs 13
+Measure-Session catalog --head 8d08fcc --pairs 13
+Measure-Session catalog --head 8d08fcc --held --pairs 13
+```
+
+| Workflow, Q1/median/Q3 ms | Main | 8d08fcc | Wins | Gate |
+|---|---:|---:|---:|---|
+| Held FLP edit | 664/674/704 | 171/174/176 | 7/7 | PASS |
+| Held sketch | 2393/2414/2452 | 1787/1845/1884 | 7/7 | PASS |
+| Held preview | 1686/1746/1884 | 1267/1379/1607 | 13/13 | PASS |
+| Jam revisions | 4786/5121/5505 | 3417/3529/3949 | 7/7 | PASS |
+| First loop | 548/572/663 | 499/543/592 | 11/13 | MISS |
+| Cached loop | 8.2/9.7/10.1 | 8.4/8.8/10.4 | 7/13 | MISS |
+| Held requests | 713/889/927 | 554/669/755 | 12/13 | MISS |
+| Catalog through edit | 291/393/566 | 180/240/418 | 12/13 | MISS |
+| Held catalog through edit | 347/356/534 | 305/402/520 | 7/13 | MISS |
+
+Raw milliseconds in pair order, #44 first and 8d08fcc second in each group.
+
+```text
+edit
+699 665 663 709 674 653 710
+170 172 176 177 174 176 171
+
+sketch
+2388 2492 2414 2390 2397 2439 2466
+1856 1758 1796 1928 1777 1911 1845
+
+preview
+1606 1686 1718 1721 1673 1660 1797 2054 1884 1746 1815 2346 2370
+1308 1221 1293 1261 1267 1258 1379 1549 1394 1607 1803 1646 1680
+
+revisions
+4965 5260 5751 4607 4533 5121 5793
+3344 3028 3894 3491 4003 3529 4514
+
+first loop
+544 579 554 544 565 548 523 661 737 663 572 760 808
+592 543 455 499 477 448 523 502 568 626 700 612 587
+
+cached loop
+10.1 9.7 8.0 10.1 9.4 7.8 8.3 13.6 10.1 8.2 7.7 10.3 10.4
+14.9 7.6 7.7 8.8 8.0 8.6 10.4 11.0 10.1 10.0 8.6 13.2 8.4
+
+held requests
+889 933 909 1007 973 927 920 696 803 611 557 825 713
+755 747 791 669 1316 522 681 548 801 485 554 572 618
+
+catalog
+263 279 313 267 291 391 393 566 570 498 598 696 562
+190 154 171 166 180 237 240 418 419 307 342 457 984
+
+held catalog
+534 478 547 580 462 347 563 313 356 355 349 312 336
+489 402 1053 695 520 359 608 461 323 305 290 257 300
+```
+
 ### Results that did not generalize
 
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
@@ -1970,11 +2072,11 @@ on Windows Python 3.12.10. These are repeated observations on the same
 two fixtures. They do not measure a failure probability on hosted runners.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 5,291 tests and skipped five. All 24 timing tests passed with the
+passed 5,321 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 5,320 distinct, case-sensitive test IDs once each.
+combined produced the same 5,350 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 896 new regression tests were added. The first run with
+cases moved and 926 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -2001,6 +2103,8 @@ With legacy page formats, limiter and iterative tests both collected 5,189 and p
 With the adapter contract tests both collected 5,232 and passed all five at 66522e3.
 With the protocol 2 count tests both collected 5,268 and passed all five at aba5410.
 With the scoped recovery tests both collected 5,320 and passed all five at 5f09936.
+With the accepted-audition and EQ refusal tests both collected 5,350
+and passed all five at 4ddc1f2.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell

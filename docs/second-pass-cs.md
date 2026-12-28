@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 927 kontrol prošlo na výchozí verzi 159, po úpravách všech 927.
+Z celkem 957 kontrol prošlo na výchozí verzi 165, po úpravách všech 957.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -139,6 +139,20 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Počet parametrů přímo na stránce, zobrazená hodnota a přesný název efektu | 22/43 | 43/43 | 21 | `Test-Session --adapter-contracts` |
 | Odmítnutí nepodporované metody přes protokol 2 a zachování ostatních chyb | 16/36 | 36/36 | 20 | `Test-Session --count-rpc` |
 | Obnova pouze odeslaných změn mixu, zachování souběžných úprav | 1/52 | 52/52 | 51 | `Test-Session --mix-scope` |
+| Návrat k nejlepšímu zvuku bez přepsání dalších ovladačů | 2/16 | 16/16 | 14 | `Test-Session --best-scope` |
+| Odmítnutí vestavěného EQ před zápisem, obnova po částečném zápisu | 4/14 | 14/14 | 10 | `Test-Session --eq-refusal` |
+
+Na `8d08fcc` prošly v obou skupinách jen čtyři případy. Po přijetí
+lepšího zvuku si optimalizátor dál pamatoval starší zápisy. Při dalším
+pokusu s filtrem proto přepsal i ručně změněnou rezonanci. Na 3x Osc
+ve FL 26.2.3 nyní po 12 zápisech prvního návrhu a jednom zápisu druhého
+návrhu vrátil jen ten druhý. Samostatnou úpravu zachoval a ohlásil.
+Test použil řízené hodnocení a skutečné ovladače. Výslovné obnovení
+zálohy následně vrátilo všech 114 hodnot.
+
+Obnova mixu dříve mohla jako první sáhnout na EQ i po odmítnutí změny.
+Aktualizovaný bridge rozlišuje odmítnutí před zápisem od selhání
+v průběhu zápisu. U staršího bridge nemusí být rozdíl rozpoznatelný.
 
 Na `205b68f` prošlo 7 z 52 kontrol. Nezávislá revize ukázala, že po
 odmítnutém zásahu do limiteru mohla obnova přepsat ručně změněný Drive
@@ -333,7 +347,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 5 320 případů. Všech pět testů
+testů najdou oba spouštěče stejných 5 350 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 
