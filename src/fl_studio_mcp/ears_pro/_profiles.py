@@ -309,6 +309,24 @@ def _pick_eq2_limiter_slots(bridge: Any, track: int) -> dict[str, Any]:
     return {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "eq_slots": eq_slots, "limiter_slots": limiter_slots}
 
 
+class _SlotCheckFailed(ValueError):
+    """The measured FX selection could not be confirmed before any edit."""
+
+
+def _confirm_fit_slots(pick_slots, bridge, track, expected):
+    # Older bridges can report an empty slot on read failure. The
+    # existing second scan must agree before checkpoint or auto-load.
+    try:
+        picked = pick_slots(bridge, track)
+    except Exception as exc:
+        if expected is None:
+            raise
+        raise _SlotCheckFailed(f"Could not confirm EQ and limiter slots: {exc}") from exc
+    if expected is not None and any(expected[key] != picked[key] for key in ("eq_slot", "limiter_slot")):
+        raise _SlotCheckFailed("The EQ or limiter slot changed after planning. Check the mixer and retry.")
+    return picked
+
+
 def _eq2_read(bridge, action, **params):
     result = _attr("_bridge_call", _bridge_call)(bridge, action, **params)
     if result.get("ok") is False or result.get("warning") or result.get("error"):

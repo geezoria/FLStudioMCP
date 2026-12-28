@@ -110,8 +110,19 @@ async def check_fit_and_shape(pid, client, bridge, call):
                 with replace.object(bridge, "call", hide_slot):
                     rejected = await client.call_tool("mixer_fit_eq2_master", args)
                 assert rejected.is_error and "slot changed" in rejected.content[0].text and len(reads) == 2
+                reads.clear()
+                restored = []
+                with replace.object(bridge, "call", hide_slot):
+                    result = ears_pro.converge_eq2_master(
+                        bridge, lambda: tone, "house_club", max_iterations=2, master_track=1,
+                        max_step_db=2.5, apply_width=width,
+                        save_checkpoint_fn=lambda name: mix_session.save(name, track_indices=[1]),
+                        restore_checkpoint_fn=restored.append,
+                    )
+                assert not result["ok"] and "slot changed" in result["error"] and len(reads) == 2, result
+                assert not restored and not result["rolled_back"]
                 assert ears_pro.read_eq2_limiter_state_live(bridge, 1)["current_bands"][6]["gain_db"] == 6.
-                print("PASS EQ width", width, "hidden slot", missing_slot, "unchanged +6 dB", flush=True)
+                print("PASS single and iterative EQ width", width, "hidden slot", missing_slot, "unchanged +6 dB", flush=True)
             for fault in ("missing", "empty", "garbled"):
                 def incomplete_page(actions):
                     assert all(a == "plugins.params" and p["limit"] == 64 for a, p in actions)
@@ -658,6 +669,28 @@ async def check_mix(pid, bridge, call):
     direct, batch = bridge.call, bridge.call_batch
     restores = []
 
+    def extended(action, **p):
+        # Preserve every native control and append virtual addresses beyond the search window.
+        scratch(pid)
+        if action == "plugins.paramCount":
+            assert direct(action, **p)["count"] == len(limiter["layout"])
+            return {"count": 513}
+        result = direct(action, **p)
+        if action == "plugins.params":
+            assert p["slot"] == limiter["slot"] and result.pop("total") == len(limiter["layout"])
+            rows = result["params"]
+            for row in rows:
+                row["index"] = row.pop("idx") + 1000
+            for i in range(p["offset"] + len(rows), min(p["offset"] + p["limit"], 513)):
+                rows.append(dict(index=i+1000, name=f"Extra {i}", value=.5))
+        return result
+
+    with replace.object(bridge, "call", extended):
+        found = _ai_mix._find_master_limiter_ceiling(bridge, _parse_display, verify_values=True)
+    assert found["param"] == limiter["param"] + 1000 and found["value"] == limiter["value"]
+    assert len(found["layout"]) == 513 and found["layout"][-1] == (1512, "Extra 512")
+    print("PASS real Master ceiling with translated IDs, count RPC and simulated tail", flush=True)
+
     def record(action, **p):
         if action == "plugins.setParam":
             restores.append(p)
@@ -810,10 +843,13 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
     send, batch = bridge.call, bridge.call_batch
     ids = {int(i) * 2 + 10: int(i) for i in baseline["params"]}
     expected = {str(i): baseline["params"][str(j)] for i, j in ids.items()}
+    legacy = False
 
     def translate(page):
+        if legacy:
+            page.pop("total")
         for row in page["params"]:
-            row["idx"] = row["idx"] * 2 + 10
+            row["index" if legacy else "idx"] = row.pop("idx") * 2 + 10
         return page
 
     def read(action, **p):
@@ -846,11 +882,11 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
     assert sound_design.map_plugin_controls(direct, index=synth, refresh=True)["controls"]
     sound_design.save_patch_snapshot(direct, "Direct", index=synth)
     assert sound_design.load_patch_snapshot("Direct")["params"] == expected
-    for forward in (False, True):
+    for forward, legacy in ((False, False), (True, False), (False, True), (True, True)):
         interrupt = False
         filtered, writes = [], []
         with replace.object(bridge, "call", read), replace.object(bridge, "call_batch", exchange):
-            name = f"Sparse{int(forward)}"
+            name = f"Sparse{int(forward)}{int(legacy)}"
             await call("plugin_patch_morph", action="snapshot", name=name, index=synth)
             assert sound_design.load_patch_snapshot(name)["params"] == expected
             out = await call("plugin_patch_morph", action="restore", name=name, index=synth, dry_run=False)
@@ -882,7 +918,7 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
             await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
         await call("plugin_patch_morph", action="snapshot", name="AfterSparse", index=synth)
         assert sound_design.load_patch_snapshot("AfterSparse")["params"] == baseline["params"]
-        print("PASS sparse ID adapter forward", forward, "real controls", len(ids), flush=True)
+        print("PASS sparse ID adapter forward", forward, "legacy", legacy, "real controls", len(ids), flush=True)
 
 
 async def check(pid, synth=None, mix=False):

@@ -356,6 +356,7 @@ def converge_eq2_master(
     best_score = baseline_score
     best_iteration = 0
     cur_plan = baseline_plan
+    cur_state = baseline_state
     iterations: list[dict[str, Any]] = []
     rolled_back = False
     rollback_reason: str | None = None
@@ -382,6 +383,7 @@ def converge_eq2_master(
                 auto_load_plugins=auto_load_plugins and step == 1,
                 load_effect=load_effect,
                 save_undo=(step == 1),
+                expected_slots=cur_state.get("readback"),
             )
             if not apply_res.get("ok"):
                 rolled_back, loop_rollback_error = _rollback(best_cp)
@@ -443,6 +445,7 @@ def converge_eq2_master(
                 entry["checkpoint"] = step_cp
                 iterations.append(entry)
                 cur_plan = next_plan
+                cur_state = next_state
                 if _is_measured_converged(next_plan, after_rms, next_has_limiter):
                     converged = True
                     break
@@ -463,7 +466,10 @@ def converge_eq2_master(
                 iterations.append(entry)
                 break
     except Exception as exc:  # noqa: BLE001
-        rollback_ok, rollback_error = _rollback(best_cp)
+        # A changed slot was rejected before this step wrote anything.
+        # Restoring the previous checkpoint could undo the producer's edit.
+        refused = isinstance(exc, _profiles._SlotCheckFailed)
+        rollback_ok, rollback_error = (False, None) if refused else _rollback(best_cp)
         err_out: dict[str, Any] = {
             "ok": False,
             "master_track": master_track,
@@ -473,7 +479,7 @@ def converge_eq2_master(
             "best_checkpoint": best_cp,
             "best_iteration": best_iteration,
             "rolled_back": rollback_ok,
-            "rollback_reason": "exception",
+            "rollback_reason": "slot_check_failed" if refused else "exception",
             "error": str(exc),
             "iterations": iterations,
             "last_provenance": last_provenance,

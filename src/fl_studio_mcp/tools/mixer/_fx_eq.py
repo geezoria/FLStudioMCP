@@ -139,13 +139,7 @@ def _apply_eq2_limiter_plan(
     pkg = _pkg()
     ears_pro = _get_ears_pro()
 
-    picked = pkg._eq2_limiter_slots(client, track)
-    if expected_slots is not None and any(
-        expected_slots[key] != picked[key] for key in ("eq_slot", "limiter_slot")
-    ):
-        # Older bridges can report an empty slot on read failure. The
-        # existing second scan must agree before checkpoint or auto-load.
-        raise ValueError("The EQ or limiter slot changed after planning. Check the mixer and retry.")
+    picked = ears_pro._profiles._confirm_fit_slots(pkg._eq2_limiter_slots, client, track, expected_slots)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
     eq_slots, limiter_slots = picked["eq_slots"], picked["limiter_slots"]
     eq_edits = plan["eq"].get("edits") or []
