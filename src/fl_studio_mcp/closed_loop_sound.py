@@ -1322,7 +1322,7 @@ def _build_change_list(
 ) -> list[dict[str, Any]]:
     changes: list[dict[str, Any]] = []
     for spec, before, after in zip(ctrl_specs, from_vec, to_vec):
-        if abs(after - before) < min_delta and (not force_keys or spec["key"] not in force_keys):
+        if (before == after or abs(after - before) < min_delta) and (not force_keys or spec["key"] not in force_keys):
             continue
         changes.append({
             "control": spec["key"],
@@ -1330,11 +1330,19 @@ def _build_change_list(
             "index": spec["idx"],
             "name": spec["name"],
             "group": spec["group"],
-            "before": round(before, 6),
-            "after": round(after, 6),
+            "before": before,
+            "after": after,
             "delta": round(after - before, 6),
         })
     return changes
+
+
+def verify_restoration(changes: list[dict[str, Any]], actual: Mapping[int, float]) -> None:
+    """A setter acknowledgement alone doesn't establish that FL restored the audition."""
+    for change in changes:
+        i, expected = change["param"], change["after"]
+        if actual.get(i) != expected:
+            raise ValueError(f"Parameter {i} did not return to {expected!r}. Read back {actual.get(i)!r}.")
 
 
 def _compute_residual_vec(
@@ -1423,6 +1431,7 @@ def converge_sound_design(
     target: dict[str, float] | dict[str, Any],
     apply_fn: Callable[[list[dict[str, Any]]], Any],
     audition_fn: Callable[[], dict[str, Any]],
+    readback_fn: Callable[[], Mapping[int, float]] | None = None,
     max_iterations: int = 8,
     tolerance: float = 0.08,
     lock_groups: list[str] | None = None,
@@ -1460,7 +1469,7 @@ def converge_sound_design(
             continue
         raw_val = info.get("value", 0.5)
         cur_val = _clamp(float(raw_val), 0.0, 1.0) if _is_finite_number(raw_val) else 0.5
-        all_baseline[key] = round(cur_val, 6)
+        all_baseline[key] = cur_val
 
         role = _canonical_role(key)
         raw_group = str(info.get("group") or "").strip().lower()
@@ -1578,7 +1587,7 @@ def converge_sound_design(
     def _full_params(vec: list[float]) -> dict[str, float]:
         merged = dict(all_baseline)
         for spec, val in zip(ctrl_specs, vec):
-            merged[spec["key"]] = round(val, 6)
+            merged[spec["key"]] = val
         return merged
 
     # Early exit if already converged or no unlocked controls exist.
@@ -1611,7 +1620,7 @@ def converge_sound_design(
             else theta_baseline[j]
             for j in range(p)
         ]
-        proposed = _build_change_list(ctrl_specs, theta_baseline, cand0)
+        proposed = _build_change_list(ctrl_specs, theta_baseline, [round(v, 6) for v in cand0])
         dry_hints = _collect_safety_hints(tgt_features, baseline_features)
         return {
             "ok": True,
@@ -1727,12 +1736,19 @@ def converge_sound_design(
             use_probe = True
             phase = "phase_b_coordinate_probe"
 
+        # Keep the existing six-decimal search grid for new proposals only.
+        # A probe can also return other controls to a previously heard value.
+        cand_vec = [v if v == best else round(v, 6) for v, best in zip(cand_vec, best_vec)]
         changes = _build_change_list(ctrl_specs, current_vec, cand_vec)
         if not changes:
             break
 
         iterations_used += 1
         touched_keys = {c["control"] for c in changes}
+        # A proposed delta below the write threshold never reached the plugin.
+        for j, spec in enumerate(ctrl_specs):
+            if spec["key"] not in touched_keys:
+                cand_vec[j] = current_vec[j]
         try:
             apply_res = apply_fn(changes)
         except Exception as exc:  # noqa: BLE001 - guarantee rollback on apply failure
@@ -1768,7 +1784,17 @@ def converge_sound_design(
         current_vec = list(cand_vec)
         try:
             cand_aud = audition_fn()
+            if readback_fn is not None:
+                # Plugins quantize writes. Keep the setting we heard, including
+                # when the best audition is an intermediate iteration.
+                actual = readback_fn()
+                for j, spec in enumerate(ctrl_specs):
+                    if spec["key"] in touched_keys:
+                        cand_vec[j] = actual[spec["idx"]]
+                current_vec = list(cand_vec)
+            step_from_best = [cand_vec[j] - best_vec[j] for j in range(p)]
         except Exception as exc:  # noqa: BLE001 - guarantee rollback on audition failure
+            failed_apply_keys.update(touched_keys)
             audition_error = str(exc) or type(exc).__name__
             history.append({
                 "iteration": step_idx,
@@ -1870,7 +1896,7 @@ def converge_sound_design(
         ctrl_specs,
         current_vec,
         best_vec,
-        min_delta=1e-6,
+        min_delta=0.,
         force_keys=failed_apply_keys or None,
     )
     if restore_changes:
@@ -1879,6 +1905,8 @@ def converge_sound_design(
             if isinstance(rb_res, Mapping) and rb_res.get("ok") is False:
                 rollback_error = str(rb_res.get("error") or "rollback apply_fn returned ok=False")
             else:
+                if readback_fn is not None:
+                    verify_restoration(restore_changes, readback_fn())
                 current_vec = list(best_vec)
                 rolled_back = True
         except Exception as exc:  # noqa: BLE001

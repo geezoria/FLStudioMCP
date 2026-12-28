@@ -802,8 +802,9 @@ def load_patch_snapshot(name: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def check_patch_target(client, *snapshots, index: int, slot: int, location: str) -> PluginTarget:
-    """Check a live inventory. Only the caller knows if earlier writes have run."""
+def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
+                       readback: dict[int, float] | None = None) -> PluginTarget:
+    """Check the target and optionally retain values from this same validated inventory."""
     loc = dict(index=index, slot=slot, location=location)
     expected = [s["layout_sha256"] for s in snapshots if "layout_sha256" in s]
     rows = []
@@ -836,6 +837,7 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
         raise ValueError("Plugin parameter layout differs from the saved patch. Check the original plugin layout.")
     labels = {p["idx"]: p["name"] for p in rows} if expected else {}
     total = len(rows) if expected else None
+    supplemental = {}
     for snap in snapshots:
         if extra := snap.get("extra_labels"):
             extra_layout = snap.get("extra_layout")
@@ -845,6 +847,10 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
             if any(live[int(i)]["name"] != label for i, label in extra.items()):
                 raise ValueError("Supplemental plugin control layout changed. Check the original plugin layout.")
             labels.update({int(i): label.strip() for i, label in extra.items()})
+            supplemental.update(live)
+    if readback is not None:
+        readback.update((p["idx"], p["value"]) for p in rows)
+        readback.update((i, p["value"]) for i, p in supplemental.items())
     return PluginTarget(live_name, total, labels)
 
 

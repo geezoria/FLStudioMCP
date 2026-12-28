@@ -2303,12 +2303,12 @@ def register(tools: ToolRegistrar) -> None:
         def _audition_fn() -> dict[str, Any]:
             if cached_first:
                 return cached_first.pop(0)
-            measured = _live_audition()
-            if baseline_patch is not None:
-                # The best iteration can also be the last one. No further
-                # write or rollback is guaranteed to validate its identity.
-                sound_design.check_patch_target(client, baseline_patch, **loc)
-            return measured
+            return _live_audition()
+
+        def _readback_fn() -> dict[int, float]:
+            values = {}
+            sound_design.check_patch_target(client, baseline_patch, **loc, readback=values)
+            return values
 
         backup_name: str | None = None
         baseline_patch = None
@@ -2351,6 +2351,7 @@ def register(tools: ToolRegistrar) -> None:
                         eff_lock_groups.append(ctrl_key)
 
         acknowledged = 0
+        attempted: set[int] = set()
 
         def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
             nonlocal acknowledged
@@ -2359,6 +2360,7 @@ def register(tools: ToolRegistrar) -> None:
             target = None
             if baseline_patch is not None:
                 target = sound_design.check_patch_target(client, baseline_patch, **loc)
+            attempted.update(c["param"] for c in changes)
             applied = sound_design.apply_param_changes(client, **loc, changes=changes, target=target)
             receipt = sound_design.write_receipt(applied, len(changes))
             acknowledged += receipt["applied_count"]
@@ -2370,6 +2372,7 @@ def register(tools: ToolRegistrar) -> None:
                 target=resolved_target,
                 apply_fn=_apply_fn,
                 audition_fn=_audition_fn,
+                readback_fn=_readback_fn if baseline_patch is not None else None,
                 max_iterations=max_iterations,
                 lock_groups=eff_lock_groups,
                 dry_run=dry_run,
@@ -2379,10 +2382,14 @@ def register(tools: ToolRegistrar) -> None:
             detail = str(exc)
             if not dry_run and baseline:
                 try:
-                    reset = _apply_fn([{"param": i, "after": v} for i, v in baseline.items()])
-                    rollback_ok = reset["ok"]
-                    if not rollback_ok:
+                    changes = [{"param": i, "after": v} for i, v in baseline.items() if i in attempted]
+                    reset = _apply_fn(changes) if changes else {"ok": True}
+                    if not reset["ok"]:
                         detail += f" Baseline restore failed. {reset['error']}"
+                    else:
+                        if changes and baseline_patch is not None:
+                            closed_loop_sound.verify_restoration(changes, _readback_fn())
+                        rollback_ok = True
                 except Exception as rollback:
                     detail += f" Baseline restore failed. {rollback}"
             if backup_name:

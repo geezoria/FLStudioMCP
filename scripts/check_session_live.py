@@ -293,6 +293,48 @@ async def check_design_layout(pid, synth, client, bridge, baseline):
         print("PASS 3x Osc design rejected simulated", mode, "before backup, undo or writes", flush=True)
 
 
+async def check_design_rollback(pid, synth, bridge, call, baseline):
+    """Force an unimproved audition and inspect the actual synth before any explicit restore."""
+    from fl_studio_mcp import sound_design
+
+    send = bridge.call_batch
+    features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+    for ignore in (False, True):
+        batches, writes = [], []
+
+        def intercept(actions):
+            scratch(pid)
+            batches.append([a for a, _ in actions])
+            if actions[0][0] == "plugins.setParam":
+                assert all(a == "plugins.setParam" for a, _ in actions)
+                writes.append({p["param"]: p["value"] for _, p in actions})
+                if ignore and len(writes) == 2:
+                    return [{"ok": True, "result": {}} for _ in actions]
+            return send(actions)
+
+        try:
+            with replace.object(sound_design, "audition_channel_sound", return_value=features), \
+                    replace.object(bridge, "call_batch", intercept):
+                result = await call("plugin_design_to_target", channel=synth, intent="bright_lead",
+                                    max_iterations=1, dry_run=False, failure=ignore)
+            await call("plugin_patch_morph", action="snapshot", name="AfterAuto", index=synth)
+            current = sound_design.load_patch_snapshot("AfterAuto")["params"]
+            assert len(writes) == 2 and writes[1], writes
+            assert all(v == baseline["params"][str(i)] for i, v in writes[1].items())
+            assert result["rolled_back_to_best"] == (not ignore) and result["backup_snapshot"]
+            assert (current == baseline["params"]) == (not ignore)
+            assert "plugins.params" in batches[-1], batches
+            if ignore:
+                assert result["rollback_error"]
+            print("PASS automatic rollback before cleanup, simulated lost restore", ignore,
+                  "controls", len(writes[1]), "batches", len(batches), flush=True)
+        finally:
+            await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
+        await call("plugin_patch_morph", action="snapshot", name="AfterManual", index=synth)
+        assert sound_design.load_patch_snapshot("AfterManual")["params"] == baseline["params"]
+
+
 async def check_locked_capture(pid, synth, client, call):
     from fl_studio_mcp import live_audio, sound_design
 
@@ -712,6 +754,7 @@ async def check(pid, synth=None, mix=False):
             baseline = sound_design.load_patch_snapshot("Osc")
             await check_design_change(pid, synth, client, bridge, baseline)
             await check_design_layout(pid, synth, client, bridge, baseline)
+            await check_design_rollback(pid, synth, bridge, call, baseline)
             await check_locked_capture(pid, synth, client, call)
             await check_shape_recovery(pid, synth, client, bridge, call, baseline)
             # Fail the second save after real writes. Ask FL to reject rollback
@@ -787,6 +830,9 @@ async def check(pid, synth=None, mix=False):
                             result = await call(operation, dry_run=False, **kwargs)
                         assert result["iterations_used"] and result["rolled_back_to_best"]
                         operation += " (synthetic features, real controls)"
+                    if result.get("rolled_back_to_best") and result.get("best_iteration") == 0:
+                        await call(patch_tool, action="snapshot", name="AutoBaseline", **target)
+                        assert sound_design.load_patch_snapshot("AutoBaseline")["params"] == baseline["params"]
                     assert result.get("backup_snapshot") or result.get("baseline_snapshot")
                     print("PASS", operation, result.get("iterations_used", result.get("count", "")), flush=True)
                 finally:

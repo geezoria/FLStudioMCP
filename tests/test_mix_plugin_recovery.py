@@ -271,3 +271,85 @@ def test_exact_patch_replay(rack, monkeypatch, tmp_path, kind, action):
     expected = value + 1 / 256 if action == "end" else value
     assert rack.values[param] == expected
     assert [v for _, i, v in rack.writes if i == param] == [expected]
+
+
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("case", [
+    "stepped", "continuous", "better", "interrupted", "ignored", "invalid", "replaced", "crash", "crash-ignored",
+])
+def test_design_rollback(monkeypatch, tmp_path, rack, display, case):
+    """Compare the live control before cleanup, including FL's truncating 1/256 grid."""
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import sound_design
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins
+
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "map.json"))
+    monkeypatch.setattr(plugins, "get_client", lambda: rack)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    rack.name, rack.display = "Serum", display
+    rack.labels = ["Filter 1 Cutoff", "Macro X"]
+    rack.values = [.300781257 if case == "continuous" else 77 / 256, .41]
+    heard = []
+    iterations = 2 if case == "better" else 1
+
+    def write(v, i, *args):
+        rack.writes.append((i, v))
+        if len(rack.writes) > iterations:
+            if case in ("ignored", "crash-ignored"):
+                return
+            if case == "invalid":
+                rack.values[i] = -1
+                return
+            if case == "replaced":
+                rack.labels[i] = "Master volume"
+        rack.values[i] = v if case == "continuous" else int(v * 256) / 256
+
+    def audition(*args, **kwargs):
+        heard.append(rack.values[0])
+        if case == "interrupted" and len(heard) == 2:
+            raise RuntimeError("interrupted audition")
+        better = case == "better" and len(heard) == 2
+        return dict(ok=True, silent=False, centroid_hz=1500. if better else 500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+    if case.startswith("crash"):
+        from fl_studio_mcp import closed_loop_sound
+
+        def crash(**kwargs):
+            kwargs["apply_fn"]([{"param": 0, "after": .75}])
+            raise RuntimeError("interrupted optimizer")
+
+        monkeypatch.setattr(closed_loop_sound, "converge_sound_design", crash)
+
+    async def design():
+        async with Client(build_app(toolsets="compact")) as client:
+            return await client.call_tool("fl_plugins", {
+                "action": "design_to_target", "args": {
+                    "channel": 0, "intent": "bright_lead", "max_iterations": iterations, "dry_run": False,
+                },
+            })
+
+    result = run(design).structured_content
+    if case.startswith("crash"):
+        assert not result["ok"] and "interrupted optimizer" in result["error"]
+        assert result["rolled_back_to_best"] == (case == "crash")
+        assert rack.values == [heard[0] if case == "crash" else .75, .41]
+        assert rack.writes == [(0, .75), (0, heard[0])]
+        return
+    assert len(heard) == iterations + 1 and heard[0] != heard[1], result
+    assert rack.values[1] == .41 and [i for i, _ in rack.writes] == [0] * (iterations + 1)
+    if case in ("ignored", "invalid", "replaced"):
+        assert not result["ok"] and not result["rolled_back_to_best"], result
+        assert result["rollback_error"] and result["backup_snapshot"]
+        return
+    best = int(case == "better")
+    assert result["best_iteration"] == best and result["rolled_back_to_best"], result
+    assert result["ok"] == (case != "interrupted")
+    assert rack.values[0] == rack.writes[-1][1] == heard[best]
+    assert heard[best] in result["final_params"].values()
