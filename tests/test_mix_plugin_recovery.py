@@ -591,6 +591,17 @@ def test_master_layout(monkeypatch, rack, peak, case):
 @pytest.mark.parametrize("fault", ["lock", "heartbeat", "encode", "replace", "manual", "cancel", "lost", "malformed"])
 def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):
     """Run the actual file transport for setters. Only a published, uncancelled edit can need a reset."""
+    _exercise_publication(monkeypatch, tmp_path, rack, route, fault)
+
+
+@pytest.mark.parametrize("route", ["design", "no-display", "variations", "callable"])
+@pytest.mark.parametrize("fault", ["label", "count", "name", "empty", "getter", "setter"])
+def test_callback_rejection(monkeypatch, tmp_path, rack, route, fault):
+    """A refused guard never ran the setter. A throwing setter may already have edited FL."""
+    _exercise_publication(monkeypatch, tmp_path, rack, route, fault)
+
+
+def _exercise_publication(monkeypatch, tmp_path, rack, route, fault):
     import json
     import time
     from unittest.mock import Mock
@@ -600,6 +611,11 @@ def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):
     rack.name, rack.display = "Serum", route != "no-display"
     rack.labels = ["Filter 1 Cutoff", "Unmapped Widget"]
     rack.values = [.25, .41]
+    target = bridge._plugin_target
+    callback = fault in ("label", "count", "name", "empty", "getter", "setter")
+    uncertain = fault in ("lost", "malformed", "setter")
+    manual = fault == "manual" or callback and fault not in ("getter", "setter")
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
     monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
     monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
     monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "map.json"))
@@ -611,7 +627,9 @@ def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):
     def write(value, pid, *args):
         rack.writes.append(value)
         rack.values[pid] = value
-        if fault not in ("lost", "malformed"):
+        if fault == "setter" and len(attempted) == 1:
+            raise RuntimeError("failed after writing")
+        if not uncertain:
             rack.values[1] = 1 - value
 
     def respond(action, request_id, deadline, **kwargs):
@@ -623,14 +641,28 @@ def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):
             client._wake_sender = lambda: client.response_file.write_text(
                 json.dumps({"id": request_id, "ok": True, "results": []}))
             return transport.BridgeClient._wait_for_response(client, action, request_id, 0, **kwargs)
-        rows = [dict(ok=True, result=original(item["action"], **item["params"]))
-                for item in cmd.get("batch", [cmd])]
+        with monkeypatch.context() as m:
+            if callback and len(attempted) == 1:
+                m.setattr(bridge, "_plugin_target", target)
+                if manual:
+                    rack.values[0] = .33
+                if fault == "empty":
+                    m.setattr(bridge.plugins, "isValid", lambda *_: False)
+                if fault == "count":
+                    m.setattr(bridge.plugins, "getParamCount", lambda *_: 3)
+                if fault == "name":
+                    m.setattr(bridge.plugins, "getPluginName", lambda *_: "Different")
+                if fault == "label":
+                    m.setattr(bridge.plugins, "getParamName", lambda *_: "Master Gain")
+                if fault == "getter":
+                    m.setattr(bridge.plugins, "getParamName", Mock(side_effect=RuntimeError("busy")))
+            rows = [bridge._action_response(item, include_traceback=False) for item in cmd.get("batch", [cmd])]
         if len(attempted) == 1:
             if fault == "lost":
                 raise transport.RPCError(action, "lost reply")
             if fault == "malformed":
                 return {"ok": True}
-        return {"ok": True, "results": rows, "result": rows[0]["result"]}
+        return {"ok": True, "results": rows} if "batch" in cmd else rows[0]
 
     def submit(send, value):
         attempted.append(value)
@@ -662,7 +694,6 @@ def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):
     monkeypatch.setattr(client, "_wait_for_response", respond)
     monkeypatch.setattr(rack, "call_batch", batch)
     monkeypatch.setattr(bridge.plugins, "setParamValue", write)
-    uncertain = fault in ("lost", "malformed")
     if route in ("design", "no-display"):
         features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
                         sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
@@ -676,9 +707,33 @@ def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):
                                                   index=0, count=2, store=variations.TakesStore())
     assert attempted and attempted[0] != .25
     assert len(attempted) == 1 + int(uncertain), (attempted, rack.writes, rack.values)
-    assert len(published) == (2 if uncertain else int(fault == "cancel"))
+    assert len(published) == (2 if uncertain else int(fault == "cancel" or callback))
     assert rack.writes == ([attempted[0], .25] if uncertain else [])
-    assert rack.values == ([.33, .41] if fault == "manual" else [.25, .41])
+    assert rack.values == ([.33, .41] if manual else [.25, .41])
+
+
+@pytest.mark.parametrize("reject", [0, 1, 2])
+@pytest.mark.parametrize("prior", [False, True])
+def test_partial_callback_rejection(monkeypatch, rack, reject, prior):
+    """Preserve edits on either side of a rejected address and any earlier write to that address."""
+    from fl_studio_mcp import sound_design
+
+    rack.labels = ["Cutoff", "Resonance", "Drive"]
+    rack.values = [.25, .41, .5]
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    target = sound_design.PluginTarget(rack.name, 3, dict(enumerate(rack.labels)))
+    rack.labels[reject] = "Different"
+    sent = {reject} if prior else set()
+    monkeypatch.setattr(rack, "call_batch", lambda actions: [
+        bridge._action_response(dict(action=a, params=p), include_traceback=False) for a, p in actions
+    ])
+    changes = [dict(param=i, after=.7) for i in range(3)]
+    rows = sound_design.apply_param_changes(rack, index=0, slot=-1, location="channel",
+                                            changes=changes, target=target, dispatched=sent)
+    assert [i for _, i, _ in rack.writes] == [i for i in range(3) if i != reject]
+    assert sent == ({0, 1, 2} if prior else {0, 1, 2} - {reject})
+    assert [row["ok"] for row in rows] == [i != reject for i in range(3)]
+    assert "changed" in rows[reject]["error"]
 
 
 @pytest.mark.parametrize("failure", ["reply", "storage"])
@@ -752,8 +807,88 @@ def test_variation_reset(monkeypatch, tmp_path, rack, failure, fault):
         assert "Could not restore baseline" not in str(error.value)
 
 
+@pytest.mark.parametrize("route", ["design", "variation", "storage"])
+@pytest.mark.parametrize("fault", ["value", "persistent", "label", "target", "rename", "final-read"])
+def test_recovery_getter(monkeypatch, tmp_path, rack, route, fault):
+    """Throw from real handler getters after a write. Keep label, reset and final checks independent."""
+    from unittest.mock import Mock
+
+    from fl_studio_mcp import sound_design, variations
+
+    rack.name = "Serum"
+    rack.labels, rack.values = ["Filter 1 Cutoff", "Unmapped Widget"], [.25, .41]
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "map.json"))
+    save, send = sound_design.save_patch_snapshot, rack.call_batch
+    reads, failures = [], []
+
+    def snapshot(client, name, **kwargs):
+        if route == "storage" and name.endswith("_v1"):
+            failures.append("storage")
+            raise RuntimeError("interrupted")
+        return save(client, name, **kwargs)
+
+    def batch(actions):
+        results = send(actions)
+        if route != "storage" and not failures and rack.writes:
+            failures.append("reply")
+            raise TimeoutError("interrupted")
+        return results
+
+    def read_label(i, *_):
+        if failures and i == 1:
+            if fault == "label":
+                raise RuntimeError("missing name")
+            if fault == "rename":
+                return "Changed"
+        return rack.labels[i]
+
+    def read(i, *_):
+        phase = len(rack.writes)
+        reads.append((phase, i))
+        if failures and i == 1 and (fault == "persistent" or fault == "value" and phase == 1
+                                    or fault == "final-read" and phase == 2):
+            raise RuntimeError("transient value error")
+        if failures and i == 0 and fault == "target":
+            raise RuntimeError("target error")
+        return rack.values[i]
+
+    monkeypatch.setattr(bridge.plugins, "getParamName", read_label)
+    monkeypatch.setattr(bridge.plugins, "getParamValue", read)
+    monkeypatch.setattr(sound_design, "save_patch_snapshot", snapshot)
+    monkeypatch.setattr(rack, "call_batch", batch)
+    if route == "design":
+        features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                        sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+        result = run_design(monkeypatch, tmp_path, rack, rack.write, Mock(return_value=features), 1)
+        assert not result["ok"] and "interrupted" in result["apply_error"]
+        verified = result["rolled_back_to_best"]
+        assert verified or result["rollback_error"]
+    else:
+        with pytest.raises((RuntimeError, ValueError, TimeoutError), match="interrupted") as error:
+            variations.generate_plugin_variations(call_bridge=rack, index=0, count=2,
+                                                  store=variations.TakesStore())
+        verified = "Could not restore baseline" not in str(error.value)
+    assert failures == ["storage" if route == "storage" else "reply"]
+    assert rack.writes[0][1] == 0 and rack.writes[0][2] != .25
+    blocked = fault in ("target", "rename", "label")
+    assert rack.writes[1:] == ([] if blocked else [(rack.name, 0, .25)]), rack.writes
+    if not blocked:
+        assert rack.values == [.25, .41] and (2, 1) in reads
+    assert verified == (fault == "value")
+
+
 @pytest.mark.parametrize("fault", ["gap", "relabel", "write-target"])
 def test_reset_second_batch(monkeypatch, tmp_path, rack, fault):
+    _reset_second_batch(monkeypatch, tmp_path, rack, fault)
+
+
+@pytest.mark.parametrize("fault", ["throw-gap", "throw-label", "throw-target"])
+def test_reset_getter_second_batch(monkeypatch, tmp_path, rack, fault):
+    _reset_second_batch(monkeypatch, tmp_path, rack, fault)
+
+
+def _reset_second_batch(monkeypatch, tmp_path, rack, fault):
     """A later sparse write batch rechecks addresses in the intervening range."""
     from fl_studio_mcp import sound_design, variations
 
@@ -770,6 +905,20 @@ def test_reset_second_batch(monkeypatch, tmp_path, rack, fault):
     changes = [dict(param=i, after=.5) for i in mapped]
     monkeypatch.setattr(sound_design, "plan_mutate_patch", lambda *a, **k: {"changes": changes})
     send = rack.call_batch
+
+    def read(i, *_):
+        if len(rack.writes) == len(mapped) + 32:
+            if (i == 33 and fault == "throw-gap") or (i == 34 and fault == "throw-target"):
+                raise RuntimeError("unreadable")
+        return rack.values[i]
+
+    def label(i, *_):
+        if len(rack.writes) == len(mapped) + 32 and i == 33 and fault == "throw-label":
+            raise RuntimeError("no label")
+        return rack.labels[i]
+
+    monkeypatch.setattr(bridge.plugins, "getParamValue", read)
+    monkeypatch.setattr(bridge.plugins, "getParamName", label)
 
     def batch(actions):
         results = send(actions)
@@ -790,7 +939,8 @@ def test_reset_second_batch(monkeypatch, tmp_path, rack, fault):
     monkeypatch.setattr(rack, "call_batch", batch)
     with pytest.raises((RuntimeError, TimeoutError), match="lost second reply") as error:
         variations.generate_plugin_variations(call_bridge=rack, index=0, count=2, store=variations.TakesStore())
-    assert [i for _, i, _ in rack.writes] == mapped + (mapped if fault == "gap" else mapped[:32])
-    assert ("Could not restore baseline" in str(error.value)) == (fault != "gap")
-    if fault == "gap":
+    recovered = fault in ("gap", "throw-gap")
+    assert [i for _, i, _ in rack.writes] == mapped + (mapped if recovered else mapped[:32])
+    assert ("Could not restore baseline" in str(error.value)) == (not recovered)
+    if recovered:
         assert rack.values == [.25] * 35

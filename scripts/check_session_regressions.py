@@ -118,6 +118,8 @@ if __name__ == "__main__":
     group.add_argument("--master-layout", action="store_true", help="Check all limiter addresses before probing")
     group.add_argument("--publication", action="store_true", help="Distinguish unpublished commands from lost replies")
     group.add_argument("--variation-reset", action="store_true", help="Verify variation recovery with unreadable knobs")
+    group.add_argument("--callback", action="store_true", help="Separate guard failures from potentially applied edits")
+    group.add_argument("--getters", action="store_true", help="Separate label and value failures during reset")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -215,6 +217,12 @@ if __name__ == "__main__":
                  if args.publication else ("test_mix_plugin_recovery.py::test_variation_reset",
                                            "test_mix_plugin_recovery.py::test_reset_second_batch"))
         refs = [BASE, "b3cc64a", *(["c069988"] if args.variation_reset else []), args.head]
+    if args.callback or args.getters:
+        cases = (("test_mix_plugin_recovery.py::test_callback_rejection",
+                  "test_mix_plugin_recovery.py::test_partial_callback_rejection")
+                 if args.callback else ("test_mix_plugin_recovery.py::test_recovery_getter",
+                                        "test_mix_plugin_recovery.py::test_reset_getter_second_batch"))
+        refs = [BASE, "1430680", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
