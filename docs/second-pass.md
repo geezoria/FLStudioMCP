@@ -102,6 +102,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --recovery
 .venv/Scripts/python.exe scripts/check_session_regressions.py --display
 .venv/Scripts/python.exe scripts/check_session_regressions.py --readback
+.venv/Scripts/python.exe scripts/check_session_regressions.py --progress
+.venv/Scripts/python.exe scripts/check_session_regressions.py --presentation
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -151,6 +153,10 @@ Measure-Session patch --previous ecef5bc
 Measure-Session patch --held --previous ecef5bc
 Measure-Session map --pairs 13 --previous ecef5bc
 Measure-Session map --held --pairs 13 --previous ecef5bc
+Measure-Session patch --pairs 3 --previous d4c0266
+Measure-Session patch --held --pairs 3 --previous d4c0266
+Measure-Session map --pairs 3 --previous d4c0266
+Measure-Session map --held --pairs 3 --previous d4c0266
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
 ```
 
@@ -235,10 +241,10 @@ work. The unchanged values of omitted controls do not prove they were restored.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These seven modes pass 14/118 on #44 and 118/118 on d09d7e5. The default 29 are already part of
+These nine modes pass 18/142 on #44 and 142/142 on 4003e8a. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -339,6 +345,23 @@ Use them to verify behavior, not to predict real-world failure rates.
   followed by a real rejection of the reset by FL (intentionally wrong
   plugin expectation). The exception retained both errors and the saved
   baseline name. Explicit restore recovered all 114 synth controls.
+* `--progress` passed 0/9 on both #44 and d4c0266, then 9/9 on f5db9b6.
+  When a parameter label changes during the last audition, the agent now
+  sees the backup name and the two acknowledged shaping writes or four
+  variation writes. The message no longer denies earlier changes. These
+  counts include acknowledged resets and do not imply a final value.
+  On live 3x Osc, changing the label in the final reply after two real
+  writes produced the correct recovery guidance. Manual restore matched
+  the original 114 values.
+* `--presentation` passed 4/15 on #44, 6/15 on d4c0266 and f5db9b6,
+  then 15/15 on 4003e8a. A missing display or a change to percent text
+  alone no longer blocks an edit. A real value drift from 0.2 to 0.20001
+  does block it. Edit plans keep a transient map of full-precision values
+  for matched controls. This costs a small per-operation allocation and
+  adds no calls, stored fields or response payload. Two missing attachments
+  produce two warnings. On live FL we simulated a display failure during
+  backup and a missing file during each attachment attempt. Both edits
+  succeeded, both warnings reached the caller and both takes remained.
 * In three real wake-only trials per version, resolving the channel after idle
   succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
   of the default insert also improved 0 → 3. Only the channel is the first idle
@@ -395,8 +418,9 @@ wire bytes and may see no model context savings.
 prompts. A separate writer sealed another 50 before implementation, with the
 answer key kept out of the checkout until product freeze at `076ba60`. Both sides
 got 5/21 first and 10/21 top three on development and **9/46 first and 18/46 top
-three** on the blind set. Three and four ambiguous cases respectively were left
-out of ranking. None of the blind top threes changed. Returning candidates does
+three** on the blind set. Three development requests and four blind requests
+require abstention and were excluded from ranking. Blind case 21 asks for 1.4
+on a normalized 0–1 scale. None of the blind top threes changed. Returning candidates does
 not imply it is safe to act. The two sets and the earlier 18-prompt probe have
 different tasks and scoring. That old probe scored 8/18 on the current checkout.
 
@@ -522,6 +546,7 @@ source revisions for replay with `--head` in place of HEAD in the helper.
 |`cp-sentinel*`, `eq-receipt`, `osc-receipt`|40254b2, middle version 18d2c03. Same protocol with a fresh project and the 01eaffd bridge for all three servers.|
 |`eq-display`, `osc-display`|0702aa0, middle version f2b4ca0. All three use the updated 0702aa0 bridge.|
 |Series containing `-readback`|835c70c, middle version ecef5bc. All three use the updated 835c70c bridge.|
+|Series ending in `-progress`|4003e8a, middle version d4c0266. Three triples per patch and map fixture for output and exchange checks only, on the same 835c70c bridge.|
 
 An initial independent review of the entire product diff at 076ba60 **blocked**
 on seven findings. The reviewer also reproduced the saved edit improvement in
@@ -601,6 +626,17 @@ A failed rollback surfaced a runtime error as a validation error. d09d7e5
 preserves the distinction. The expanded replay includes the original
 mid-apply test and checks the exception type on both new double failures.
 
+An eighth complete review at d4c0266 reproduced editing at 689 → 180 ms and
+sketching at 2,758 → 2,264 ms (both 7/7), with matching outputs. It verified
+the first 118 checks, 509 selected tests, 48 loudness reports, 80 additional
+DSP comparisons, the stronger roller export digest and identical schemas
+for 15 compact, 65 lean and 292 full tools. It blocked on misleading
+post-edit advice, reliance on display text and missing attachment warnings.
+The fixes in f5db9b6 and 4003e8a preserve patch and control-map digests and
+exchange counts in all twelve live triples vs d4c0266. A separate evaluator
+confirmed all 300 suggestions, the 18-call replay and 6/10 trial outcomes
+at d4c0266.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -668,12 +704,12 @@ The same test passed on Windows. The log does not establish a cause. No
 threshold or test was changed in response.
 
 With the dev environment active and FL closed, the final local split was
-4,478 passed and five skipped, then 24 timing tests passed with the original
-budgets. The unpacked source distribution collected 4,507 tests and passed
+4,502 passed and five skipped, then 24 timing tests passed with the original
+budgets. The unpacked source distribution collected 4,531 tests and passed
 its five measurement tests. Both Windows shard filters and timing splits
-combined produced the same 4,507 distinct, case-sensitive test IDs once each.
+combined produced the same 4,531 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 83 new regressions were added. The first run with
+cases moved and 107 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.

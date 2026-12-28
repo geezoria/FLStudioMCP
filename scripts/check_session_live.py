@@ -22,6 +22,54 @@ def scratch(pid):
         raise RuntimeError("Expected the supplied scratch PID with PassTwoBench.flp open")
 
 
+async def check_shape_recovery(pid, synth, client, bridge, call, baseline):
+    """Keep actual FL reads, edits and undo. Inject faults only in returned metadata."""
+    from fl_studio_mcp import sound_design
+
+    send = bridge.call_batch
+    control = baseline["controls"]["filter_resonance"]["idx"]
+    for late_change in (False, True):
+        scans = []
+        written = []
+
+        def inject(actions):
+            scratch(pid)
+            replies = send(actions)
+            for (action, params), reply in zip(actions, replies, strict=True):
+                if action == "plugins.setParam":
+                    assert reply["ok"]
+                    written.append(params["param"])
+                if action == "plugins.params":
+                    row = next(p for p in reply["result"]["params"] if p["idx"] == control)
+                    scans.append(row["value"])
+                    if len(scans) == 2:
+                        row.update(value_string=None, warning="simulated backup display failure")
+                    if late_change and written:
+                        row["name"] += " (simulated reassignment)"
+            return replies
+
+        try:
+            with replace.object(bridge, "call_batch", inject):
+                scratch(pid)
+                reply = await client.call_tool("plugin_shape_sound", dict(
+                    index=synth, intent="brighter", audition=True, dry_run=False,
+                ))
+            assert scans[0] == scans[1] and scans[-1] != scans[0] and control in written
+            if late_change:
+                text = reply.content[0].text
+                assert reply.is_error and "layout" in text and "No edits applied" not in text, text
+                assert "pre-shape-brighter-" in text and f"{len(written)} acknowledged" in text
+            else:
+                assert not reply.is_error and reply.structured_content["ok"]
+                assert "simulated backup display failure" in reply.structured_content["warnings"]
+                assert reply.structured_content["applied_count"] == len(written)
+        finally:
+            await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
+        await call("plugin_patch_morph", action="snapshot", name="Check-shape", index=synth)
+        assert sound_design.load_patch_snapshot("Check-shape")["params"] == baseline["params"]
+        print("PASS backup display failure, late label change", late_change, "writes", len(written), flush=True)
+
+
 async def check(pid, synth=None):
     from mcp.client import Client
     from fl_studio_mcp import bridge_client, mix_session, sound_design, variations
@@ -181,6 +229,7 @@ async def check(pid, synth=None):
             saved = await call(patch_tool, action="snapshot", name="Osc", **target)
             assert saved["plugin"].lower() == "3x osc"
             baseline = sound_design.load_patch_snapshot("Osc")
+            await check_shape_recovery(pid, synth, client, bridge, call, baseline)
             # Fail the second save after real writes. Ask FL to reject rollback
             # by passing a stale expectation, then restore the verified original.
             snapshot = sound_design.save_patch_snapshot
@@ -234,6 +283,14 @@ async def check(pid, synth=None):
                             assert files <= retained and len(retained - files) == 2
                             assert all(path.stat().st_size > 0 for path in retained)
                             print("PASS both new files retained after a simulated console failure", flush=True)
+                            from fl_studio_mcp import mcp_ux
+
+                            await call(patch_tool, action="restore", name="Osc", dry_run=False, **target)
+                            with replace.object(mcp_ux, "make_media_entry", side_effect=FileNotFoundError("missing WAV")):
+                                missing = await call(operation, dry_run=False, **kwargs)
+                            assert sum("missing WAV" in w for w in missing["warnings"]) == 2
+                            assert all(Path(t["audio_path"]).is_file() for t in missing["takes"])
+                            print("PASS two attachment warnings and recordings retained", flush=True)
                     if result.get("ok") is False:
                         print("BLOCKED actual design audition", result["error"], flush=True)
                         await call(patch_tool, action="snapshot", name="Silent", **target)
