@@ -83,6 +83,96 @@ class FakeSynthClient:
         return out
 
 
+@pytest.mark.parametrize("forward", [False, True])
+@pytest.mark.parametrize("case", ["linked", "manual", "restore", "morph", "mapped", "address", "duplicate", "bad_value", "late"])
+def test_sparse_plugin_backup(tmp_path, monkeypatch, forward, case):
+    """Direct reads use ordinal offsets but writes use the plug-in's own IDs."""
+    from test_fl_windows import Registrar
+
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    rows = [{"idx": 10, "name": "Fil Cutoff", "value": .25},
+            {"idx": 11, "name": "Unmapped Widget", "value": .41}]
+    if case not in ("linked", "manual"):
+        rows[0]["name"] = "Filter 1 Cutoff"
+        rows += [dict(idx=100+i*2, name="", value=.31) for i in range(129)]
+    initial = {str(r["idx"]): r["value"] for r in rows}
+    writes = []
+
+    class Adapter(FakeSynthClient):
+        def call(self, action, **p):
+            if action == "plugins.getParam":
+                return dict(next(r for r in rows if r["idx"] == p["param"]))
+            if action == "plugins.setParam":
+                row = next(r for r in rows if r["idx"] == p["param"])
+                writes.append(row["idx"])
+                row["value"] = p["value"]
+                if case in ("linked", "manual") and row is rows[0]:
+                    rows[1]["value"] = .75
+                if case == "late" and len(writes) == 32:
+                    rows[32]["idx"] += 1
+                return {"ok": True}
+            return super().call(action, **p)
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": {"params": [], "total": 0}
+                     if not forward and a == "plugins.params" else self.call(a, **p)}
+                    for a, p in actions]
+
+    def audition(*args, **kwargs):
+        if writes:
+            raise RuntimeError("interrupted audition")
+        return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    adapter = Adapter()
+    adapter.params = rows
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: adapter)
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+    reg = Registrar()
+    plugin_tools.register(reg)
+    patch = reg.tools["plugin_patch_morph"]
+    if case in ("linked", "manual"):
+        result = reg.tools["plugin_design_to_target"](channel=0, intent="bright_lead",
+                                                       max_iterations=1, dry_run=False)
+        name = result["backup_snapshot"]
+        assert writes == [10, 10] and rows[1]["value"] == .75
+        if case == "linked":
+            assert not result["ok"] and not result["rolled_back_to_best"]
+            return
+    elif case in ("duplicate", "bad_value"):
+        if case == "duplicate":
+            rows[-1]["idx"] = 10
+        else:
+            rows[-1]["value"] = -1
+        with pytest.raises(ValueError):
+            patch(action="snapshot", name="A", index=0)
+        assert not writes and not (tmp_path / "patches" / "A.json").exists()
+        return
+    elif case == "mapped":
+        sound_design.save_patch_snapshot(adapter, "A", index=0, mapped_only=True)
+        assert sound_design.load_patch_snapshot("A")["params"] == {"10": .25}
+        return
+    else:
+        name = patch(action="snapshot", name="A", index=0)["name"]
+        for r in rows:
+            r["value"] = .75
+    assert sound_design.load_patch_snapshot(name)["params"] == initial
+    if case in ("address", "late"):
+        if case == "address":
+            rows[-1]["idx"] += 1
+        with pytest.raises(ValueError):
+            patch(action="restore", name=name, index=0, dry_run=False)
+        assert len(writes) == (32 if case == "late" else 0)
+        return
+    if case == "morph":
+        patch(action="snapshot", name="B", index=0)
+        receipt = patch(action="morph", snapshot_a=name, snapshot_b="B", index=0, t=0., dry_run=False)
+    else:
+        receipt = patch(action="restore", name=name, index=0, dry_run=False)
+    assert receipt["ok"] and {str(r["idx"]): r["value"] for r in rows} == initial
+
+
 def test_classify_parameters_respects_exclusions():
     mapped = sound_design.classify_parameters(_serum_inventory())
     assert mapped["filter_cutoff"]["idx"] == 7

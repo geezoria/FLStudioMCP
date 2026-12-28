@@ -120,6 +120,8 @@ if __name__ == "__main__":
     group.add_argument("--variation-reset", action="store_true", help="Verify variation recovery with unreadable knobs")
     group.add_argument("--callback", action="store_true", help="Separate guard failures from potentially applied edits")
     group.add_argument("--getters", action="store_true", help="Separate label and value failures during reset")
+    group.add_argument("--sparse", action="store_true", help="Preserve nonordinal plug-in addresses and siblings")
+    group.add_argument("--eq-read", action="store_true", help="Bound EQ edits after incomplete physical readings")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -223,6 +225,10 @@ if __name__ == "__main__":
                  if args.callback else ("test_mix_plugin_recovery.py::test_recovery_getter",
                                         "test_mix_plugin_recovery.py::test_reset_getter_second_batch"))
         refs = [BASE, "1430680", *(["7a036e9"] if args.getters else []), args.head]
+    if args.sparse or args.eq_read:
+        cases = (("test_sound_design.py::test_sparse_plugin_backup",) if args.sparse
+                 else ("test_ears_pro.py::test_eq2_incomplete_units",))
+        refs = [BASE, "2ec9f5b", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
