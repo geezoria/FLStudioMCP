@@ -598,11 +598,15 @@ def compare(args, root):
         new = results["head"][0]["check"]
         if args.case == "roundtrip" and args.held:
             assert all(row["metrics"]["complete"] for row in results["head"]), "Incomplete candidate snapshot"
+            assert all(row["check"]["before"] == old["before"] for rows in results.values() for row in rows)
+            assert new["before"] == new["after"], "Candidate changed an existing control"
         if args.case in ("roundtrip", "patch"):
             field = "applied" if args.case == "roundtrip" else "saved"
             for row in results["head"]:
                 assert row["metrics"]["exact"] == row["metrics"][field], "Candidate lost FL precision"
-        if args.case in {"agent", "requests", "guard", "idle"}:
+        if args.case == "roundtrip" and args.held:
+            print("3x Osc input and output hashes", {k: v[0]["check"] for k, v in results.items()})
+        elif args.case in {"agent", "requests", "guard", "idle"}:
             print("Changed first results", {q: [v, new[q]] for q, v in old.items() if new[q] != v})
         else:
             assert old == new, (old, new)

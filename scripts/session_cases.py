@@ -134,6 +134,10 @@ def _roundtrip(held, pid):
     client = bridge_client.get_client()
     try:
         client.ping()
+        if held:
+            # Untimed fixture control. Older writers can change an unnamed
+            # knob even when simply recalling the patch that was just saved.
+            initial = client.call("plugins.params", **loc, offset=0, limit=128)
         with patch.object(client, "_exchange", wraps=client._exchange) as rpc:
             start = time.perf_counter()
             receipt = sound_design.save_patch_snapshot(client, "Dry", **loc)
@@ -157,8 +161,22 @@ def _roundtrip(held, pid):
                 assert len(values) == live["total"] == 114
                 missing = values.keys() - patch_values.keys()
                 assert all(not p["name"].strip() for p in live["params"] if str(p["idx"]) in missing)
-                return {"complete": int(not missing), "applied": len(patch_values), "exact": exact, "missing": len(missing),
-                        "exchanges": rpc.call_count, "restore_exchanges": writes}, _digest(live)
+                metrics = {"complete": int(not missing), "applied": len(patch_values),
+                           "exact": exact, "missing": len(missing),
+                           "exchanges": rpc.call_count, "restore_exchanges": writes}
+                changed = [p for p, q in zip(initial["params"], live["params"], strict=True) if p != q]
+                metrics["changed"] = len(changed)
+                if changed:
+                    # Preserve the failed comparison, then put the original
+                    # values back outside the measured workflow for the next run.
+                    scratch(pid)
+                    client.call("project.saveUndo", name="Reset 3x Osc benchmark fixture")
+                    for p in changed:
+                        scratch(pid)
+                        client.call("plugins.setParam", **loc, param=p["idx"], value=p["value"],
+                                    expected_name=receipt["plugin"], expected_count=114, expected_label=p["name"])
+                    assert initial == client.call("plugins.params", **loc, offset=0, limit=128)
+                return metrics, {"before": _digest(initial), "after": _digest(live)}
             assert result["ok"] and result["applied_count"] == live["total"] == len(values)
             assert values.keys() == patch_values.keys()
             return {"session_ms": _ms(writing) + (saved - start) * 1000,
