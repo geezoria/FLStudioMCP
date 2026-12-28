@@ -117,6 +117,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --limiter
 .venv/Scripts/python.exe scripts/check_session_regressions.py --pitcher
 .venv/Scripts/python.exe scripts/check_session_regressions.py --speed
+.venv/Scripts/python.exe scripts/check_session_regressions.py --exact
+.venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -183,6 +185,10 @@ Measure-Session map --pairs 13 --previous 22e7d32
 Measure-Session map --held --pairs 13 --previous 22e7d32
 Measure-Session roundtrip --scratch-pid $owned.Id --previous 22e7d32 --pairs 13
 Measure-Session roundtrip --scratch-pid $owned.Id --previous 22e7d32 --held --pairs 3
+Measure-Session patch --previous 5ab853e
+Measure-Session patch --held --previous 5ab853e
+Measure-Session roundtrip --scratch-pid $owned.Id --previous 5ab853e --pairs 13
+Measure-Session roundtrip --scratch-pid $owned.Id --previous 5ab853e --held --pairs 3
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
 .venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix
 ```
@@ -212,11 +218,11 @@ the last decimal place.
 |Same with the house fixture|1,039 / 1,337 / 1,548|300 / 312 / 365|−76.7%|Second arrangement and project size|
 |Four-insert checkpoint, eight FX|353 / 354 / 370|168 / 169 / 171|−52.2%|10 → 4 bridge exchanges, same ordered data|
 |Two-insert checkpoint|204 / 209 / 214|113 / 114 / 116|−45.1%|6 → 3 exchanges|
-|Save EQ 2, reapply, read back and verify|437 / 442 / 449|256 / 273 / 280|−38.2%|13 → 7 exchanges, 36 values in both versions|
+|Save EQ 2, reapply, read back and verify|492 / 531 / 563|288 / 325 / 359|−38.8%|13 → 7 exchanges, 36 values in both versions|
 |Map EQ 2 controls, first and repeated call together|254 / 255 / 261|78 / 81 / 84|−68.2%|8 → 2 exchanges, 36 parameters|
 |Map 3x Osc controls, first and repeated call together|275 / 278 / 281|117 / 123 / 130|−55.7%|8 → 2 exchanges, 114 parameters|
-|Save EQ 2 patch|268 / 273 / 277|55 / 57 / 59|−79.3%|8 → 1 exchanges including labels, values and a layout checksum|
-|Save Limiter patch|268 / 270 / 288|52 / 55 / 58|−79.7%|8 → 1 exchanges, different plugin|
+|Save EQ 2 patch|327 / 340 / 363|68 / 68 / 80|−79.9%|8 → 1 exchanges including labels, values and a layout checksum|
+|Save Limiter patch|322 / 327 / 345|63 / 66 / 67|−79.7%|8 → 1 exchanges, different plugin|
 |8 bars, dark trap, first WAV and two more auditions|3,257 / 3,338 / 3,579|2,562 / 2,630 / 2,681|−21.2%|Same complete WAVs, reports and levels|
 |8 bars, house, same workflow|3,626 / 3,735 / 3,857|2,390 / 2,421 / 2,526|−35.2%|Same checks at both rates|
 |Optional Jam, five changes, six auditions and project build, jump up|5,097 / 5,402 / 5,574|3,711 / 3,852 / 4,161|−28.7%|13 pairs. Six distinct loop hashes, section reports, final spec and parsed project match. One earlier seven-pair repeat missed, see below|
@@ -245,13 +251,13 @@ are for the whole PR. In the latest repeat the middle version 22e7d32 took
 reading every label and display value can be slower than #44's sparse lookup.
 
 The EQ round trip saves the current patch and reapplies it without an intervening
-edit. Timing includes the separate live read and comparison at snapshot precision
-(five decimal places), excluding the test harness PID check. The **restore alone**
-took 133 [132–136] → 176 [168–186] ms, slower in all 13 pairs. Checking
+edit. Timing includes the separate live read, comparison at five decimal places
+and exact match count, excluding the test harness PID check. The **restore alone**
+took 166 [142–180] → 208 [179–227] ms, slower in 11 of 13 pairs. Checking
 addresses after the first 32 controls costs an extra exchange. The complete
-task at 22e7d32 took 266 [263–282] ms. The new validation made no measurable
-difference to a successful round trip. Median worker peak stayed at 36.6 MiB
-and CPU time was 109 → 94 ms. The separate direct test actually changes an EQ parameter and a
+task at 5ab853e took 317 [301–340] ms. The precision change missed the
+timing threshold versus that version. Median worker peak was 36.6 → 36.7 MiB
+and CPU time was 141 → 109 ms. The separate direct test actually changes an EQ parameter and a
 slot switch and requires the verified mixer restore to reverse both.
 
 The 3x Osc run failed the original full-coverage assertion on #44. Ten controls
@@ -263,15 +269,29 @@ extra reads guard batches two through four. Repeats through 2ea9fdd
 matched 18d2c03 on all 114 controls and 11 exchanges. No speed comparison for different
 work. The unchanged values of omitted controls do not prove they were restored.
 
+The [first precision replay](../benchmarks/osc-recall-initial.txt) failed
+the stable output assertion. The middle version wrote zero to unnamed control
+40, whose fresh value was 3.725290298461914e-09. This affected later runs.
+On a fresh stock 3x Osc, repeat with the b944029 driver and `--previous 5ab853e`
+to reproduce the failure. The 37f71c0 driver records the entire starting vector,
+compares it across all workers, records changes and resets any drift between
+workers. These fixture calls are outside the exchange counts. Worker CPU
+includes the reset. In each of three triples #44 skipped ten controls and
+changed none, 5ab853e applied all 114 and changed one, and b944029 applied
+all 114 and changed none. The number of saved values identical to the separate
+readback was 68/104, 78/114 and 114/114. Keep the 3x Osc at its factory
+settings before this comparison. Prior rounds that already wrote zero hid
+the fault. This is a correctness comparison only.
+
 ### Safety and recovery
 
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These twenty modes pass 50/355 on #44 and 355/355 on f71a08d. The default 29 are already part of
+These 21 modes pass 50/380 on #44 and 380/380 on b944029. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -448,7 +468,7 @@ Use them to verify behavior, not to predict real-world failure rates.
   still allowed 33 writes with the combined map or 31 using only the
   semantic map. Both now stop before backup and send zero writes.
   An unchanged high-precision value still allows design. Public map
-  rounding and saved snapshot precision are unchanged. In a live 3x Osc
+  rounding is unchanged. For saved precision see `--exact`. In a live 3x Osc
   trial the requested step on filter cutoff rounded back to 1.0, so no
   actual change occurred. The harness blocked subsequent writes. The
   resonance envelope hold accepted the same step, 0.3041139434 to
@@ -521,6 +541,19 @@ Use them to verify behavior, not to predict real-world failure rates.
   All five calls verified. A suppressed setter left the actual value at
   1.0 instead of 0.55 and failed verification. Each run restored the
   insert and checked for remaining differences.
+* `--exact` passed 0/25 on #44 and 5ab853e and 25/25 on b944029.
+  Five layouts exercise ordinary and variation restore, equal values
+  across a morph and both endpoints. These require the exact write as
+  well as the final value. A skipped value fails even if it stays unchanged.
+  The controls include two Pitcher settings without display text at capture,
+  an unnamed control, index 1024 and a mapped-only backup. The vector now
+  keeps the original numeric precision. A morph sends the exact endpoint,
+  bypasses arithmetic for equal controls, and no longer rounds intermediate
+  writes to four places. Old files still supply the numbers they stored.
+  Precision lost when they were written cannot be recovered.
+  The live `--mix` check on FL 26.2.3 also observed 199/256 and 7/256
+  unchanged after two independent snapshots and a halfway morph. After a
+  manual test write of 0.5 each restore returned exactly to its starting step.
 
 The three `--layout` count checks stop at the first audition. Each cell
 shows exchanges / rows read on a cold map, then the two warm observations.
@@ -552,8 +585,8 @@ plugin includes labels that #44 never checked. There is no timing claim.
   FL Studio 26.2.3 build 5893, API 46, 186 passed, zero failed, one inapplicable
   balance check without audible role measurements. With FL closed we temporarily
   deployed the updated bridge. Both wrong-name writes were refused and left
-  the checkpoint unchanged. A valid morph followed the existing four-decimal
-  interpolation rule, then restore matched the original patch. After closing
+  the checkpoint unchanged. A valid equal-endpoint morph and restore each
+  matched all 36 original EQ values exactly. After closing
   the disposable instance we restored and verified the original bridge and
   Piano Roll state byte-for-byte. No MIDI or client configuration was changed.
   Refresh the bridge with `fl_setup(action="update_bridge")` for strict slot
@@ -720,6 +753,7 @@ source revisions for replay with `--head` in place of HEAD in the helper.
 |Series containing `-readback`|835c70c, middle version ecef5bc. All three use the updated 835c70c bridge.|
 |Series ending in `-progress`|4003e8a, middle version d4c0266. Three triples per patch and map fixture for output and exchange checks only, on the same 835c70c bridge.|
 |Series ending in `-normalized`|2ea9fdd, middle version 22e7d32. One disposable project and the same 8be38a8 bridge across all three server versions.|
+|Series ending in `-exact19`|b944029, middle version 5ab853e. Shared 4d10280 bridge. The 3x Osc fixture reset uses the 37f71c0 driver. Older patch runs used the five-place comparison in the original drivers.|
 
 An initial independent review of the entire product diff at 076ba60 **blocked**
 on seven findings. The reviewer also reproduced the saved edit improvement in
@@ -855,6 +889,13 @@ tests passed, and 36 more audio reports matched. The independent blind
 replay reproduced the 18 calls and all ten decisions. Original, reversed
 and shuffled orders kept all 300 ranked suggestions.
 
+The fourteenth reviewer checked all 84 files at 5ab853e. They reproduced
+editing at 838 → 191 ms (7/7) and confirmed 1,312 selected tests, all 355
+prior checks, 45 matching audio reports and 90 DSP comparisons. They found
+the morph precision error and an import failure with the console pytest
+launcher on the unpacked source distribution. A separate evaluator repeated
+the blind replay, confirmed the 300 suggestions and verified the input files.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -868,7 +909,7 @@ and shuffled orders kept all 300 ranked suggestions.
   uses the last repetitions with a layout checksum. The checksum is checked
   against a separate live read after timing on the new version. All versions
   do that read. Other than timestamps and the new checksum, every field must
-  match. The first triples with that checksum took 400 → 82 → 79 and
+  match at the original file precision. The first triples with that checksum took 400 → 82 → 79 and
   382 → 64 → 65 ms. The next reruns took 459 → 95 → 97 and 380 → 75 → 77 ms.
   After identity validation the two patch comparisons took 330 → 69 → 68
   and 303 → 62 → 61 ms. The four- and two-track checkpoints first took
@@ -886,12 +927,19 @@ and shuffled orders kept all 300 ranked suggestions.
   3x Osc digests matched the fifth review repeats. Earlier fixture runs
   differed across projects and matched within each comparison. These compare server
   versions on one bridge. They do not measure changing the bridge itself.
-  In the latest comparison with 22e7d32 as the middle version, checkpoint
+  In the comparison with 22e7d32 as the middle version, checkpoint
   medians were 354 → 172 → 169 and 209 → 112 → 114 ms, patch medians
   273 → 55 → 57 and 270 → 52 → 55 ms. Maps took 255 → 83 → 81 and
   278 → 120 → 123 ms, the EQ round trip 442 → 266 → 273 ms. All eight
   comparisons matched output digests and required no extra exchanges
   versus 22e7d32. None of the incremental differences passes the timing rule.
+  With 5ab853e as the middle version, patch saves took 340 → 71 → 68 and
+  327 → 65 → 66 ms. The number of values matching FL exactly increased
+  from 17 to 36 on EQ 2 and from 16 to 18 on Fruity Limiter. The median
+  JSON file grew from 1,205 → 1,293 → 1,482 and 1,229 → 1,317 → 1,339
+  bytes including timestamps. Median peak stayed at 33.9 MiB. Worker CPU
+  was 94 → 63 → 78 ms on both fixtures. The incremental timing differences
+  do not pass the gate. The revised driver requires exact candidate values.
 * To profile again set `$env:FLMCP_BENCH_PROFILE='1'` only for
   `Measure-Session edit --pairs 1`, `Measure-Session sketch --pairs 1`,
   `Measure-Session revisions --pairs 1` or `Measure-Session requests --pairs 1`.
@@ -934,18 +982,26 @@ and on 3.12.10 against 1d4a237. CI used 3.13.17. The cause remains unknown.
 The test and deadline are unchanged.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,715 tests and skipped five. All 24 timing tests passed with the
-original budgets. The unpacked source distribution collected 4,744 tests and passed
-its five measurement tests. Both Windows shard filters and timing splits
-combined produced the same 4,744 distinct, case-sensitive test IDs once each.
+passed 4,740 tests and skipped five. All 24 timing tests passed with the
+original budgets. Both Windows shard filters and timing splits
+combined produced the same 4,769 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 320 new regression tests were added. The first run with
+cases moved and 345 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
 Those tests can encounter the real unsaved-work guard. No real project was
 used. The live checks above are separate. The remaining checks passed,
 including 100/100 FLBench tasks, 30/30 offline trajectories and 72 Node tests.
+
+Run `.venv/Scripts/python.exe scripts/check_sdist_tests.py` with the uv build
+dependencies cached. The unpacked #44 source distribution collected 4,324
+tests from both launchers. At 5ab853e, console pytest collected 4,739 and
+exited with an import error, while `python -m pytest` collected 4,744.
+Shipping the repository's root conftest restores the same import path and
+module isolation in the source distribution. Both launchers collected
+the same 4,769 IDs and passed all five measurement tests at 728ff40.
+The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell
 .venv/Scripts/ruff.exe check .

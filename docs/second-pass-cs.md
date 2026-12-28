@@ -43,9 +43,9 @@ ani rozhodování člověka či modelu se do času nezapočítávají.
 | MCP v procesu, výpis nástrojů, mix a simulovaná úprava | 325 [302–370] | 187 [167–207] | −42,3 % | `Measure-Session catalog --previous ecfcaea` |
 | FL, záloha čtyř insertů s osmi efekty, 10 → 4 výměny s bridge | 354 [353–370] | 169 [168–171] | −52,2 % | `Measure-Session checkpoint --previous 22e7d32` |
 | FL, dva inserty, 6 → 3 výměny | 209 [204–214] | 114 [113–116] | −45,1 % | `Measure-Session checkpoint --held --previous 22e7d32` |
-| FL, uložení EQ 2, obnova a ověření všech 36 hodnot, 13 → 7 výměn | 442 [437–449] | 273 [256–280] | −38,2 % | `Measure-Session roundtrip --scratch-pid $owned.Id --previous 22e7d32 --pairs 13` |
-| FL, uložení EQ 2, 8 → 1 výměna | 273 [268–277] | 57 [55–59] | −79,3 % | `Measure-Session patch --previous 22e7d32` |
-| FL, uložení Limiteru, 8 → 1 výměna | 270 [268–288] | 55 [52–58] | −79,7 % | `Measure-Session patch --held --previous 22e7d32` |
+| FL, uložení EQ 2, obnova a ověření všech 36 hodnot, 13 → 7 výměn | 531 [492–563] | 325 [288–359] | −38,8 % | `Measure-Session roundtrip --scratch-pid $owned.Id --previous 5ab853e --pairs 13` |
+| FL, uložení EQ 2, 8 → 1 výměna | 340 [327–363] | 68 [68–80] | −79,9 % | `Measure-Session patch --previous 5ab853e` |
+| FL, uložení Limiteru, 8 → 1 výměna | 327 [322–345] | 66 [63–67] | −79,7 % | `Measure-Session patch --held --previous 5ab853e` |
 | FL, první a opakované mapování EQ 2, 8 → 2 výměny | 255 [254–261] | 81 [78–84] | −68,2 % | `Measure-Session map --pairs 13 --previous 22e7d32` |
 | FL, první a opakované mapování 3x Osc, 8 → 2 výměny | 278 [275–281] | 123 [117–130] | −55,7 % | `Measure-Session map --held --pairs 13 --previous 22e7d32` |
 | Volitelný Jam, pět úprav, šest WAV a projekt, jump up | 5 402 [5 097–5 574] | 3 852 [3 711–4 161] | −28,7 % | `Measure-Session revisions --pairs 13` |
@@ -70,7 +70,7 @@ shrne `.venv/Scripts/python.exe scripts/session_report.py`.
 | První mapování před poslechem, 114 parametrů, výměny s testovacím bridge | 7 | 1 | −85,7 % | `Test-Session --layout` |
 | Odmítnutí chybných parametrů před zápisem | 0/5 | 5/5 | +100 p. b. | `Measure-Session guard --pairs 3` |
 | FL, nalezení kanálu jménem po nečinnosti | 0/3 | 3/3 | +100 p. b. | `Measure-Session idle --pairs 3` |
-| FL, obnovené parametry 3x Osc | 104/114 | 114/114 | +8,8 p. b. | `Measure-Session roundtrip --held --pairs 3 --previous 22e7d32 --scratch-pid $owned.Id` |
+| FL, obnovené parametry 3x Osc | 104/114 | 114/114 | +8,8 p. b. | `Measure-Session roundtrip --held --pairs 3 --previous 5ab853e --scratch-pid $owned.Id` |
 | FL 26.2, chybná frekvence vestavěného EQ | 3/120 | 0/120 | −2,5 p. b. | `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --builtin-eq` |
 
 Tokeny počítá o200k_base. Počet volání agenta zůstal 18, přenesená data
@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 355 kontrol prošlo na výchozí verzi 50, po úpravách všech 355.
+Z celkem 380 kontrol prošlo na výchozí verzi 50, po úpravách všech 380.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -119,6 +119,7 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Obnova mixu při změně efektu nebo chybě čtení | 13/27 | 27/27 | 14 | `Test-Session --limiter` |
 | Ověření hodnoty v Pitcheru a hlášení chyby | 1/28 | 28/28 | 27 | `Test-Session --pitcher` |
 | Rozlišení skutečného kroku Pitcheru od sousedních hodnot | 5/20 | 20/20 | 15 | `Test-Session --speed` |
+| Přesnost obnovených a prolínaných hodnot pluginů | 0/25 | 25/25 | 25 | `Test-Session --exact` |
 
 Na závěr v jednorázovém projektu s prázdným Masterem a insertem 5 spusťte
 `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix`.
@@ -128,6 +129,9 @@ zaokrouhlil rychlost dolů po 1/256 ve všech 31 měřeních. První oprava
 proto chybně zamítla všech pět předvoleb. Po úpravě prošly všechny a
 simulovaný ztracený zápis server rozpoznal. Ověření porovnává skutečnou
 hodnotu s požadavkem, kontrola celé vokální sestavy zde neproběhla.
+Při prolnutí stejných nastavení i návratu z hodnoty 0,5 zůstaly zachované
+oba ověřované kroky Pitcheru, 199/256 a 7/256. Nové snímky uchovávají plnou
+přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
 
 ## Cena změn a další priority
 
@@ -135,10 +139,16 @@ hodnotu s požadavkem, kontrola celé vokální sestavy zde neproběhla.
   Kontrola neuložených změn v tomto měření vracela pevně čistý stav.
   Návrat souboru se ověřil bajt po bajtu. U zvuku se porovnávaly celé WAV
   i měřené úrovně. Zvukový záměr se neměnil.
-- Samotná obnova EQ 2 stojí více času, 133 → 176 ms. Kontrola adres před
+- Samotná obnova EQ 2 stojí více času, 166 → 208 ms. Kontrola adres před
   dalšími zápisy vyžaduje další výměnu s FL. Velké pluginy mohou číst více
   dat, plná záloha má limit 16 384 parametrů. Shodné názvy a stejné rozložení
   neodliší dvě instance. Po chybě mohou předchozí dávky zůstat zapsané.
+- Snímek EQ 2 zabírá 1 205 → 1 482 bajtů a přesně uchovává 17 → 36 hodnot
+  z 36. U Limiteru jde o 1 229 → 1 339 bajtů a 16 → 18 z 18.
+  [První měření 3x Osc](../benchmarks/osc-recall-initial.txt) odhalilo,
+  že meziverze zaokrouhlila nepojmenovaný parametr 40 na nulu. Ve třech
+  nových srovnáních se stejným výchozím stavem zůstalo po opravě všech
+  114 hodnot přesných. Před měřením použijte čerstvý tovární 3x Osc.
 - Úspora kontextu zvýšila medián CPU při 92 hledáních a dvou kontrolách
   stavu z 1 547 na 1 828 ms ve třech vzorcích. Nepřibyly výchozí závislosti.
 - Samostatné opakování na vytíženém počítači u Jam neuspělo
@@ -153,6 +163,12 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 4. uložené projekty, 5. zálohy mixu a pluginů, 6. běžná skica, 7. Jam a DnB,
 8. kontext a hledání, 9. start, 10. analýza a mastering, 11. instalace,
 12. testy a CI. Četnost použití odhadujeme bez telemetrie.
+
+V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
+nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
+testů najdou oba spouštěče stejných 4 769 případů. Všech pět testů
+měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
+a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 
 Nejvíc zbývá získat ve vyhledávání, kde 28 ze 46 zadání nemělo správný
 výsledek ani v první trojici. Dále ve studeném startu (celkem 2,41 → 2,61 s),
