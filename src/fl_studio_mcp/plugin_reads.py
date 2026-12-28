@@ -37,8 +37,37 @@ def matches_normalized(actual, target):
     return actual == round(target * 65536) / 65536 or math.isclose(actual, target, abs_tol=1e-6)
 
 
+def page_total(client, loc, page):
+    """Use a page's declared size, or the legacy count RPC. Never infer it from a prefix."""
+    if "total" in page:
+        total = page["total"]
+    else:
+        count = client.call("plugins.paramCount", **loc)
+        if not isinstance(count, dict) or count.get("ok") is False:
+            raise ValueError(f"Could not read plugin parameter count: {count}")
+        # Some direct-only adapters report count on the page itself.
+        total = count.get("count", page.get("count"))
+    if "count" in page and (type(page["count"]) is not int or page["count"] != total):
+        raise ValueError("Conflicting plugin parameter counts")
+    if type(total) is not int or total < 0:
+        raise ValueError("Missing or invalid plugin parameter count")
+    return total
+
+
+def parameter_id(item):
+    """Resolve the two adapter spellings without mutating the response or guessing an address."""
+    if not isinstance(item, dict):
+        raise ValueError("Invalid plugin parameter row")
+    index = item.get("idx", item.get("index"))
+    if type(index) is not int or index < 0:
+        raise ValueError(f"Invalid parameter index {index}")
+    if "index" in item and (type(item["index"]) is not int or item["index"] != index):
+        raise ValueError("Conflicting plugin parameter IDs")
+    return index
+
+
 def validate_param(item, expected, *, need_value=True):
-    if (type(item.get("idx")) is not int or item["idx"] != expected
+    if (parameter_id(item) != expected
             or not isinstance(item.get("name"), str) or item.get("error")):
         raise ValueError(f"Could not capture parameter {expected}: {item.get('error') or 'invalid row'}")
     if need_value:
@@ -98,7 +127,7 @@ class PluginTarget:
                 if name != self.name or total != self.total:
                     raise ValueError("Plugin changed during restore")
                 for pos, item in enumerate(page, offset):
-                    i = item.get("idx")
+                    i = parameter_id(item)
                     validate_param(item, i, need_value=self.resetting is None or i in requested)
                     if self.positions.get(i) != pos or self.labels[i] != item["name"].strip():
                         raise ValueError(f"Plugin layout changed at parameter {i}")
@@ -118,7 +147,7 @@ class PluginTarget:
                 raise ValueError("Plugin changed during restore")
             for (a, b), page in zip(group, pages, strict=True):
                 rows = page.get("params") or []
-                if type(page.get("total")) is not int or page["total"] != self.total or len(rows) != b-a+1:
+                if page_total(client, loc, page) != self.total or len(rows) != b-a+1:
                     raise ValueError("Plugin layout changed or read was incomplete")
                 for i, row in enumerate(rows, a):
                     # A span can include untouched gaps. Apply the same
@@ -148,9 +177,9 @@ def _batched_pages(client, locations, limit, max_total, value_indices):
             for pos, i in enumerate(pending):
                 name = results[2 * pos].get("name")
                 page = results[2 * pos + 1]
-                total = page.get("total")
-                if not isinstance(name, str) or not name.strip() or type(total) is not int or total < 0:
-                    raise ValueError(f"No plugin or missing parameter count at {group[i]}")
+                total = page_total(client, group[i], page)
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError(f"No plugin at {group[i]}")
                 if max_total is not None and total > max_total:
                     raise ValueError(f"Cannot capture all {total} plugin parameters (limit {max_total})")
                 if names[i] is not None and (names[i], totals[i]) != (name, total):
@@ -161,13 +190,13 @@ def _batched_pages(client, locations, limit, max_total, value_indices):
                 if not isinstance(items, list) or len(items) != min(128, target - len(params[i])):
                     raise ValueError("Incomplete plugin parameter list during capture")
                 for item in items:
-                    index = item.get("idx")
-                    if type(index) is not int or index < 0:
-                        raise ValueError(f"Invalid parameter index {index}")
+                    index = parameter_id(item)
                     need_value = value_indices is None or index in value_indices
                     validate_param(item, index, need_value=need_value)
                     if not need_value:
                         item = {"idx": index, "name": item["name"]}
+                    elif "idx" not in item:
+                        item = dict(item, idx=index)
                     params[i].append(item)
                 if len(params[i]) < target:
                     more.append(i)
@@ -185,8 +214,8 @@ def _direct_page(client, loc, offset, limit, value_indices=None):
     page = client.call("plugins.params", **request)
     if page.get("ok") is False:
         raise ValueError(f"Cannot confirm plugin layout: {page.get('error')}")
-    name, total, rows = identity.get("name"), page.get("total"), page.get("params")
-    if (not isinstance(name, str) or not name.strip() or type(total) is not int or total < 0
+    name, total, rows = identity.get("name"), page_total(client, loc, page), page.get("params")
+    if (not isinstance(name, str) or not name.strip()
             or not isinstance(rows, list) or len(rows) != min(total - offset, limit)):
         raise ValueError("Incomplete direct plugin layout")
     return name.strip(), total, rows
@@ -208,11 +237,11 @@ def _direct_inventory(client, loc, limit, max_total, resetting, order):
             raise ValueError("Plugin changed during direct capture")
         identity = name, total
         for item in page:
-            i = item.get("idx")
+            i = parameter_id(item)
             validate_param(item, i, need_value=resetting is None or i in resetting)
-            if i < 0 or i in found:
+            if i in found:
                 raise ValueError(f"Invalid or duplicate parameter {i} in plugin layout")
-            found[i] = item
+            found[i] = item if "idx" in item else dict(item, idx=i)
         if len(found) >= (total if limit is None else min(total, limit)):
             break
     return name, total, list(found.values()), True

@@ -260,7 +260,7 @@ class TestPageFormats:
             test_adapter_recovery(api, monkeypatch, mode, "design" if operation == "recovery" else "variation", None)
 
     @pytest.mark.parametrize("route", ["snapshot", "semantic", "after"])
-    @pytest.mark.parametrize("fault", ["aliases", "bool", "negative", "count", "absent", "failed", "short"])
+    @pytest.mark.parametrize("fault", ["aliases", "bool", "negative", "count", "split", "absent", "failed", "short"])
     def test_contradiction(self, api, monkeypatch, route, fault):
         host = Host("forward")
         host.rows[0]["name"] = "Fil Cutoff"
@@ -282,9 +282,13 @@ class TestPageFormats:
                     reply["count"] = reply["total"] + 1
                 elif fault == "short":
                     reply["params"].pop()
+                elif fault == "split":
+                    reply["count"] = reply.pop("total")
                 else:
                     reply.pop("total")
             if action == "plugins.paramCount":
+                if fault == "split":
+                    return {"count": 3}
                 return {} if fault == "absent" else {"ok": False, "error": "failed", "count": 2}
             return reply
 
