@@ -108,7 +108,7 @@ packages = ["src/fl_studio_mcp"]
 include = [
     "src", "fl_bridge", "tests", "docs", "mcpb", "mcpb-audio",
     "README.md", "CHANGELOG.md", "LICENSE", "server.json",
-    "scripts/measure_workflows.py", "scripts/session_cases.py",
+    "scripts/measure_workflows.py", "scripts/session_cases.py", "scripts/check_session_live.py",
 ]
 exclude = ["docs/demo.gif"]
 

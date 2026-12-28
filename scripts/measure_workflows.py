@@ -24,7 +24,7 @@ else:
 
 BASE = "b5b31c7a7e622130e8ed2efbbec019845a03f7f9"
 CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live", *SESSION_CASES)
-LIVE_CASES = {"live", "checkpoint", "patch", "idle", "map"}
+LIVE_CASES = {"live", "checkpoint", "patch", "idle", "map", "roundtrip"}
 # Ambiguous operations with an explicit target, plus requests where a generic list
 # or color rule would get in the way. Each line is a separate producer request.
 TUNE = """
@@ -467,7 +467,7 @@ def peak_mib():
     )
 
 
-def worker(case, held, folder):
+def worker(case, held, folder, scratch_pid=None):
     import fl_studio_mcp
 
     if not os.environ.get("FLMCP_BENCH_ROOT") or Path(os.environ["FLMCP_BENCH_ROOT"]) != folder:
@@ -480,7 +480,7 @@ def worker(case, held, folder):
     )
     cpu = time.process_time()
     if case in SESSION_CASES:
-        metrics, check = session_case(case, held, folder)
+        metrics, check = session_case(case, held, folder, scratch_pid)
     elif case == "live":
         metrics, check = live(held)
     elif case == "agent":
@@ -507,7 +507,7 @@ def snapshot(rev, folder):
     return folder / "src"
 
 
-def run(case, held, source, folder):
+def run(case, held, source, folder, scratch_pid=None):
     env = dict(
         os.environ,
         TEMP=str(folder.resolve()),
@@ -534,6 +534,8 @@ def run(case, held, source, folder):
             FLMCP_PIANO_ROLL_DIR=str(folder / "piano"),
         )
     cmd = [sys.executable, str(Path(__file__).resolve()), case, "--worker"]
+    if scratch_pid:
+        cmd.extend(["--scratch-pid", str(scratch_pid)])
     if held:
         cmd.append("--held")
     return json.loads(
@@ -576,7 +578,7 @@ def compare(args, root):
             order.reverse()
         for key in order:
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                row = run(args.case, args.held, versions[key], Path(tmp))
+                row = run(args.case, args.held, versions[key], Path(tmp), args.scratch_pid)
             results[key].append(row)
             print(i + 1, key, row["metrics"], flush=True)
     for key, rows in results.items():
@@ -594,6 +596,8 @@ def compare(args, root):
         print("base", old)
     if not args.solo:
         new = results["head"][0]["check"]
+        if args.case == "roundtrip" and args.held:
+            assert all(row["metrics"]["complete"] for row in results["head"]), "Incomplete candidate snapshot"
         if args.case in {"agent", "requests", "guard", "idle"}:
             print("Changed first results", {q: [v, new[q]] for q, v in old.items() if new[q] != v})
         else:
@@ -633,6 +637,7 @@ def main():
     parser.add_argument("--held", action="store_true", help="use the held-out input")
     parser.add_argument("--pairs", type=int, default=7)
     parser.add_argument("--solo", action="store_true", help="baseline only")
+    parser.add_argument("--scratch-pid", type=int, help="roundtrip only. Rewrites a patch in disposable PassTwoBench.flp")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--json", help="Also write raw measurements and checks to a new file")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -641,15 +646,17 @@ def main():
         parser.error("Use normal Python mode so output equivalence checks run")
     if args.pairs < 1:
         parser.error("--pairs must be positive")
+    if (args.case == "roundtrip") != bool(args.scratch_pid):
+        parser.error("Use --scratch-pid only with roundtrip, which requires the disposable FL process ID")
     if args.worker:
         if os.environ.get("FLMCP_BENCH_PROFILE") == "1":
             import cProfile
             import pstats
             with cProfile.Profile() as profile:
-                worker(args.case, args.held, Path.cwd())
+                worker(args.case, args.held, Path.cwd(), args.scratch_pid)
             pstats.Stats(profile, stream=sys.stderr).strip_dirs().sort_stats("time").print_stats(30)
         else:
-            worker(args.case, args.held, Path.cwd())
+            worker(args.case, args.held, Path.cwd(), args.scratch_pid)
     else:
         with tempfile.TemporaryDirectory(prefix="flmcp-workflows-") as root:
             compare(args, Path(root))

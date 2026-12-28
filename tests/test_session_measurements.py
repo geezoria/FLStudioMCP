@@ -3,6 +3,7 @@ from argparse import Namespace
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -12,8 +13,15 @@ from scripts.session_cases import _session_digest
 
 def _args(**changes):
     defaults = dict(case="sketch", held=False, base="main", head="HEAD", previous=None, solo=False,
-                    extend=None, pairs=1, verbose=False, json=None)
+                    extend=None, pairs=1, verbose=False, json=None, scratch_pid=None)
     return Namespace(**(defaults | changes))
+
+
+def test_roundtrip_requires_explicit_scratch_pid(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["measure_workflows", "roundtrip", "--base", "main"])
+    with pytest.raises(SystemExit, match="2"):
+        bench.main()
+    assert "--scratch-pid" in capsys.readouterr().err
 
 
 def test_extend_rejects_moving_head(tmp_path, monkeypatch):

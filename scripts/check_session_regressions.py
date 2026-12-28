@@ -53,7 +53,8 @@ def run(ref, folder, cases):
         # same tests beside each archived bridge, not the current checkout.
         local = source.parent / "tests"
         local.mkdir()
-        for name in {"conftest.py", *(case.split("::")[0] for case in cases)}:
+        # test_file_bridge imports its registrar from test_fl_windows.
+        for name in {"conftest.py", "test_fl_windows.py", *(case.split("::")[0] for case in cases)}:
             shutil.copyfile(tests / name, local / name)
         shutil.copyfile(tests.parent / "conftest.py", local.parent / "conftest.py")
         tests = local

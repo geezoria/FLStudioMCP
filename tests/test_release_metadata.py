@@ -52,8 +52,8 @@ def test_sdist_includes_mcpb_audio():
     assert match is not None
     entries = re.findall(r'"([^"]+)"', match.group(1))
     assert "mcpb" in entries and "mcpb-audio" in entries
-    # test_session_measurements imports both helpers during pytest collection.
-    assert {"scripts/measure_workflows.py", "scripts/session_cases.py"} <= set(entries)
+    # Measurement tests import the driver and cases. Roundtrip also needs the scratch guard.
+    assert {"scripts/measure_workflows.py", "scripts/session_cases.py", "scripts/check_session_live.py"} <= set(entries)
 
 
 def test_release_workflow_ships_both_bundles():

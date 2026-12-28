@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SESSION_CASES = ("edit", "sketch", "sketch-fallback", "checkpoint", "patch", "map", "requests", "guard",
-                 "revisions", "idle", "catalog", "trace")
+                 "revisions", "idle", "catalog", "trace", "roundtrip")
 
 
 def count_tokens(metrics):
@@ -119,6 +119,52 @@ def _project(case, held, folder):
     metrics["read_peak_B"] = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     return metrics, _digest(_canonical([before, after], folder))
+
+
+def _roundtrip(held, pid):
+    """Reapply the current patch on a disposable FL instance and verify the actual values."""
+    from fl_studio_mcp import bridge_client, sound_design, variations
+    if __package__:
+        from .check_session_live import scratch
+    else:
+        from check_session_live import scratch
+
+    scratch(pid)
+    loc = dict(index=4, location="channel", slot=-1) if held else dict(index=1, location="mixer", slot=0)
+    client = bridge_client.get_client()
+    try:
+        client.ping()
+        with patch.object(client, "_exchange", wraps=client._exchange) as rpc:
+            start = time.perf_counter()
+            receipt = sound_design.save_patch_snapshot(client, "Dry", **loc)
+            saved = time.perf_counter()
+            calls = rpc.call_count
+            assert receipt["ok"] and receipt["plugin"].lower() == ("3x osc" if held else "fruity parametric eq 2")
+            scratch(pid)
+            writing = time.perf_counter()
+            result = variations.restore_snapshot(client, "Dry", **loc)
+            restored = time.perf_counter()
+            writes = rpc.call_count - calls
+            live = client.call("plugins.params", **loc, offset=0, limit=128)
+            values = {str(p["idx"]): round(p["value"], 5) for p in live["params"]}
+            if held:
+                # Older versions skipped unnamed controls on 3x Osc. Keep
+                # that failure visible. Do not compare speed for different work.
+                patch_values = sound_design.load_patch_snapshot("Dry")["params"]
+                assert result["ok"] and result["applied_count"] == len(patch_values)
+                assert len(values) == live["total"] == 114
+                missing = values.keys() - patch_values.keys()
+                assert all(not p["name"].strip() for p in live["params"] if str(p["idx"]) in missing)
+                assert all(values[i] == value for i, value in patch_values.items())
+                return {"complete": int(not missing), "applied": len(patch_values), "missing": len(missing),
+                        "exchanges": rpc.call_count, "restore_exchanges": writes}, _digest(live)
+            assert result["ok"] and result["applied_count"] == live["total"] == len(values)
+            assert values == sound_design.load_patch_snapshot("Dry")["params"]
+            return {"session_ms": _ms(writing) + (saved - start) * 1000,
+                    "restore_ms": (restored - writing) * 1000,
+                    "exchanges": rpc.call_count, "restore_exchanges": writes}, _digest([live, result])
+    finally:
+        client.close()
 
 
 def _live(case, held):
@@ -347,7 +393,9 @@ async def _trace(folder):
             "text_B": sum(len(t.encode()) for t in texts), "_texts": {"response": texts}}, _digest(_canonical(checks, folder))
 
 
-def session_case(case, held, folder):
+def session_case(case, held, folder, scratch_pid=None):
+    if case == "roundtrip":
+        return _roundtrip(held, scratch_pid)
     if case == "trace":
         return asyncio.run(_trace(folder))
     if case == "sketch-fallback":
