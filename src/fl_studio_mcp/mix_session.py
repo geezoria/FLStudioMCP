@@ -75,6 +75,17 @@ def _normalize_tracks(track_indices, count):
     return normalized, True
 
 
+def _validate_fx_controls(track):
+    # Older bridges or existing checkpoints may contain the -1 sentinel.
+    # None denotes an API unavailable on this version and skips that control.
+    for slot, fx in track["slots"].items():
+        mix = fx.get("mix")
+        if (fx.get("enabled") not in (True, False, None)
+                or mix is not None and (type(mix) not in (int, float) or not 0 <= mix <= 1)):
+            raise ValueError(f"Invalid FX control on track {track['index']} slot {slot}. "
+                             "Check the effect and capture a fresh checkpoint with the updated bridge.")
+
+
 def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     client = get_client()
     metadata = client.call("project.metadata")
@@ -83,6 +94,7 @@ def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     tracks = {}
     reads = [("mixer.checkpointTrack", {"track": i}) for i in selected]
     for state in _actions(client, reads):
+        _validate_fx_controls(state)
         tracks[str(state["index"])] = state
     if set(tracks) != {str(i) for i in selected}:
         raise ValueError("Mixer layout changed during capture")
@@ -291,6 +303,8 @@ def diff(name, other=None):
 
 def restore(name, dry_run=False):
     saved = _load(name)
+    for track in saved["tracks"].values():
+        _validate_fx_controls(track)
     channel_indices = saved.get("channel_routes", ())
     scoped = saved.get("scoped_tracks")
 

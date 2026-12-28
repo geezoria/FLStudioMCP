@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 import warnings
 import pytest
 
@@ -109,6 +110,24 @@ def test_missing_or_replaced_plugin_never_receives_old_parameters(mixer):
     out = ms.restore("Before")
     assert not out["ok"] and out["remaining"][0]["field"] == "slots.2.name"
     assert mixer.writes == []
+
+
+@pytest.mark.parametrize("source", ["old_bridge", "saved_file"])
+@pytest.mark.parametrize("field", ["mix", "enabled"])
+def test_invalid_checkpoint_slot_rejected_before_writing(mixer, source, field):
+    if source == "old_bridge":
+        mixer.track["slots"]["2"][field] = -1
+        with pytest.raises(ValueError, match="FX"):
+            ms.save("Scratch", include_plugin_params=False)
+        assert not ms._path("Scratch").exists()
+    else:
+        ms.save("Scratch", include_plugin_params=False)
+        data = ms._load("Scratch")
+        data["tracks"]["1"]["slots"]["2"][field] = -1
+        ms._path("Scratch").write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match="FX"):
+            ms.restore("Scratch")
+    assert not mixer.writes
 
 
 def test_excluding_params_immutable_names_and_project_guard(mixer):

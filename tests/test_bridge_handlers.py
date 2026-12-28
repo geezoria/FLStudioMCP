@@ -1369,11 +1369,23 @@ def test_warm_map_bounds_actual_fl_reads(tmp_path, monkeypatch, initial, replace
 
 @pytest.mark.parametrize("failure", ["count", "valid", "name", "blank", "id", "mix", "enabled", "rack"])
 def test_unreadable_slot_never_becomes_an_empty_checkpoint(tmp_path, monkeypatch, failure):
+    _check_slot_recovery(tmp_path, monkeypatch, failure)
+
+
+@pytest.mark.parametrize("source", ["enabled", "mix", "legacy_mix"])
+@pytest.mark.parametrize("value", [-1., 1.1])
+def test_invalid_fx_read_cannot_become_a_restore_target(tmp_path, monkeypatch, source, value):
+    _check_slot_recovery(tmp_path, monkeypatch, source, value)
+
+
+def _check_slot_recovery(tmp_path, monkeypatch, failure, bad_value=None):
     from fl_studio_mcp import mix_session
 
     def getter(field, result):
         def read(*args):
             if field == failure:
+                if bad_value is not None:
+                    return bad_value
                 raise RuntimeError(f"failed {field}")
             if field == "name" and failure == "blank":
                 return " "
@@ -1385,9 +1397,15 @@ def test_unreadable_slot_never_becomes_an_empty_checkpoint(tmp_path, monkeypatch
     monkeypatch.setattr(bridge.mixer, "getSlotCount", getter("count", 1), raising=False)
     monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", getter("rack", True), raising=False)
     monkeypatch.setattr(bridge.mixer, "getTrackPluginId", getter("id", 100))
-    monkeypatch.setattr(bridge.mixer, "getPluginMixLevel", getter("mix", .7), raising=False)
+    if failure == "legacy_mix":
+        monkeypatch.delattr(bridge.mixer, "getPluginMixLevel", raising=False)
+    else:
+        monkeypatch.setattr(bridge.mixer, "getPluginMixLevel", getter("mix", .7), raising=False)
     monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 0x70001F00, raising=False)
-    monkeypatch.setattr(bridge.device, "getLinkedValue", getter("enabled", 1.))
+    monkeypatch.setattr(bridge.midi, "REC_Plug_MixLevel", 0x70001F01, raising=False)
+    def linked(event):
+        return getter("enabled", 1.)() if event == 100 + 0x70001F00 else getter("legacy_mix", .7)()
+    monkeypatch.setattr(bridge.device, "getLinkedValue", linked)
     monkeypatch.setattr(bridge.plugins, "isValid", getter("valid", True))
     monkeypatch.setattr(bridge.plugins, "getPluginName", getter("name", "EQ"))
 
@@ -1406,7 +1424,8 @@ def test_unreadable_slot_never_becomes_an_empty_checkpoint(tmp_path, monkeypatch
     assert not (tmp_path / "Original.json").exists()
     failure = None
     mix_session.save("Original", track_indices=[1], include_plugin_params=False)
-    assert mix_session._load("Original")["tracks"]["1"]["slots"]["0"]["name"] == "EQ"
+    slot = mix_session._load("Original")["tracks"]["1"]["slots"]["0"]
+    assert slot["name"] == "EQ" and slot["enabled"] is True and slot["mix"] == .7
     assert mix_session.restore("Original")["changes"] == []
 
 

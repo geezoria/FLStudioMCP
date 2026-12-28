@@ -38,6 +38,10 @@ BOUNDS = (
     "test_sound_design.py::test_patch_requires_identity_before_any_undo_or_write",
 )
 SLOTS = ("test_bridge_handlers.py::test_unreadable_slot_never_becomes_an_empty_checkpoint",)
+RECOVERY = (
+    "test_bridge_handlers.py::test_invalid_fx_read_cannot_become_a_restore_target",
+    "test_mix_session.py::test_invalid_checkpoint_slot_rejected_before_writing",
+)
 WRITES = (
     "test_sound_design.py::test_swap_between_write_batches_stops_before_replacement",
     "test_sound_design.py::test_terminal_capture_cannot_claim_a_replacement_plugin",
@@ -86,6 +90,7 @@ if __name__ == "__main__":
     group.add_argument("--bounds", action="store_true", help="Check callback work and blank plugin identity")
     group.add_argument("--slots", action="store_true", help="Reject incomplete FX racks in the actual bridge")
     group.add_argument("--writes", action="store_true", help="Exercise mid-restore and final audition changes")
+    group.add_argument("--recovery", action="store_true", help="Exercise unavailable controls and partial operations")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -98,6 +103,9 @@ if __name__ == "__main__":
     if args.writes:
         cases = WRITES
         refs = [BASE, "6af2de7", args.head]
+    if args.recovery:
+        cases = RECOVERY
+        refs = [BASE, "18d2c03", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

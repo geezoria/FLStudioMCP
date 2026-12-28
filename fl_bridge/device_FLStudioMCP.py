@@ -1638,7 +1638,9 @@ def _slot_enabled(tr, slot, strict=False):
         return None
     if strict:
         value = device.getLinkedValue(ev)
-        if not math.isfinite(value):
+        # getLinkedValue returns -1 for an unlinked control. It does not
+        # mean bypassed and must never be persisted as a switch position.
+        if not 0 <= value <= 1:
             raise ValueError("invalid FX switch value")
         return value >= 0.5
     value = _safe(device.getLinkedValue, ev)
@@ -1715,7 +1717,7 @@ def _fx_slots(tr, strict=False):
                     raise ValueError("missing plugin name")
                 slot["enabled"] = _slot_enabled(tr, s, strict)
                 slot["mix"] = _slot_mix(tr, s, strict)
-                if strict and slot["mix"] is not None and not math.isfinite(slot["mix"]):
+                if strict and slot["mix"] is not None and not 0 <= slot["mix"] <= 1:
                     raise ValueError("invalid FX mix")
             slots.append(slot)
         except Exception as exc:
