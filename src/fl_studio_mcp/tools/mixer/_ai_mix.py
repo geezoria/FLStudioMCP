@@ -254,7 +254,7 @@ def _find_master_limiter_ceiling(
 ) -> dict[str, Any] | None:
     """Find the last active Master FX slot exposing a semantic `'ceiling'` control via `plugin_semantics`."""
     from ... import plugin_semantics
-    from ...plugin_reads import require_normalized
+    from ...plugin_reads import page_total, parameter_id, require_normalized
 
     slots: list[dict[str, Any]] = []
     try:
@@ -287,49 +287,38 @@ def _find_master_limiter_ceiling(
         max_scan = 512
         total = None
         layout = []
-        try:
-            while offset < max_scan:
+        loc = dict(index=0, slot=slot_idx, location="mixer")
+        while offset < max_scan:
+            try:
                 p_resp = client.call(
-                    "plugins.params",
-                    index=0,
-                    slot=slot_idx,
-                    location="mixer",
-                    limit=min(page, max_scan - offset),
-                    offset=offset,
+                    "plugins.params", **loc, limit=min(page, max_scan - offset), offset=offset,
                 )
                 if not isinstance(p_resp, dict) or p_resp.get("ok") is False:
                     raise ValueError("Could not read Master FX controls")
-                if offset and total != p_resp.get("total"):
-                    raise ValueError("Master FX layout changed during discovery")
-                total = p_resp.get("total")
-                items = p_resp.get("params") or []
-                if not items:
-                    break
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    r_idx = it.get("idx", it.get("index"))
-                    if r_idx is None or isinstance(r_idx, bool):
-                        continue
-                    if type(r_idx) is int and isinstance(it.get("name"), str) and not it.get("error"):
-                        layout.append((r_idx, it["name"]))
-                    raw_params.append({
-                        "index": int(r_idx),
-                        "name": str(it.get("name") or ""),
-                        "value": it.get("value"),
-                        "display": str(it.get("display", it.get("value_string", "")) or ""),
-                    })
-                if p_resp.get("total") is not None:
-                    try:
-                        max_scan = min(512, max(0, int(p_resp["total"])))
-                    except (TypeError, ValueError):
-                        pass
-                offset += len(items)
-                if len(items) < page:
-                    break
-        except Exception:
-            log.debug("Could not inspect Master FX slot %d (%s) params", slot_idx, slot_name, exc_info=True)
-            continue
+            except Exception:
+                if offset or verify_values:
+                    raise
+                log.debug("Could not inspect Master FX slot %d (%s) params", slot_idx, slot_name, exc_info=True)
+                break
+            count = page_total(client, loc, p_resp)
+            if offset and total != count:
+                raise ValueError("Master FX layout changed during discovery")
+            total = count
+            max_scan = min(512, total)
+            items = p_resp.get("params")
+            if not isinstance(items, list) or len(items) != min(page, max_scan - offset):
+                raise ValueError("Incomplete Master FX parameter page")
+            for it in items:
+                r_idx = parameter_id(it)
+                if isinstance(it.get("name"), str) and not it.get("error"):
+                    layout.append((r_idx, it["name"]))
+                raw_params.append({
+                    "index": r_idx,
+                    "name": str(it.get("name") or ""),
+                    "value": it.get("value"),
+                    "display": str(it.get("display", it.get("value_string", "")) or ""),
+                })
+            offset += len(items)
 
         if not raw_params:
             continue
@@ -356,14 +345,14 @@ def _find_master_limiter_ceiling(
                 for item in raw_params:
                     require_normalized(item["value"], item["index"])
             for start in range(512, total, page):
-                result = client.call("plugins.params", index=0, slot=slot_idx, location="mixer",
-                                     offset=start, limit=page)
-                items = result.get("params") or []
-                if (result.get("ok") is False or result.get("total") != total
-                        or len(items) != min(page, total - start)):
+                result = client.call("plugins.params", **loc, offset=start, limit=page)
+                items = result.get("params")
+                if (result.get("ok") is False or page_total(client, loc, result) != total
+                        or not isinstance(items, list) or len(items) != min(page, total - start)):
                     raise ValueError("Master limiter layout changed during discovery")
-                for i, item in enumerate(items, start):
-                    if item.get("idx") != i or not isinstance(item.get("name"), str) or item.get("error"):
+                for item in items:
+                    i = parameter_id(item)
+                    if not isinstance(item.get("name"), str) or item.get("error"):
                         raise ValueError(f"Cannot confirm Master limiter parameter {i}")
                     if verify_values:
                         require_normalized(item.get("value"), i)
