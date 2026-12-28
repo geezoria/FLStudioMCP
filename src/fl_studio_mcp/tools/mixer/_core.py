@@ -456,6 +456,25 @@ def _verify_layout(edits, channels, layout):
     return results
 
 
+def _set_volume_db(client, *, track, db, report_rejection=False):
+    options = {"report_rejection": True} if report_rejection else {}
+    result = client.call("mixer.setVolumeDb", track=track, db=db, **options)
+    if result.get("ok") is False:
+        return result
+    info = client.call("mixer.trackInfo", track=result["track"])
+    if info.get("ok") is False:
+        # A rejected readback cannot retract the earlier fader write.
+        return {"ok": False, "error": info.get("error") or "Could not read the applied fader"}
+    shown = info.get("volume_db")
+    expected = result.get("expected_db")
+    info["clamped"] = result.get("clamped", False)
+    info["verified"] = isinstance(shown, (int, float)) and (
+        shown == float("-inf") if expected is None else abs(shown - expected) <= 0.05)
+    if not info["verified"] and isinstance(shown, (int, float)) and db < -60 and shown < -60:
+        info["note"] = "FL's fader moves in steps too coarse to hit levels below about -60 dB exactly."
+    return info
+
+
 def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -> None:
     @tools.read("Count Mixer Tracks")
     def mixer_count() -> dict[str, Any]:
@@ -887,22 +906,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         balance all inserts and Master automatically from measured peaks. Undoable via
         `project_undo`; returns actual `volume_db`, `clamped`, and `verified` (within 0.05 dB).
         """
-        client = _pkg().get_client()
-        result = client.call("mixer.setVolumeDb", track=track, db=db)
-        if result.get("ok") is False:
-            return result
-        info = client.call("mixer.trackInfo", track=result["track"])
-        if info.get("ok") is False:
-            # A rejected readback cannot retract the earlier fader write.
-            return {"ok": False, "error": info.get("error") or "Could not read the applied fader"}
-        shown = info.get("volume_db")
-        expected = result.get("expected_db")
-        info["clamped"] = result.get("clamped", False)
-        info["verified"] = isinstance(shown, (int, float)) and (
-            shown == float("-inf") if expected is None else abs(shown - expected) <= 0.05)
-        if not info["verified"] and isinstance(shown, (int, float)) and db < -60 and shown < -60:
-            info["note"] = "FL's fader moves in steps too coarse to hit levels below about -60 dB exactly."
-        return info
+        return _set_volume_db(_pkg().get_client(), track=track, db=db)
 
     @tools.write("Select Mixer Track", idempotent=True)
     def mixer_select(

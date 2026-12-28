@@ -2246,6 +2246,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             return reply
 
         def _apply_full(actions: list[dict[str, Any]]) -> dict[str, Any]:
+            from ._core import _set_volume_db
+
             master_trimmed_down = False
             for act in actions:
                 kind = act.get("kind")
@@ -2263,18 +2265,18 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     )
                 elif kind in ("gain_db", "master_volume_db"):
                     t_id = int(act["track"])
-                    r = _dispatch("mixer.setVolumeDb", "volume", _apply_gain,
-                                  track=t_id, gain_db=float(act["after_db"]))
+                    r = _dispatch("mixer.setVolumeDb", "volume", _set_volume_db, client,
+                                  track=t_id, db=float(act["after_db"]), report_rejection=True)
                     if kind == "master_volume_db" and t_id == 0:
                         delta_v = _finite_float(act.get("delta_db"))
                         if delta_v is not None and delta_v < -0.05:
                             master_trimmed_down = True
                 elif kind == "pan":
-                    r = _dispatch("mixer.setPan", "pan", tool_refs["mixer_set_pan"],
-                                  track=int(act["track"]), pan=float(act["after"]))
+                    r = _dispatch("mixer.setPan", "pan", client.call, "mixer.setPan",
+                                  track=int(act["track"]), pan=float(act["after"]), report_rejection=True)
                 elif kind == "stereo_separation":
-                    r = _dispatch("mixer.setStereoSep", "stereo_separation", tool_refs["mixer_set_stereo_separation"],
-                                  track=int(act["track"]), separation=float(act["after"]))
+                    r = _dispatch("mixer.setStereoSep", "stereo_separation", client.call, "mixer.setStereoSep",
+                                  track=int(act["track"]), separation=float(act["after"]), report_rejection=True)
                 elif kind == "limiter_ceiling_db":
                     target_ceil = float(act["after_db"])
                     lim = _checked_limiter()
@@ -2316,7 +2318,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                                 "ok": False,
                                 "error": "No Master limiter plugin found to adjust ceiling_db and Master fader is already at floor",
                             }
-                        r = _dispatch("mixer.setVolumeDb", "volume", _apply_gain, track=0, gain_db=target_m_vol)
+                        r = _dispatch("mixer.setVolumeDb", "volume", _set_volume_db, client,
+                                      track=0, db=target_m_vol, report_rejection=True)
                         if not (isinstance(r, dict) and r.get("ok") is False):
                             limiter_fallback_used[0] = "master_volume_db"
                             warn_msg = (

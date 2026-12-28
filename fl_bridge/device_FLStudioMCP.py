@@ -1521,14 +1521,35 @@ def h_mixer_all_tracks(p):
                                                for name, value in _NAMED_COLORS.items()}} if layout else {})}
 
 
+def _set_mixer_level(p, field, method):
+    try:
+        tr = _mixer_track(p["track"])
+        setter = getattr(mixer, method)
+        value = float(p[field])
+        if field == "db":
+            want = value
+            if math.isnan(want):
+                raise ValueError("db must be a number")
+            top = _fader_db(1.0)
+            value = 0.0 if want == float("-inf") else min(1.0, _fader_position(min(want, top)))
+    except Exception as exc:
+        if p.get("report_rejection") is not True:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
+    # Neither a setter exception nor a failed readback proves the control stayed put.
+    setter(tr, value)
+    if field == "db":
+        return {"track": tr, "volume": value, "expected_db": round(_fader_db(value), 2) if value > 0 else None,
+                "clamped": want > top + 0.005}
+    return _mx_info(_mixer_track(tr))
+
+
 def h_mixer_set_volume(p):
-    mixer.setTrackVolume(_mixer_track(p["track"]), float(p["volume"]))
-    return _mx_info(_mixer_track(p["track"]))
+    return _set_mixer_level(p, "volume", "setTrackVolume")
 
 
 def h_mixer_set_pan(p):
-    mixer.setTrackPan(_mixer_track(p["track"]), float(p["pan"]))
-    return _mx_info(_mixer_track(p["track"]))
+    return _set_mixer_level(p, "pan", "setTrackPan")
 
 
 def h_mixer_mute(p):
@@ -1575,8 +1596,7 @@ def h_mixer_color_value(p):
 
 
 def h_mixer_set_stereo_sep(p):
-    mixer.setTrackStereoSep(_mixer_track(p["track"]), float(p["separation"]))
-    return _mx_info(_mixer_track(p["track"]))
+    return _set_mixer_level(p, "separation", "setTrackStereoSep")
 
 
 def h_mixer_set_send_level(p):
@@ -1892,15 +1912,7 @@ def _fader_position(db):
 def h_mixer_set_volume_db(p):
     """Set a fader to a level in dB. FL's dB readback lags within a callback, so the
     position comes from the fader law and the server reads the result back."""
-    tr = _mixer_track(p["track"])
-    want = float(p["db"])
-    if math.isnan(want):
-        raise ValueError("db must be a number")
-    top = _fader_db(1.0)
-    v = 0.0 if want == float("-inf") else min(1.0, _fader_position(min(want, top)))
-    mixer.setTrackVolume(tr, v)
-    return {"track": tr, "volume": v, "expected_db": round(_fader_db(v), 2) if v > 0 else None,
-            "clamped": want > top + 0.005}
+    return _set_mixer_level(p, "db", "setTrackVolume")
 
 
 def _mx_routing_and_slots(info, top, can_route):
