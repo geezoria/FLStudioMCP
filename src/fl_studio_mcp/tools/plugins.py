@@ -1877,6 +1877,7 @@ def register(tools: ToolRegistrar) -> None:
         # returned takes afterwards, matched by (label, seed, snapshot_name).
         take_provenance: dict[tuple[str, Any, str], dict[str, Any]] = {}
         pending_wavs: set[Path] = set()
+        recording_store = variations.get_takes_store() if audition and output_dir is None else None
 
         def _take_key(take: dict[str, Any]) -> tuple[str, Any, str]:
             return (str(take.get("label") or ""), take.get("seed"), str(take.get("snapshot_name") or ""))
@@ -1945,6 +1946,7 @@ def register(tools: ToolRegistrar) -> None:
         try:
             result = variations.generate_plugin_variations(
                 call_bridge=client,
+                store=recording_store,
                 index=index,
                 slot=slot,
                 location=location,
@@ -1956,11 +1958,10 @@ def register(tools: ToolRegistrar) -> None:
                 output_dir=output_dir,
                 dry_run=dry_run,
             )
-            # A failed recording can leave a usable take with no audio.
-            for take in result.get("takes") or []:
-                if take.get("audio_path"):
-                    pending_wavs.discard(Path(take["audio_path"]))
         finally:
+            # Registration can succeed even if building the client response fails.
+            if pending_wavs and recording_store is not None:
+                pending_wavs.difference_update(recording_store.registered_audio_paths())
             for path in pending_wavs:
                 try:
                     path.unlink(missing_ok=True)

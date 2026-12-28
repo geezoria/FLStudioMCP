@@ -1018,6 +1018,14 @@ class TakesStore:
                         out.append(row)
             return out
 
+    def registered_audio_paths(self) -> set[Path]:
+        """Check recording ownership without copying unrelated take and note data."""
+        with self._lock:
+            return {
+                Path(take["audio_path"]) for batch in self._batches.values() for take in batch["takes"]
+                if isinstance(take.get("audio_path"), str) and take["audio_path"]
+            }
+
     def clear(self) -> None:
         with self._lock:
             max_local_ts = max(

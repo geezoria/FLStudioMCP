@@ -108,7 +108,7 @@ if __name__ == "__main__":
         refs = [BASE, "6af2de7", args.head]
     if args.recovery:
         cases = RECOVERY
-        refs = [BASE, "18d2c03", args.head]
+        refs = [BASE, "18d2c03", "40254b2", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

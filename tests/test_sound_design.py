@@ -507,7 +507,7 @@ def test_failed_backup_cleans_only_its_own_audition(tmp_path, monkeypatch):
     assert list(other.parent.rglob("*.wav")) == [other]
 
 
-@pytest.mark.parametrize("case", ["swap", "explicit", "other_path", "partial", "registered"])
+@pytest.mark.parametrize("case", ["swap", "explicit", "other_path", "partial", "registered", "response_failure"])
 def test_variation_recording_ownership(tmp_path, monkeypatch, case):
     from fl_studio_mcp import live_audio
 
@@ -528,7 +528,7 @@ def test_variation_recording_ownership(tmp_path, monkeypatch, case):
         output_path.write_bytes(b"scratch")
         if case == "partial":
             raise RuntimeError("interrupted recording")
-        if len(outputs) == 2 and case != "registered":
+        if len(outputs) == 2 and case not in ("registered", "response_failure"):
             client.plugin_name = "Different"
         return {"ok": True, "path": str(other if case == "other_path" else output_path)}
 
@@ -537,11 +537,19 @@ def test_variation_recording_ownership(tmp_path, monkeypatch, case):
     args = {"index": 0, "count": 2, "audition": True}
     if case == "explicit":
         args["output_dir"] = str(tmp_path / "producer")
+    if case == "response_failure":
+        def broken_payload():
+            raise RuntimeError("interrupted console response")
+
+        monkeypatch.setattr(store, "console_takes_payload", broken_payload)
 
     async def exercise():
         async with Client(build_app(toolsets="compact")) as mcp:
             reply = await mcp.call_tool("fl_plugins", {"action": "variations", "args": args})
-            if case in ("partial", "registered"):
+            if case == "response_failure":
+                assert reply.is_error and "interrupted console response" in str(reply.content)
+                assert {Path(t["audio_path"]) for t in store.list_takes()} == set(outputs)
+            elif case in ("partial", "registered"):
                 assert reply.structured_content["ok"]
                 if case == "partial":
                     assert "interrupted recording" in str(reply.structured_content["warnings"])
@@ -555,7 +563,7 @@ def test_variation_recording_ownership(tmp_path, monkeypatch, case):
     assert len(set(outputs)) == 2 and other.read_bytes() == b"keep"
     assert list((tmp_path / "patches").glob("*_base.json"))
     for path in outputs:
-        if case in ("registered", "explicit"):
+        if case in ("registered", "explicit", "response_failure"):
             assert path.read_bytes() == b"scratch"
         else:
             assert not path.exists()
