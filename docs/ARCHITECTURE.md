@@ -439,9 +439,19 @@ batch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
 could not publish the file or confirmed that FL acknowledged a replacement
 no-op. A missing reply alone leaves execution uncertain. Recovery includes
 those uncertain controls and excludes commands known never to have run.
+For automated recovery the server also requests `report_rejection` on
+`plugins.setParam`. The bridge returns an application error with `not_run`
+only if the read-only guard refused the edit before entering the setter.
+Refusals never erase earlier writes to the same address. An exception in
+the setter leaves execution uncertain, even if the message looks identical.
 It checks every label and requires valid readings for all reset targets.
 Unrelated values can be temporarily unreadable, including between targets
-on the same page. A separate read verifies the entire saved state afterward.
+on the same page. During recovery only, `plugins.params` accepts
+`value_indices` (up to 128 absolute addresses in the requested page).
+It returns only the index and label for the other controls. A separate
+unfiltered read verifies the entire saved state afterward. Both options
+are action parameters within protocol 2. Refresh the installed bridge for
+both safeguards. Older bridges ignore them and can still fail recovery.
 
 Higher-level mixing engines (`mix_doctor.py`, `mix_balance.py`,
 `mix_converge.py`, `vocal_engine.py`, `ears_pro.py`) build checkpointed

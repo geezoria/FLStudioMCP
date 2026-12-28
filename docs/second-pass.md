@@ -125,6 +125,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --master-layout
 .venv/Scripts/python.exe scripts/check_session_regressions.py --publication
 .venv/Scripts/python.exe scripts/check_session_regressions.py --variation-reset
+.venv/Scripts/python.exe scripts/check_session_regressions.py --callback
+.venv/Scripts/python.exe scripts/check_session_regressions.py --getters
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -295,10 +297,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 28 modes pass 70/512 on #44 and 512/512 on the candidate. The default 29 are already part of
+These 30 modes pass 72/563 on #44 and 563/563 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -649,6 +651,22 @@ Use them to verify behavior, not to predict real-world failure rates.
   one extra full scan after a reset to detect missing writes, linked changes,
   a 2⁻²¹ residual or persistent invalid readings. No second reset follows.
   The ordinary snapshot and manual restore validation remain strict.
+* `--callback` passed 1/30 on #44, 7/30 on 1430680 and 30/30 on 7a036e9.
+  At 1430680 a refusal inside FL could trigger the only actual write.
+  This undid a manual change from 0.25 to 0.33 and could move a linked
+  knob from 0.41 to 0.75. The bridge now distinguishes a refusal before
+  the setter from an exception inside it. The server keeps uncertain
+  writes and earlier edits to the same knob. Six mixed-batch cases
+  exercise a dispatch record absent from #44. Those are coverage gaps.
+* `--getters` passed 1/21 on #44, 14/21 on 1430680 and 7a036e9, then
+  21/21 on 1f5ce32. An untouched value getter throwing during the reset
+  lost a readable label and left the cutoff at 0.1064. The recovery scan
+  now requests every label but only the values being reset, up to 128
+  absolute indices per page. It still rejects a missing name, a renamed
+  neighbor or an unreadable target. Verification reads the entire patch
+  and fails if the fault persists. The #44 storage path could already
+  reset the cutoff in this example but lacked complete verification.
+  Neither change adds a round trip. Both require a refreshed bridge.
 
 The `--synth 4` live check injected failures on 3x Osc in FL 26.2.3.
 A simulated command-file denial published zero setters. Withholding a real
@@ -657,6 +675,14 @@ on an untouched knob after a variation triggered eight resets for eight
 edits. Keeping the fault through verification produced an explicit failure.
 An independent snapshot matched all 114 controls before manual cleanup in
 all four runs. These are controlled faults on real controls.
+
+In four further 3x Osc trials the harness supplied a stale expected label
+and FL itself refused the affected writes. Design rejected 12/12 or 1/12
+and reset 0 or 11 controls respectively. Variations rejected 8/8 or 1/8
+and reset 0 or 7. The two partial cases returned all 114 labels and only
+the 11 or 7 requested values in the recovery scan. All four independent
+snapshots matched 114/114 before cleanup. Throwing FL getters were simulated
+offline. The live trial exercises the corresponding selective read.
 
 The three `--layout` count checks stop at the first audition. Each cell
 shows exchanges / rows read on a cold map, then the two warm observations.
@@ -1115,6 +1141,50 @@ trace      2854/2572 2176/2052 2225/1912 2207/2106 2206/1965 2016/2132 2029/2174
 extension  2598/2615 2001/2151 2407/2495 2386/2590 2399/2299 2472/2268
 ```
 
+The nineteenth reviewer examined 88 files at 1430680 and confirmed
+70/512 → 512/512. They found two more recovery failures reproduced in
+`--callback` and `--getters`. They passed 768 selected tests and verified
+36 additional full meter reports and six DSP paths. Tool annotations and
+schemas matched for all presets. No prompt text showed up in runtime code.
+A separate replay reproduced all 18 calls and all 300 suggestions. The
+original choices and fixture bytes, timestamps and identities matched.
+
+Use the commands above with `--head 1430680`, seven pairs for edit,
+revisions and catalog, 13 for sketch and requests. Only requests uses
+`--held`. The two longer runs include the first seven pairs. All workflow
+output digests matched. Rows within a workflow overlap.
+
+|Task|#44 median [Q1–Q3] ms|1430680 median [Q1–Q3] ms|Wins|Gate|
+|---|---:|---:|---:|---|
+|edit|696 [661–729]|172 [161–221]|7/7|Pass|
+|sketch|2,730 [2,551–2,850]|2,287 [2,132–2,330]|13/13|Pass|
+|first WAV|1,611 [1,553–1,732]|1,437 [1,330–1,481]|13/13|Miss|
+|warm 22.05 kHz|313 [296–344]|244 [219–258]|13/13|Pass|
+|warm 44.1 kHz|732 [692–845]|603 [558–626]|12/13|Pass|
+|revisions|4,808 [4,689–4,912]|3,424 [3,162–3,480]|7/7|Pass|
+|catalog|249 [234–299]|149 [140–164]|7/7|Pass|
+|ready|83 [77–102]|80 [78–87]|6/7|Miss|
+|requests H|643 [573–676]|472 [453–530]|12/13|Pass|
+
+Rounded observations in pair order, #44 / 1430680.
+
+```text
+edit       653/298 785/204 668/160 651/163 701/157 757/172 696/237
+sketch     2566/2410 2718/2310 2963/2463 2850/2287 2796/2313 2971/2330 3191/2428
+           2477/2130 2476/2132 2449/2234 2551/2031 2730/2158 2769/2001
+first WAV  1598/1437 1611/1481 1732/1506 1728/1466 1720/1481 1768/1446 1813/1534
+           1472/1338 1494/1302 1453/1436 1588/1264 1553/1330 1786/1270
+22.05 kHz  292/282 304/226 386/274 351/244 344/245 333/254 398/268
+           296/234 289/217 298/258 287/215 326/212 313/219
+44.1 kHz   676/691 803/603 845/683 772/577 732/587 870/630 980/626
+           708/558 692/613 698/539 675/552 850/615 669/512
+revisions  4808/3499 4976/3424 4870/3996 4954/3460 4772/3181 4605/2978 4366/3142
+catalog    311/174 288/156 249/149 237/140 232/134 347/139 230/172
+ready      111/107 92/80 83/79 77/76 77/76 112/80 77/93
+requests   564/791 801/629 727/442 643/530 573/498 611/456 742/452
+           564/459 676/472 602/579 546/450 661/485 648/453
+```
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -1200,12 +1270,20 @@ passed on local Windows with Python 3.13.12 against both source revisions
 and on 3.12.10 against 1d4a237. CI used 3.13.17. The cause remains unknown.
 The test and deadline are unchanged.
 
+The [Windows 3.10 first shard at 1430680](https://github.com/geezoria/FLStudioMCP/actions/runs/52256199295/job/161598768130)
+hit the same 15 s timeout in the parallel step with 2,462 passes and 24 skips.
+The isolated quoting test took 0.18 s on each clean source archive of #44
+and 1430680 using Windows, Python 3.10.22 and pytest 9.2.0. This does not
+reproduce the runner's concurrent load. Run
+`python -m pytest --durations=1 tests/test_mp5_copilot_ux_oddmeter_mcpb.py::test_cli_quote_shell_arg_win32_powershell_inert_and_rejects_control_chars`
+on each checkout with its own source on the import path.
+
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,878 tests and skipped five. All 24 timing tests passed with the
+passed 4,930 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 4,907 distinct, case-sensitive test IDs once each.
+combined produced the same 4,959 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 483 new regression tests were added. The first run with
+cases moved and 535 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -1225,6 +1303,7 @@ With linked controls and exact ceiling checks both collected 4,815
 and passed all five at d9170b1.
 With dispatch and Master layout checks both collected 4,854 and passed all five at fa32c96.
 With publication and variation recovery tests both collected 4,907 and passed all five at e971c20.
+With callback and getter tests both collected 4,959 and passed all five at 1f5ce32.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell

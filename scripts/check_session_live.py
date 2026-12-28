@@ -360,6 +360,66 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
         assert sound_design.load_patch_snapshot("AfterManual")["params"] == baseline["params"]
 
 
+async def check_callback_rejections(pid, synth, bridge, call, baseline):
+    """Make FL itself reject a stale expectation in all or part of the first batch."""
+    from fl_studio_mcp import sound_design, variations
+
+    send = bridge.call_batch
+    features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+    for mode in ("design", "variations"):
+        for partial in (False, True):
+            writes, refused, pages = [], set(), []
+
+            def intercept(actions):
+                scratch(pid)
+                setters = actions[0][0] == "plugins.setParam"
+                if setters and not writes:
+                    assert len(actions) > 1 and all(a == "plugins.setParam" for a, _ in actions)
+                    refused.update(p["param"] for _, p in (actions[1:2] if partial else actions))
+                    actions = [(a, dict(p, expected_label="Deliberately stale") if p["param"] in refused else p)
+                               for a, p in actions]
+                replies = send(actions)
+                if setters:
+                    writes.append({p["param"] for _, p in actions})
+                    for (_, p), row in zip(actions, replies, strict=True):
+                        assert row["ok"]
+                        if p["param"] in refused:
+                            assert row["result"]["ok"] is False and row["result"]["not_run"] is True
+                        else:
+                            assert row["result"]["value"] == p["value"]
+                for (a, p), reply in zip(actions, replies, strict=True):
+                    if a == "plugins.params" and "value_indices" in p:
+                        rows = reply["result"]["params"]
+                        assert len(rows) == len(baseline["params"]) and all("name" in r for r in rows)
+                        pages.append({r["idx"] for r in rows if "value" in r})
+                return replies
+
+            try:
+                with replace.object(bridge, "call_batch", intercept):
+                    if mode == "design":
+                        with replace.object(sound_design, "audition_channel_sound", return_value=features):
+                            result = await call("plugin_design_to_target", channel=synth, intent="bright_lead",
+                                                max_iterations=1, dry_run=False, failure=True)
+                        assert "changed" in result["apply_error"] and result["rolled_back_to_best"] == partial
+                    else:
+                        try:
+                            variations.generate_plugin_variations(call_bridge=bridge, index=synth, count=2,
+                                                                  store=variations.TakesStore())
+                        except ValueError as exc:
+                            assert "changed" in str(exc) and ("all saved values verified" in str(exc)) == partial
+                        else:
+                            raise AssertionError("Rejected variation accepted")
+                accepted = writes[0] - refused
+                assert writes[1:] == pages == ([accepted] if partial else [])
+                await call("plugin_patch_morph", action="snapshot", name="AfterCallback", index=synth)
+                assert sound_design.load_patch_snapshot("AfterCallback")["params"] == baseline["params"]
+                print("PASS FL callback", mode, "rejected", len(refused), "reset", len(accepted),
+                      "matching parameters", len(baseline["params"]), flush=True)
+            finally:
+                await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
+
+
 async def check_delivery_and_variations(pid, synth, bridge, call, baseline):
     """Distinguish a blocked command from a hidden FL acknowledgement before manual cleanup."""
     from fl_studio_mcp import sound_design, variations
@@ -894,6 +954,7 @@ async def check(pid, synth=None, mix=False):
             await check_design_layout(pid, synth, client, bridge, baseline)
             await check_design_rollback(pid, synth, bridge, call, baseline)
             await check_delivery_and_variations(pid, synth, bridge, call, baseline)
+            await check_callback_rejections(pid, synth, bridge, call, baseline)
             await check_locked_capture(pid, synth, client, call)
             await check_shape_recovery(pid, synth, client, bridge, call, baseline)
             # Fail the second save after real writes. Ask FL to reject rollback
