@@ -244,6 +244,29 @@ def _apply_eq2_limiter_plan(
     return out
 
 
+def _set_eq_band(client=None, *, track, band, gain=None, frequency=None, gain_db=None,
+                 freq_hz=None, bandwidth=None, report_rejection=False):
+    if isinstance(band, bool):
+        raise ValueError("band must be an integer 0, 1, or 2, not bool")
+    if not isinstance(band, int) or not 0 <= band <= 2:
+        raise ValueError(f"band must be an integer between 0 and 2 (0=low, 1=mid, 2=high), got {band!r}")
+    if client is None:
+        client = _pkg().get_client()
+    result = client.call(
+        "mixer.setEQBand", track=track, band=band, gain=gain, frequency=frequency,
+        gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth,
+        **({"report_rejection": True} if report_rejection else {}),
+    )
+    if isinstance(result, dict) and result.get("ok") is False:
+        return result
+    # FL Studio 26.2+ lags EQ getters until the callback ends.
+    if any(v is not None for v in (gain, frequency, gain_db, freq_hz, bandwidth)):
+        fresh = client.call("mixer.getEQ", track=track)
+        if isinstance(fresh, dict) and isinstance(fresh.get("bands"), list):
+            return fresh
+    return result
+
+
 def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -> None:
     @tools.read("List Mixer FX Slots")
     def mixer_fx_slots(
@@ -419,30 +442,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         and real-unit readback; for surgical multi-band filtering, load `Fruity Parametric EQ 2`
         via `mixer_load_effect`.
         """
-        if isinstance(band, bool):
-            raise ValueError("band must be an integer 0, 1, or 2, not bool")
-        if not isinstance(band, int) or not 0 <= band <= 2:
-            raise ValueError(f"band must be an integer between 0 and 2 (0=low, 1=mid, 2=high), got {band!r}")
-        client = _pkg().get_client()
-        result = client.call(
-            "mixer.setEQBand",
-            track=track,
-            band=band,
-            gain=gain,
-            frequency=frequency,
-            gain_db=gain_db,
-            freq_hz=freq_hz,
-            bandwidth=bandwidth,
-        )
-        if isinstance(result, dict) and result.get("ok") is False:
-            return result
-        # FL Studio 26.2+ lags mixer EQ getter readbacks until the callback ends (just like
-        # mixer.setVolumeDb); follow up with mixer.getEQ so callers receive the applied state.
-        if any(v is not None for v in (gain, frequency, gain_db, freq_hz, bandwidth)):
-            fresh = client.call("mixer.getEQ", track=track)
-            if isinstance(fresh, dict) and isinstance(fresh.get("bands"), list):
-                return fresh
-        return result
+        return _set_eq_band(track=track, band=band, gain=gain, frequency=frequency,
+                            gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth)
 
     @tools.read("List Musical FX Intents")
     def mixer_list_intents() -> dict[str, Any]:

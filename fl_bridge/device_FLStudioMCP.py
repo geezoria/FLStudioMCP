@@ -2030,7 +2030,8 @@ def _lagged_eq_frequency():
     return bool(match and int(match.group(1)) >= 2)
 
 
-def h_mixer_set_eq_band(p):
+def _prepare_eq_band(p):
+    """Only read here. Recovery relies on knowing whether FL saw a setter."""
     tr = _mixer_track(p["track"])
     band = int(p["band"])
     missing = _missing_eq_reader()
@@ -2053,7 +2054,9 @@ def h_mixer_set_eq_band(p):
                           ("bandwidth", "setEqBandwidth")):
         if p.get(field) is not None and not hasattr(mixer, setter):
             return _unsupported("Writing mixer EQ", "mixer." + setter)
-    if p.get("freq_hz") is not None and _lagged_eq_frequency():
+    lagged = p.get("freq_hz") is not None and _lagged_eq_frequency()
+    original_freq = None
+    if lagged:
         # A partial refresh during bisection can leave FL at 10 or 16000 Hz.
         # The server reads the applied result on the next callback.
         try:
@@ -2062,9 +2065,26 @@ def h_mixer_set_eq_band(p):
             hz = None
         if hz is None:
             return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
-        mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
     elif p.get("freq_hz") is not None:
         original_freq = mixer.getEqFrequency(tr, band)
+    return tr, band, lagged, original_freq
+
+
+def h_mixer_set_eq_band(p):
+    report = p.get("report_rejection") is True
+    try:
+        prepared = _prepare_eq_band(p)
+    except Exception as exc:
+        if not report:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
+    if isinstance(prepared, dict):
+        return dict(prepared, not_run=True) if report else prepared
+    # Even a failed synchronous probe may have already moved the knob.
+    tr, band, lagged, original_freq = prepared
+    if lagged:
+        mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
+    elif p.get("freq_hz") is not None:
 
         def frequency_at(value):
             mixer.setEqFrequency(tr, band, value)

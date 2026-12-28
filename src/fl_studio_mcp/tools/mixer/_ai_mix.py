@@ -2250,9 +2250,11 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             for act in actions:
                 kind = act.get("kind")
                 if kind == "eq_band":
+                    from ._fx_eq import _set_eq_band
+
                     band = int(act["band"])
                     r = _dispatch(
-                        "mixer.setEQBand", f"eq.{band}", _apply_eq,
+                        "mixer.setEQBand", f"eq.{band}", _set_eq_band, client, report_rejection=True,
                         track=int(act["track"]),
                         band=band,
                         freq_hz=float(act["freq_hz"]),
