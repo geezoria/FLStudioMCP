@@ -1,5 +1,7 @@
 # Completing a session faster, round two
 
+[Český přehled výsledků a příkazy pro zopakování](second-pass-cs.md)
+
 The starting point is `6439e768733058a52e22dc31956e342161cf8e50`, the merge of #44.
 The previous report's historical default is **not** this baseline. From a full checkout,
 use the same dev Python for both versions. Set OPENBLAS_NUM_THREADS and OMP_NUM_THREADS
@@ -111,6 +113,7 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --probes
 .venv/Scripts/python.exe scripts/check_session_regressions.py --precision
 .venv/Scripts/python.exe scripts/check_session_regressions.py --normalized
+.venv/Scripts/python.exe scripts/check_session_regressions.py --layout
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -257,10 +260,10 @@ work. The unchanged values of omitted controls do not prove they were restored.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These sixteen modes pass 28/249 on #44 and 249/249 on 2ea9fdd. The default 29 are already part of
+These seventeen modes pass 31/280 on #44 and 280/280 on bcd628e. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -461,6 +464,38 @@ Use them to verify behavior, not to predict real-world failure rates.
   cutoff write read back 0.8000030517578125. Changing only the reported count
   in that reply correctly left the write acknowledged and unverified. These
   are controlled faults, not observations of spontaneous invalid FL readings.
+* `--layout` passed 3/31 on #44, 4/31 on 37ddc74 and 31/31 on bcd628e.
+  The first 24 checks exercise the compact client and actual bridge handlers
+  with simulated FL APIs. A renamed or newly appended parameter could become
+  a better cutoff match during the first audition. The previously selected
+  cutoff retained its name and value. The tool still wrote 0.82 to index 0
+  even though the new map pointed elsewhere. This includes a regression
+  with an unavailable display, where #44 did not write the control. Pin the
+  count and ordered addresses and labels before the audition, including
+  controls without a recognized role. Refuse changes before backup, undo
+  or setters. Four more tests change the 2,049th label across both mapping
+  paths, sound shaping and variation generation.
+  The remaining three count reads up to the first audition, with the same
+  tool and a simulated bridge. Both matchers now see one inventory. A valid
+  sparse adapter still uses direct reads and checks the full list again
+  during backup and restore. The cost is a layout digest and extra reads
+  for those adapters. Native FL used one batch per 128 parameters.
+  On a real 114-parameter 3x Osc the direct check injected a rename or
+  addition only in the second reply, with simulated audition features.
+  Both tests stopped before saving or writing. The two valid design
+  iterations with real FL controls restored all 114 parameters.
+
+The three `--layout` count checks stop at the first audition. Each cell
+shows exchanges / rows read on a cold map, then the two warm observations.
+These are deterministic fixture counts. The longer scan for the 2,049-control
+plugin includes labels that #44 never checked. There is no timing claim.
+
+|Controls|#44|37ddc74|bcd628e|
+|---:|---|---|---|
+|2|7/4, 5/3, 5/3|3/4, 3/4, 3/4|1/2, 1/2, 1/2|
+|114|7/228, 5/115, 5/115|3/228, 3/228, 3/228|1/114, 1/114, 1/114|
+|2,049|29/3072, 20/2049, 20/2049|34/4097, 34/4097, 34/4097|17/2049, 17/2049, 17/2049|
+
 * In three real wake-only trials per version, resolving the channel after idle
   succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
   of the default insert also improved 0 → 3. Only the channel is the first idle
@@ -766,6 +801,15 @@ regressions, 1,159 selected tests and 480 independent audio comparisons
 passed. Another evaluator confirmed all 300 suggestions and all 18 calls
 against the initial freeze and #44, down to byte and token counts.
 
+The twelfth reviewer covered all 80 files at 37ddc74 and found the
+first-audition layout issue. Editing took 640 → 170 ms in seven pairs,
+with seven wins and identical output. All 16 archived timing claims
+passed recalculation. The reviewer also passed 1,195 tests and 249 prior
+regressions, with 45 matching full reports and 90 matching previews.
+A separate evaluator checked all ten original decisions and arguments,
+all 18 calls and four unchanged input files including modification times.
+Reversing the prompt order preserved all 300 ranked suggestions.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -838,12 +882,12 @@ The same test passed on Windows. The log does not establish a cause. No
 threshold or test was changed in response.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,609 tests and skipped five. All 24 timing tests passed with the
-original budgets. The unpacked source distribution collected 4,638 tests and passed
+passed 4,640 tests and skipped five. All 24 timing tests passed with the
+original budgets. The unpacked source distribution collected 4,669 tests and passed
 its five measurement tests. Both Windows shard filters and timing splits
-combined produced the same 4,638 distinct, case-sensitive test IDs once each.
+combined produced the same 4,669 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 214 new regression tests were added. The first run with
+cases moved and 245 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.

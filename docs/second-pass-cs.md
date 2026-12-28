@@ -1,0 +1,149 @@
+# Druhé kolo optimalizací fLMCP
+
+Při pěti úpravách v Jam se šesti poslechy a sestavením editovatelného
+projektu se čekání ve sledovaném scénáři zkrátilo o 1,55 s. Kontrola,
+úprava a návrat uloženého projektu se zrychlily o 603 ms. Agent dostal při
+stejných 18 voláních o 1 970 textových tokenů méně. Úspěšnost vyhledávání
+na nových zadáních zůstala stejná.
+
+## Jak výsledky zopakovat
+
+Výchozím bodem je přesně sloučení PR #44. V kořeni úplného klonu s vývojovým
+prostředím a audio závislostmi spusťte v PowerShellu tento blok. Potom stačí
+příkaz z příslušného řádku tabulky. [Podmínky měření](second-pass.md#reproduce-the-comparisons)
+uvádějí verze knihoven, nastavení volitelného tokenizéru i přípravu projektu.
+
+```powershell
+$env:OPENBLAS_NUM_THREADS='1'
+$env:OMP_NUM_THREADS='1'
+$base='6439e768733058a52e22dc31956e342161cf8e50'
+function Measure-Session { .venv/Scripts/python.exe scripts/measure_workflows.py --base $base --head HEAD @args }
+function Test-Session { .venv/Scripts/python.exe scripts/check_session_regressions.py @args }
+```
+
+**Živé testy FL spouštějte výhradně v jediné vlastní testovací instanci
+s připraveným projektem PassTwoBench.flp.** Použijte `$owned = Get-Process FL64`
+jen po ověření, že jde opravdu o tuto instanci. Příkazy `roundtrip` a
+`check_session_live.py` do projektu zapisují. Po aktualizaci fLMCP je pro
+kontroly uvnitř FL třeba aktualizovat bridge přes `fl_setup(action="update_bridge")`.
+
+### Čekání při práci
+
+Časy jsou v milisekundách jako medián [Q1–Q3]. Každý řádek vyhrál ve všech
+7 párech, u řádků s příznakem `--pairs 13` ve všech 13. Časy se překrývají,
+proto je nesčítejte. Poslech znamená zhotovení souboru, délka jeho přehrání
+ani rozhodování člověka či modelu se do času nezapočítávají.
+
+| Úkol | Před | Po | Změna | Příkaz |
+|---|---:|---:|---:|---|
+| FLP, čtyři úpravy, náhled, zápis, ověření a návrat | 863 [824–929] | 260 [235–301] | −69,9 % | `Measure-Session edit` |
+| Totéž na druhém projektu | 1 337 [1 039–1 548] | 312 [300–365] | −76,7 % | `Measure-Session edit --held` |
+| Osm taktů, tři WAV, trap | 3 338 [3 257–3 579] | 2 630 [2 562–2 681] | −21,2 % | `Measure-Session sketch --previous f3090c8` |
+| Osm taktů, tři WAV, house | 3 735 [3 626–3 857] | 2 421 [2 390–2 526] | −35,2 % | `Measure-Session sketch --held` |
+| MCP v procesu, výpis nástrojů, mix a simulovaná úprava | 325 [302–370] | 187 [167–207] | −42,3 % | `Measure-Session catalog --previous ecfcaea` |
+| FL, záloha čtyř insertů s osmi efekty, 10 → 4 výměny s bridge | 354 [353–370] | 169 [168–171] | −52,2 % | `Measure-Session checkpoint --previous 22e7d32` |
+| FL, dva inserty, 6 → 3 výměny | 209 [204–214] | 114 [113–116] | −45,1 % | `Measure-Session checkpoint --held --previous 22e7d32` |
+| FL, uložení EQ 2, obnova a ověření všech 36 hodnot, 13 → 7 výměn | 442 [437–449] | 273 [256–280] | −38,2 % | `Measure-Session roundtrip --scratch-pid $owned.Id --previous 22e7d32 --pairs 13` |
+| FL, uložení EQ 2, 8 → 1 výměna | 273 [268–277] | 57 [55–59] | −79,3 % | `Measure-Session patch --previous 22e7d32` |
+| FL, uložení Limiteru, 8 → 1 výměna | 270 [268–288] | 55 [52–58] | −79,7 % | `Measure-Session patch --held --previous 22e7d32` |
+| FL, první a opakované mapování EQ 2, 8 → 2 výměny | 255 [254–261] | 81 [78–84] | −68,2 % | `Measure-Session map --pairs 13 --previous 22e7d32` |
+| FL, první a opakované mapování 3x Osc, 8 → 2 výměny | 278 [275–281] | 123 [117–130] | −55,7 % | `Measure-Session map --held --pairs 13 --previous 22e7d32` |
+| Volitelný Jam, pět úprav, šest WAV a projekt, jump up | 5 402 [5 097–5 574] | 3 852 [3 711–4 161] | −28,7 % | `Measure-Session revisions --pairs 13` |
+| Volitelný Jam, totéž pro roller | 6 775 [6 297–8 470] | 5 079 [4 970–5 519] | −25,0 % | `Measure-Session revisions --held` |
+| Volitelný DnB náhled, jump up | 2 388 [2 219–2 446] | 1 809 [1 750–1 877] | −24,2 % | `Measure-Session preview` |
+| Volitelný DnB náhled, roller | 2 390 [2 294–2 696] | 1 992 [1 776–2 292] | −16,7 % | `Measure-Session preview --held` |
+
+Měření střídala pořadí verzí v oddělených procesech na sdíleném počítači.
+Předem dané minimum bylo 15 % i 50 ms, oddělená mezikvartilová rozpětí a
+alespoň 6/7 nebo 11/13 výher. U každé série je dohledatelná její konkrétní
+[verze kódu](second-pass.md#replication-review-and-provenance).
+[Surová data](../benchmarks/session-results.json) včetně neúspěšných pokusů
+shrne `.venv/Scripts/python.exe scripts/session_report.py`.
+
+### Agent, kontext a správnost
+
+| Metrika | Před | Po | Rozdíl | Příkaz |
+|---|---:|---:|---:|---|
+| 18 volání, tokeny textu odpovědí | 9 450 | 7 480 | −20,8 % | `Measure-Session trace --pairs 3` |
+| 50 skrytých zadání, tokeny | 79 183 | 56 771 | −28,3 % | `Measure-Session requests --held --pairs 3` |
+| Stav s 511 notami, bajty odpovědi SDK | 384 523 | 267 866 | −30,3 % | `Measure-Session agent --held --pairs 3` |
+| První mapování před poslechem, 114 parametrů, výměny s testovacím bridge | 7 | 1 | −85,7 % | `Test-Session --layout` |
+| Odmítnutí chybných parametrů před zápisem | 0/5 | 5/5 | +100 p. b. | `Measure-Session guard --pairs 3` |
+| FL, nalezení kanálu jménem po nečinnosti | 0/3 | 3/3 | +100 p. b. | `Measure-Session idle --pairs 3` |
+| FL, obnovené parametry 3x Osc | 104/114 | 114/114 | +8,8 p. b. | `Measure-Session roundtrip --held --pairs 3 --previous 22e7d32 --scratch-pid $owned.Id` |
+| FL 26.2, chybná frekvence vestavěného EQ | 3/120 | 0/120 | −2,5 p. b. | `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --builtin-eq` |
+
+Tokeny počítá o200k_base. Počet volání agenta zůstal 18, přenesená data
+v tomto scénáři klesla o 10,5 %. Tři opakování měla shodné počty tokenů
+u vyhledávání i přehrané sekvence. Bajty zahrnují obě reprezentace SDK.
+Uživatel klienta čtoucího pouze strukturovaná data na tokenech ušetřit
+nemusí. Test EQ vyžaduje samostatnou relaci pro každou verzi bridge.
+Opakování téhož vstupu neměří četnost chyb u uživatelů.
+Ve dvou dalších průchodech s již uloženou mapou klesl počet výměn z pěti
+na jednu. Oba způsoby rozpoznávání ovladačů používají stejné živé hodnoty.
+
+Ze 46 jednoznačně hodnotitelných nových požadavků zůstalo správně 9
+prvních výsledků a 18 výsledků do třetího místa. Čtyři vyžadovaly zdržet se
+akce. [Skutečný agent](blind-results.md) splnil 6 z 10 vybraných cílů,
+třikrát potřeboval živé FL a jednou nedostatečně upřesnil, co má smazat.
+Všech osm zvolených akcí bylo přijatelných. Proběhly dva dotazy na upřesnění,
+jedno přeformulování hledání a žádné opakování akce. Srovnání úspěšnosti
+dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
+
+### Cílené testy chyb a obnovy
+
+Z celkem 280 kontrol prošlo na výchozí verzi 31, po úpravách všech 280.
+Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
+se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
+rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
+
+| Ochrana | Před | Po | Navíc | Příkaz |
+|---|---:|---:|---:|---|
+| Noty, schválené operace, zálohy, nastavení a obnova | 2/35 | 35/35 | 33 | `Test-Session --followup` |
+| Rozsah čtení a chybějící jméno pluginu | 1/9 | 9/9 | 8 | `Test-Session --bounds` |
+| Nečitelný efekt v mixu | 0/8 | 8/8 | 8 | `Test-Session --slots` |
+| Záměna pluginu mezi dávkami zápisů | 0/13 | 13/13 | 13 | `Test-Session --writes` |
+| Nedostupné ovladače, přerušené zápisy a soubory | 2/31 | 31/31 | 29 | `Test-Session --recovery` |
+| Chyba textového zobrazení po úspěšném zápisu | 0/9 | 9/9 | 9 | `Test-Session --display` |
+| Zpětné čtení a návrat po chybě | 9/13 | 13/13 | 4 | `Test-Session --readback` |
+| Pravdivý stav rozpracované změny | 0/9 | 9/9 | 9 | `Test-Session --progress` |
+| Změna formátování a chybějící přílohy | 4/15 | 15/15 | 11 | `Test-Session --presentation` |
+| Maximální krok EQ v dB | 4/16 | 16/16 | 12 | `Test-Session --units` |
+| Ověření hodnot po zápisu | 2/12 | 12/12 | 10 | `Test-Session --semantic` |
+| Zamčené a ztracené nahrávky | 0/6 | 6/6 | 6 | `Test-Session --capture` |
+| Opožděné čtení vestavěného EQ | 0/9 | 9/9 | 9 | `Test-Session --builtin-eq` |
+| Hledání hodnoty v reálných jednotkách | 0/22 | 22/22 | 22 | `Test-Session --probes` |
+| Ruční posun během poslechu | 2/8 | 8/8 | 6 | `Test-Session --precision` |
+| Neplatná normalizovaná hodnota | 2/34 | 34/34 | 32 | `Test-Session --normalized` |
+| Změna dosud nepoužitého ovladače a počet čtení | 3/31 | 31/31 | 28 | `Test-Session --layout` |
+
+## Cena změn a další priority
+
+- Menší alokace snížily špičku procesu u prvního FLP z 358,6 na 116,5 MiB.
+  Kontrola neuložených změn v tomto měření vracela pevně čistý stav.
+  Návrat souboru se ověřil bajt po bajtu. U zvuku se porovnávaly celé WAV
+  i měřené úrovně. Zvukový záměr se neměnil.
+- Samotná obnova EQ 2 stojí více času, 133 → 176 ms. Kontrola adres před
+  dalšími zápisy vyžaduje další výměnu s FL. Velké pluginy mohou číst více
+  dat, plná záloha má limit 16 384 parametrů. Shodné názvy a stejné rozložení
+  neodliší dvě instance. Po chybě mohou předchozí dávky zůstat zapsané.
+- Úspora kontextu zvýšila medián CPU při 92 hledáních a dvou kontrolách
+  stavu z 1 547 na 1 828 ms ve třech vzorcích. Nepřibyly výchozí závislosti.
+- Samostatné opakování na vytíženém počítači u Jam neuspělo
+  (13,11 → 13,16 s, 5/7), stejně jako jedna replikace skici
+  (3 123 → 2 802 ms, 10/13). Samostatná analýza hlasitosti i studený
+  start včetně prvního hledání nesplnily limit. Změna vah vyhledávání
+  pomohla FPC a zhoršila návrat změn. Sloučení čtení pro porovnání FLP
+  porušilo kompatibilitu. Oba pokusy zůstaly mimo produkt.
+
+[Pořadí před úpravami](second-pass.md#decision-log-before-product-edits)
+bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL,
+4. uložené projekty, 5. zálohy mixu a pluginů, 6. běžná skica, 7. Jam a DnB,
+8. kontext a hledání, 9. start, 10. analýza a mastering, 11. instalace,
+12. testy a CI. Četnost použití odhadujeme bez telemetrie.
+
+Nejvíc zbývá získat ve vyhledávání, kde 28 ze 46 zadání nemělo správný
+výsledek ani v první trojici. Dále ve studeném startu (celkem 2,41 → 2,61 s),
+samostatné hlasitosti (1,16 → 1,02 s) a diagnostice občasného timeoutu.
+Uvedené časy vymezují velikost problému, nezaručují budoucí úsporu.
+Podrobnosti shrnuje [rozbor zbývajících možností](second-pass.md#unsuccessful-experiments-and-remaining-opportunities).
