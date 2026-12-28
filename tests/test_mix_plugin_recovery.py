@@ -215,3 +215,59 @@ def test_pitcher_speed_grid(rack, preset, observed, delta):
     row = next(r for r in pitch["parameters"] if r["logical_name"] == "speed")
     assert len(rack.writes) == 1 and row["matched"]
     assert row["verified"] == pitch["ok"] == (delta == 0.)
+
+
+@pytest.mark.parametrize("kind", ["subtle", "hard", "unnamed", "late", "mapped"])
+@pytest.mark.parametrize("action", ["restore", "variation", "morph", "start", "end"])
+def test_exact_patch_replay(rack, monkeypatch, tmp_path, kind, action):
+    """Replay through the bridge, including FL's truncating Pitcher grid."""
+    from fl_studio_mcp import sound_design, variations
+    from fl_studio_mcp.tools import plugins
+
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "map.json"))
+    monkeypatch.setattr(plugins, "get_client", lambda: rack)
+    registrar = Registrar()
+    plugins.register(registrar)
+    tool = registrar.tools["plugin_patch_morph"]
+    loc = dict(location="mixer", index=1, slot=0)
+    pitcher = kind in ("subtle", "hard")
+    rack.name = "Pitcher" if pitcher else "Synth"
+    param = 1024 if kind == "late" else 0
+    count = 150 if pitcher else max(param + 1, 2)
+    rack.labels = [f"Knob {i}" for i in range(count)]
+    rack.labels[param] = "Correction Speed" if pitcher else ("" if kind == "unnamed" else "Filter 1 Cutoff")
+    value = {"subtle": 199 / 256, "hard": 7 / 256}.get(kind, 32769 / 65536)
+    rack.values = [.25] * count
+    rack.values[param] = value
+    rack.display = not pitcher
+    write = rack.write
+
+    def stepped(v, i, *args):
+        write(v, i, *args)
+        if pitcher and i == param:
+            rack.values[i] = int(v * 256) / 256
+
+    monkeypatch.setattr(bridge.plugins, "setParamValue", stepped)
+    for tag in ("first", "second"):
+        if tag == "second":
+            rack.display = True
+            rack.values[1] = .75
+            if action in ("start", "end"):
+                rack.values[param] = value + 1 / 256
+        assert sound_design.save_patch_snapshot(rack, tag, mapped_only=kind == "mapped", **loc)["ok"]
+
+    if action in ("restore", "variation"):
+        rack.values[param] = 0.
+        if action == "variation":
+            result = variations.restore_snapshot(rack, "first", **loc)
+        else:
+            result = tool(action="restore", name="first", dry_run=False, **loc)
+    else:
+        t = {"start": 0., "end": 1., "morph": .5}[action]
+        result = tool(action="morph", snapshot_a="first", snapshot_b="second", t=t, dry_run=False, **loc)
+        assert rack.values[1] == (.75 if kind == "mapped" else .25 + t * .5)
+    assert result["ok"]
+    expected = value + 1 / 256 if action == "end" else value
+    assert rack.values[param] == expected
+    assert [v for _, i, v in rack.writes if i == param] == [expected]

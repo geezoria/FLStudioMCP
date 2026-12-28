@@ -598,6 +598,10 @@ def compare(args, root):
         new = results["head"][0]["check"]
         if args.case == "roundtrip" and args.held:
             assert all(row["metrics"]["complete"] for row in results["head"]), "Incomplete candidate snapshot"
+        if args.case in ("roundtrip", "patch"):
+            field = "applied" if args.case == "roundtrip" else "saved"
+            for row in results["head"]:
+                assert row["metrics"]["exact"] == row["metrics"][field], "Candidate lost FL precision"
         if args.case in {"agent", "requests", "guard", "idle"}:
             print("Changed first results", {q: [v, new[q]] for q, v in old.items() if new[q] != v})
         else:

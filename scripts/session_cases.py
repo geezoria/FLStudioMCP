@@ -146,21 +146,23 @@ def _roundtrip(held, pid):
             restored = time.perf_counter()
             writes = rpc.call_count - calls
             live = client.call("plugins.params", **loc, offset=0, limit=128)
-            values = {str(p["idx"]): round(p["value"], 5) for p in live["params"]}
+            values = {str(p["idx"]): p["value"] for p in live["params"]}
+            patch_values = sound_design.load_patch_snapshot("Dry")["params"]
+            exact = sum(values[i] == v for i, v in patch_values.items())
+            assert all(round(values[i], 5) == round(v, 5) for i, v in patch_values.items())
             if held:
                 # Older versions skipped unnamed controls on 3x Osc. Keep
                 # that failure visible. Do not compare speed for different work.
-                patch_values = sound_design.load_patch_snapshot("Dry")["params"]
                 assert result["ok"] and result["applied_count"] == len(patch_values)
                 assert len(values) == live["total"] == 114
                 missing = values.keys() - patch_values.keys()
                 assert all(not p["name"].strip() for p in live["params"] if str(p["idx"]) in missing)
-                assert all(values[i] == value for i, value in patch_values.items())
-                return {"complete": int(not missing), "applied": len(patch_values), "missing": len(missing),
+                return {"complete": int(not missing), "applied": len(patch_values), "exact": exact, "missing": len(missing),
                         "exchanges": rpc.call_count, "restore_exchanges": writes}, _digest(live)
             assert result["ok"] and result["applied_count"] == live["total"] == len(values)
-            assert values == sound_design.load_patch_snapshot("Dry")["params"]
+            assert values.keys() == patch_values.keys()
             return {"session_ms": _ms(writing) + (saved - start) * 1000,
+                    "applied": len(patch_values), "exact": exact,
                     "restore_ms": (restored - writing) * 1000,
                     "exchanges": rpc.call_count, "restore_exchanges": writes}, _digest([live, result])
     finally:
@@ -200,12 +202,17 @@ def _live(case, held):
                 assert result["ok"] and data["params"]
             metrics = {"read_ms": _ms(now), "exchanges": rpc.call_count}
         if case == "patch":
-            # Independent read after timing, on every revision. Only the new
-            # ordered-label checksum is additive. Compare every old field.
+            # Compare at the older file precision and count exact matches
+            # independently against the raw, separately read FL vector.
             live = client.call("plugins.params", index=1, slot=int(held), location="mixer",
                                offset=0, limit=128)
             labels = [p["name"].strip() for p in live["params"]]
             assert len(labels) == live["total"] == len(data["params"])
+            metrics["file_B"] = Path(result["path"]).stat().st_size
+            metrics["saved"] = len(labels)
+            metrics["exact"] = sum(data["params"][str(p["idx"])] == p["value"] for p in live["params"])
+            data["params"] = {k: round(v, 5) for k, v in data["params"].items()}
+            assert data["params"] == {str(p["idx"]): round(p["value"], 5) for p in live["params"]}
             if "layout_sha256" in data:
                 assert data.pop("layout_sha256") == hashlib.sha256(json.dumps(labels).encode()).hexdigest()
         return metrics, _digest(data)

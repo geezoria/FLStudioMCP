@@ -749,10 +749,10 @@ def save_patch_snapshot(
             row = supplemental[i] if i in missing else inventory[i]
             if row["name"].strip() != spec["name"].strip() or spec["value"] != row["value"]:
                 raise ValueError("Plugin layout or control values changed during audition. Preview again.")
-    if mapped_only:
-        params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
-    else:
-        params = {str(p["idx"]): round(float(p["value"]), 5) for p in inventory}
+    # Keep one authoritative vector for restore, rollback and morph. The
+    # display map rounds values, which can move a stepped plugin by one tick.
+    rows = (inventory[c["idx"]] for c in mapped["controls"].values()) if mapped_only else inventory
+    params = {str(p["idx"]): float(p["value"]) for p in rows}
 
     if extra_params:
         for raw_k, raw_v in extra_params.items():
@@ -764,10 +764,10 @@ def save_patch_snapshot(
                 continue
             if key_str not in params:
                 require_normalized(raw_v, key_str)
-                params[key_str] = round(float(raw_v), 5)
+                params[key_str] = float(raw_v)
 
     if supplemental:
-        params.update({str(i): round(row["value"], 5) for i, row in supplemental.items()})
+        params.update({str(i): float(row["value"]) for i, row in supplemental.items()})
     payload = {
         "name": safe,
         "plugin": plugin_name,
@@ -955,7 +955,14 @@ def plan_morph_patches(
             continue
         va = float(params_a[k])
         vb = float(params_b[k])
-        val = round(max(0.0, min(1.0, va * (1.0 - t) + vb * t)), 4)
+        # Even a one-ULP loss can select the previous step on a truncating
+        # setter. Bypass arithmetic for identical controls and both endpoints.
+        if va == vb or t == 0:
+            val = va
+        elif t == 1:
+            val = vb
+        else:
+            val = max(0.0, min(1.0, va * (1.0 - t) + vb * t))
         changes.append({
             "param": idx,
             "a": round(va, 4),

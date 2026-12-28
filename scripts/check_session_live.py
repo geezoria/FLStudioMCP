@@ -488,6 +488,28 @@ async def check_mix(pid, bridge, call):
             assert not mix_session.diff("BeforeSpeed")["changes"]
     print("PASS Pitcher Speed and simulated ignored setter with live readback and restore", flush=True)
 
+    patch_loc = dict(index=5, slot=0, location="mixer")
+    try:
+        for value in (199 / 256, 7 / 256):
+            scratch(pid)
+            direct("plugins.setParam", **loc, value=value)
+            assert direct("plugins.getParam", **loc)["value"] == value
+            for tag in ("PitchA", "PitchB"):
+                await call("plugin_patch_morph", action="snapshot", name=tag, **patch_loc)
+            await call("plugin_patch_morph", action="morph", snapshot_a="PitchA", snapshot_b="PitchB",
+                       t=.5, dry_run=False, **patch_loc)
+            assert direct("plugins.getParam", **loc)["value"] == value
+            scratch(pid)
+            direct("plugins.setParam", **loc, value=.5)
+            assert direct("plugins.getParam", **loc)["value"] == .5
+            await call("plugin_patch_morph", action="restore", name="PitchA", dry_run=False, **patch_loc)
+            assert direct("plugins.getParam", **loc)["value"] == value
+            print("PASS Pitcher exact morph and restore", value, flush=True)
+    finally:
+        scratch(pid)
+        assert mix_session.restore("BeforeSpeed")["ok"]
+        assert not mix_session.diff("BeforeSpeed")["changes"]
+
 
 async def check(pid, synth=None, mix=False):
     from mcp.client import Client
@@ -565,10 +587,10 @@ async def check(pid, synth=None, mix=False):
         assert (await call(patch_tool, **args))["dry_run"]
         morphed = await call(patch_tool, dry_run=False, **args)
         assert morphed["applied_count"] == patch["param_count"]
-        # A morph rounds even identical endpoints to four decimal places.
         await call(patch_tool, action="snapshot", name="EQ2-morph", **loc)
         actual = sound_design.load_patch_snapshot("EQ2-morph")["params"]
-        assert all(abs(actual[str(c["param"])] - c["after"]) < .0001 for c in morphed["changes"])
+        assert actual == patch["params"]
+        assert all(actual[str(c["param"])] == c["after"] for c in morphed["changes"])
         await call(patch_tool, action="restore", name="EQ2", dry_run=False, **loc)
         other["layout_sha256"] = "0" * 64
         path.write_text(json.dumps(other), encoding="utf-8")
@@ -668,7 +690,7 @@ async def check(pid, synth=None, mix=False):
             return replies
 
         read = await call("plugin_get_param", **loc, param=0)
-        assert round(read["value"], 5) == patch["params"]["0"]
+        assert read["value"] == patch["params"]["0"]
         await call("plugin_set_param", **loc, param=0, value=.345)
         try:
             with replace.object(bridge, "call_batch", missing_text):

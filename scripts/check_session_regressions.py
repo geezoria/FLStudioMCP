@@ -110,6 +110,7 @@ if __name__ == "__main__":
     group.add_argument("--limiter", action="store_true", help="Check all full-mix restore paths")
     group.add_argument("--pitcher", action="store_true", help="Verify actual normalized vocal control values")
     group.add_argument("--speed", action="store_true", help="Check Pitcher readings against its observed steps")
+    group.add_argument("--exact", action="store_true", help="Replay patch values at the original FL precision")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -185,6 +186,9 @@ if __name__ == "__main__":
     if args.speed:
         cases = ("test_mix_plugin_recovery.py::test_pitcher_speed_grid",)
         refs = [BASE, "4d10280", args.head]
+    if args.exact:
+        cases = ("test_mix_plugin_recovery.py::test_exact_patch_replay",)
+        refs = [BASE, "5ab853e", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

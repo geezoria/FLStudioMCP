@@ -7,6 +7,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
+
 - Full mix convergence respects the checkpoint's verified limiter settings and reports failed recovery. It leaves replacement effects and changed parameter layouts alone.
 - The vocal chain checks Pitcher values on a second FL callback before enabling the stage. An ignored edit or a changed plugin no longer counts as verified. Refresh the bridge for the in-callback identity checks.
 - Sound design checks the complete parameter order across the first audition, including controls that had no assigned role. A changed layout stops the edit before it creates a backup or an undo entry.
