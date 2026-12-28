@@ -22,6 +22,62 @@ def scratch(pid):
         raise RuntimeError("Expected the supplied scratch PID with PassTwoBench.flp open")
 
 
+async def check_tx(pid, source):
+    """Exercise interrupted history on a private copy while checking real FL for unsaved edits."""
+    from mcp.client import Client
+    from fl_studio_mcp import bridge_client, flp_parser, flp_transaction
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import project
+
+    scratch(pid)
+    assert source.name == "PassTwoBench.flp" and source.is_file()
+    bridge = bridge_client.get_client()
+    assert bridge.call("project.changedFlag")["changed"] is False
+    path = Path(tempfile.gettempdir()) / "Saved.flp"
+    path.write_bytes(source.read_bytes())
+    allowed = path.parent / "other"
+    allowed.mkdir()
+    mgr = project.get_tx_manager()
+    save = mgr._save_manifest
+
+    def interrupted(root, manifest):
+        if manifest["head"] == "v0002":
+            raise PermissionError("test final manifest failure")
+        save(root, manifest)
+
+    tx = mgr.begin(path)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=131)
+    with replace.object(mgr, "_save_manifest", interrupted):
+        assert mgr.commit(tx, check_changed_fn=project._changed_flag_check())["ok"]
+    manifest = flp_transaction.store_dir(path) / "manifest.json"
+    before = path.read_bytes(), manifest.read_bytes()
+    assert json.loads(before[1])["versions"][-1]["pending"]
+    tx = mgr.begin(path)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=142)
+    async with Client(build_app(toolsets="all")) as client:
+        async def submit():
+            scratch(pid)
+            return await client.call_tool("project_tx_commit", {"tx_id": tx})
+
+        with replace.dict(os.environ, {"FLMCP_ALLOWED_DIRS": str(allowed)}):
+            refused = await submit()
+            assert refused.is_error and "FLMCP_ALLOWED_DIRS" in str(refused.content), refused
+        assert before == (path.read_bytes(), manifest.read_bytes())
+        with replace.object(project, "_confirm", return_value={"approved": False}):
+            declined = await submit()
+            assert declined.structured_content["error"] == "not_confirmed", declined
+        assert before == (path.read_bytes(), manifest.read_bytes())
+        with replace.object(project, "_confirm", return_value={"approved": True}) as confirm:
+            result = await submit()
+            assert confirm.call_args.kwargs["summary"]["current_head"] == "v0002"
+            assert result.structured_content["parent_version_id"] == "v0002", result
+    assert flp_parser.inspect_flp(path)["tempo"] == 142
+    scratch(pid)
+    assert mgr.rollback(path, "v0002", check_changed_fn=project._changed_flag_check())["ok"]
+    assert path.read_bytes() == before[0] and bridge.call("project.changedFlag")["changed"] is False
+    print("PASS denied and declined commits preserved project and history, accepted commit recovered and rolled back")
+
+
 def check_builtin_eq(pid):
     """Distinguish late readback from a persistent write to the wrong frequency."""
     from fl_studio_mcp.bridge_client import get_client
@@ -1426,6 +1482,7 @@ async def check(pid, synth=None, mix=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch-pid", type=int, required=True)
+    parser.add_argument("--tx", type=Path, help="Check project history using a private copy of PassTwoBench.flp")
     parser.add_argument("--synth", type=int, help="3x Osc index to exercise with FL-only capture")
     parser.add_argument("--builtin-eq", action="store_true", help="Only repeat 120 built-in EQ writes and restore")
     parser.add_argument("--mix", action="store_true", help="Use Fruity Limiter on Master and Pitcher on insert 5")
@@ -1439,5 +1496,7 @@ if __name__ == "__main__":
         os.environ["FLMCP_JOURNAL_PERSIST"] = "0"
         if args.builtin_eq:
             check_builtin_eq(args.scratch_pid)
+        elif args.tx:
+            asyncio.run(check_tx(args.scratch_pid, args.tx))
         else:
             asyncio.run(check(args.scratch_pid, args.synth, args.mix))
