@@ -40,6 +40,14 @@ def validate_param(item, expected, *, need_value=True):
         require_normalized(item.get("value"), expected)
 
 
+def _page(loc, offset, limit, required):
+    params = dict(loc, offset=offset, limit=limit)
+    if required is not None:
+        # Bound both the request and its construction to this page.
+        params["value_indices"] = [i for i in range(offset, offset + limit) if i in required]
+    return "plugins.params", params
+
+
 @dataclass(frozen=True)
 class PluginTarget:
     """Identity for one operation. Never reuse labels or values across tool calls."""
@@ -79,7 +87,7 @@ class PluginTarget:
         for start in range(0, len(spans), 4):
             group = spans[start:start + 4]
             actions = [("plugins.name", loc)]
-            actions.extend(("plugins.params", dict(loc, offset=a, limit=b-a+1)) for a, b in group)
+            actions.extend(_page(loc, a, b-a+1, self.resetting) for a, b in group)
             identity, *pages = checked_batch(client, actions)
             if identity.get("name", "").strip() != self.name:
                 raise ValueError("Plugin changed during restore")
@@ -109,7 +117,7 @@ def inventories(client, locations, *, limit=None, max_total=None, value_indices=
                 loc = group[i]
                 actions.append(("plugins.name", loc))
                 count = 128 if limit is None else min(128, limit - len(params[i]))
-                actions.append(("plugins.params", dict(loc, offset=len(params[i]), limit=count)))
+                actions.append(_page(loc, len(params[i]), count, value_indices))
             results = checked_batch(client, actions)
             more = []
             for pos, i in enumerate(pending):

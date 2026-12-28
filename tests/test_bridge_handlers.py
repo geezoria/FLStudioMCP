@@ -2000,6 +2000,28 @@ def test_direct_probe_cannot_write_a_replacement(monkeypatch, fault):
     assert replaced and not any(late for late, _ in writes)
 
 
+def test_recovery_page_requires_bounded_absolute_indices(monkeypatch):
+    seen = []
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((3, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 131)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: f"Label {i}")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: seen.append(i) or .5)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *_: "50%", raising=False)
+    for bad in (False, [True], [128.], [127], [131], [128] * 129):
+        with pytest.raises(ValueError, match="within this page"):
+            bridge._execute("plugins.params", dict(offset=128, limit=3, value_indices=bad))
+    assert not seen
+    page = bridge._execute("plugins.params", dict(offset=128, limit=3, value_indices=[129]))
+    assert seen == [129]
+    assert page == {"total": 131, "params": [
+        {"idx": 128, "name": "Label 128"},
+        {"idx": 129, "name": "Label 129", "value": .5, "value_string": "50%"},
+        {"idx": 130, "name": "Label 130"},
+    ]}
+    bridge._execute("plugins.params", dict(offset=128, limit=3))
+    assert seen == [129, 128, 129, 130]
+
+
 def test_normalized_set_keeps_value_on_display_failure(monkeypatch):
     writes = []
     monkeypatch.setattr(bridge, "_log", lambda *_: None)

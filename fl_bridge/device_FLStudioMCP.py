@@ -2324,11 +2324,23 @@ def h_plugins_params(p):
     idx, slot, ug = target
     limit = int(p.get("limit", 128))
     offset = int(p.get("offset", 0))
+    # Recovery needs every address but only the values it is about to
+    # reset. A broken getter on a different control must not erase its
+    # readable label. Default captures and final verification read it all.
+    required = p.get("value_indices")
+    if required is not None:
+        if (not isinstance(required, list) or len(required) > 128
+                or any(type(i) is not int or not offset <= i < offset + limit for i in required)):
+            raise ValueError("Expected up to 128 parameter indices within this page")
+        required = set(required)
     n = plugins.getParamCount(idx, slot, ug)
     out = []
     for i in range(offset, min(offset + limit, n)):
         try:
             name = plugins.getParamName(i, idx, slot, ug)
+            if required is not None and i not in required:
+                out.append({"idx": i, "name": name})
+                continue
             value = plugins.getParamValue(i, idx, slot, ug)
         except Exception as e:
             out.append({"idx": i, "error": "%s: %s" % (type(e).__name__, e)})

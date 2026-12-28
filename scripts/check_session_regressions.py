@@ -222,7 +222,7 @@ if __name__ == "__main__":
                   "test_mix_plugin_recovery.py::test_partial_callback_rejection")
                  if args.callback else ("test_mix_plugin_recovery.py::test_recovery_getter",
                                         "test_mix_plugin_recovery.py::test_reset_getter_second_batch"))
-        refs = [BASE, "1430680", args.head]
+        refs = [BASE, "1430680", *(["7a036e9"] if args.getters else []), args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
