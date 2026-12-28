@@ -1,0 +1,135 @@
+"""Mixer workflows with real checkpoint files and FL plugin handlers."""
+from __future__ import annotations
+
+import pytest
+
+from fl_studio_mcp import closed_loop_mix, loudness, mix_session
+from fl_studio_mcp.tools import mixer
+from test_bridge_handlers import bridge
+from test_fl_windows import Registrar
+
+
+@pytest.fixture
+def rack(tmp_path, monkeypatch):
+    class Rack:
+        name, labels, values = "Fruity Limiter", ["Limiter ceiling"], [.850000123]
+        fault = None
+        display = True
+        writes = []
+        enabled = []
+        reads = 0
+
+        def read(self, pid, *args):
+            self.reads += 1
+            if self.reads == 1 and self.fault in ("negative", "missing", "boolean"):
+                return {"negative": -1, "missing": None, "boolean": True}[self.fault]
+            return self.values[pid]
+
+        def show(self, pid, *args):
+            if not self.display:
+                raise RuntimeError("display failed")
+            return f"{self.values[pid] * 10 - 8:.3f} dB"
+
+        def write(self, value, pid, *args):
+            self.writes.append((self.name, pid, value))
+            if self.fault != "ignored" or pid != 0:
+                self.values[pid] = value
+
+        def call(self, action, **p):
+            if action == "project.metadata":
+                return {"mixer_tracks": 3}
+            if action == "mixer.allTracks":
+                return {"tracks": [{"index": 0, "name": "Master"}, {"index": 1, "name": "Kick"}]}
+            if action == "mixer.fxSlots":
+                return {"slots": [{"slot": 0, "valid": True, "name": self.name, "enabled": True}]}
+            if action == "mixer.checkpointTrack":
+                slot = {"name": self.name, "enabled": True, "mix": 1.}
+                return {"index": p["track"], "name": "Track", "routes": {}, "eq": {},
+                        "slots": {"0": slot} if p["track"] == self.track else {}}
+            if action == "mixer.setVolumeDb":
+                return {"ok": True, "track": p["track"], "expected_db": p["db"], "volume_db": p["db"]}
+            if action == "mixer.setSlot":
+                self.enabled.append(self.name)
+            if action.startswith("plugins."):
+                if action == "plugins.setParamValue" and self.fault == "swap-on-write":
+                    self.name = "Other Limiter"
+                return bridge._execute(action, p)
+            return {"ok": True}
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    rack = Rack()
+    monkeypatch.setenv("FLMCP_CHECKPOINT_DIR", str(tmp_path))
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda *_: True)
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: rack.name)
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: len(rack.labels))
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda pid, *_: rack.labels[pid])
+    monkeypatch.setattr(bridge.plugins, "getParamValue", rack.read)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", rack.show, raising=False)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", rack.write)
+    monkeypatch.setattr(mix_session, "get_client", lambda: rack)
+    monkeypatch.setattr(mixer, "get_client", lambda: rack)
+    monkeypatch.setattr(mixer, "_audio_deps_error", lambda: None)
+    monkeypatch.setattr(mixer, "_load_live_memory_roles", lambda _: None)
+    monkeypatch.setattr(mixer, "_capture_live_section", lambda *a, **k: ({"path": "stub.wav"}, {}, False))
+    monkeypatch.setattr(mixer.session_console, "record_meters", lambda *_: None)
+    registrar = Registrar()
+    mixer.register(registrar)
+    rack.tools = registrar.tools
+    return rack
+
+
+@pytest.mark.parametrize("route", ["engine", "exception", "safety"])
+@pytest.mark.parametrize("fault", ["replace", "relabel", "expanded", "negative", "missing", "boolean", "unchanged",
+                                   "changed", "swap-on-write"])
+def test_full_mix_restore(monkeypatch, rack, route, fault):
+    rack.track = 0
+    rack.fault = fault
+    rack.display = fault in ("changed", "swap-on-write")
+    measurements = []
+
+    def perturb():
+        if fault in ("replace", "relabel"):
+            if fault == "replace":
+                rack.name = "Other FX"
+            rack.labels[0] = "Gain"
+            rack.values[0] = .63
+        if fault == "changed":
+            rack.values[0] = .44
+        if fault == "expanded":
+            rack.labels.append("Extra")
+            rack.values[:] = [.63, .18]
+
+    def report(*args):
+        measurements.append(True)
+        if len(measurements) == 2:
+            perturb()
+        return {"integrated_lufs": -8., "true_peak_dbtp": -2., "low_end_correlation": .9}
+
+    def driver(**callbacks):
+        if fault == "swap-on-write":
+            result = callbacks["apply_fn"]([{"kind": "limiter_ceiling_db", "after_db": -1.}])
+            if result.get("ok") is False:
+                raise RuntimeError(result["error"])
+        perturb()
+        if route == "exception":
+            raise RuntimeError("measurement failed")
+        return {"ok": True, "final_score": 40., "baseline_score": 80.}
+
+    monkeypatch.setattr(loudness, "report", report)
+    if route != "engine":
+        monkeypatch.setattr(closed_loop_mix, "converge_multitrack_mix", driver)
+    elif fault == "swap-on-write":
+        monkeypatch.setattr(loudness, "report", lambda *_: {"integrated_lufs": -9., "true_peak_dbtp": .5})
+    result = rack.tools["mixer_converge_mix"](mode="full", max_iterations=1, dry_run=False)
+    if route == "engine" and fault != "swap-on-write":
+        assert len(measurements) == 2, result
+    if fault in ("replace", "relabel", "expanded", "swap-on-write"):
+        assert not rack.writes
+        assert not result["ok"] and not result["rolled_back_to_best"] and result.get("error")
+        assert rack.values == {"swap-on-write": [.850000123], "expanded": [.63, .18]}.get(fault, [.63])
+    else:
+        assert result["rolled_back_to_best"] and result["ok"] == (route != "exception"), result
+        assert rack.values == [.850000123]
+        assert len(rack.writes) == int(fault == "changed")

@@ -254,11 +254,21 @@ def _changes(before, after, *, restoring=False):
                     add(track, path+".enabled", True, False, "mixer.setSlot",
                         track=track, slot=int(slot), enabled=False, expected_name=old["name"])
                 continue
+            have_params = before["include_plugin_params"] and after["include_plugin_params"]
+            changed_layout = False
+            if restoring and have_params:
+                # Even an unchanged label can refer to a different control
+                # after a plugin reload. Leave that slot untouched.
+                a_params, b_params = old["params"], new["params"]
+                changed_layout = a_params.keys() != b_params.keys() or any(
+                    item["name"] != b_params[i]["name"] for i, item in a_params.items()
+                )
             for field in ("enabled", "mix"):
                 value = new[field]
-                add(track, path+"."+field, old[field], value, "mixer.setSlot" if value is not None else None,
+                action = "mixer.setSlot" if value is not None and not changed_layout else None
+                add(track, path+"."+field, old[field], value, action,
                     track=track, slot=int(slot), expected_name=old["name"], **{field: value})
-            if not (before["include_plugin_params"] and after["include_plugin_params"]):
+            if not have_params:
                 continue
             for idx in old["params"].keys() | new["params"].keys():
                 left, right = old["params"].get(idx), new["params"].get(idx)
@@ -266,7 +276,8 @@ def _changes(before, after, *, restoring=False):
                 if not left or not right or left["name"] != right["name"]:
                     add(track, field, left, right)
                     continue
-                add(track, field+"."+right["name"], left["value"], right["value"], "plugins.setParam",
+                add(track, field+"."+right["name"], left["value"], right["value"],
+                    None if changed_layout else "plugins.setParam",
                     index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"],
                     expected_name=old["name"], expected_count=len(old["params"]), expected_label=left["name"])
     before_channels, after_channels = before.get("channel_routes"), after.get("channel_routes")

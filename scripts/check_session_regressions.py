@@ -107,6 +107,7 @@ if __name__ == "__main__":
     group.add_argument("--precision", action="store_true", help="Check manual edits during a design audition")
     group.add_argument("--normalized", action="store_true", help="Check invalid plugin values and changed counts")
     group.add_argument("--layout", action="store_true", help="Change unmapped plugin controls during audition")
+    group.add_argument("--limiter", action="store_true", help="Check all full-mix restore paths")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -173,6 +174,9 @@ if __name__ == "__main__":
                  "test_sound_design.py::test_unmapped_change_after_semantic_limit",
                  "test_sound_design.py::test_design_reads_one_inventory_before_first_audition")
         refs = [BASE, "37ddc74", args.head]
+    if args.limiter:
+        cases = ("test_mix_plugin_recovery.py::test_full_mix_restore",)
+        refs = [BASE, "1d4a237", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
