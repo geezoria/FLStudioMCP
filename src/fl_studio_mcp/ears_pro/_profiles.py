@@ -304,32 +304,80 @@ def _pick_eq2_limiter_slots(bridge: Any, track: int) -> dict[str, Any]:
     return {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "eq_slots": eq_slots, "limiter_slots": limiter_slots}
 
 
-def _eq2_pages(bridge: Any, track: int, eq: int | None, limiter: int | None) -> dict:
-    """Fetch both stock effects in one tick. Only trust complete, readable pages.
+def _eq2_read(bridge, action, **params):
+    result = _attr("_bridge_call", _bridge_call)(bridge, action, **params)
+    if result.get("ok") is False or result.get("warning") or result.get("error"):
+        detail = result.get("error") or result.get("warning") or "unavailable"
+        raise ValueError(f"Cannot read the live EQ or limiter. {detail}")
+    return result
 
-    FL 26.2 exposes 36 and 18 controls respectively. For larger layouts, a
-    per-control error, or adapters without batch support, keep using the
-    targeted reads below. Never turn a transport failure into a partial fit.
-    """
+
+def _live_limiter_gain(bridge, track, state):
+    if state.get("current_limiter_gain_db") is not None:
+        return _finite(state["current_limiter_gain_db"], "current_limiter_gain_db")
+    slot = (state.get("readback") or {}).get("limiter_slot")
+    if slot is None or "current_limiter_gain_db" in state:
+        return None
+    loc = dict(location="mixer", index=track, slot=slot)
+    found = _eq2_read(bridge, "plugins.findParam", **loc, name_contains="Gain")
+    for match in found.get("matches") or ():
+        if str(match.get("name", "")).casefold() in ("gain", "limiter gain"):
+            got = _eq2_read(bridge, "plugins.getParam", **loc, param=match["idx"])
+            value = _parse_plugin_display(got.get("value_string"), "db")
+            if value is not None:
+                return value
+    return None
+
+
+def _fit_unit(name):
+    if name in {"limiter ceiling", "limiter gain", "gain"} or name.endswith(" level"):
+        return "db"
+    if name.endswith(" freq"):
+        return "hz"
+    return None
+
+
+def _eq2_page(row):
+    page = row.get("result") or {}
+    params = page.get("params") or []
+    if (row.get("ok") and page.get("ok") is not False and len(params) == page.get("total")
+            and all(p.get("idx") == i and "name" in p and "value" in p and "value_string" in p
+                    and "error" not in p for i, p in enumerate(params))):
+        return params
+    return None
+
+
+def _eq2_pages(bridge: Any, track: int, eq: int | None, limiter: int | None) -> dict:
+    """Read both stock effects in one tick, falling back per incomplete slot."""
     slots = [slot for slot in (eq, limiter) if slot is not None]
     batch = getattr(bridge, "call_batch", None)
     if not slots or not callable(batch):
         return {}
-    rows = batch([
+    actions = [
         ("plugins.params", {"location": "mixer", "index": track, "slot": slot, "limit": 64})
         for slot in slots
-    ])
+    ]
     pages = {}
-    for slot, row in zip(slots, rows, strict=True):
-        page = row.get("result") or {}
-        params = page.get("params") or []
-        if (row.get("ok") and page.get("ok") is not False and len(params) == page.get("total")
-                and all(p.get("idx") == i and "name" in p and "value" in p and "value_string" in p
-                        and "error" not in p for i, p in enumerate(params))):
-            by_name = {}
-            for param in params:
-                by_name.setdefault(str(param["name"]).casefold(), param)
-            pages[slot] = by_name
+    for slot, row, action in zip(slots, batch(actions), actions, strict=True):
+        params = _eq2_page(row)
+        if params is None:
+            continue
+        # A normalized backup can use a row without its display. A physical
+        # step limit cannot. Retry the affected slot once, before any edit.
+        if any(p.get("warning") and _fit_unit(str(p["name"]).casefold()) for p in params):
+            again, = batch([action])
+            fresh = _eq2_page(again)
+            if fresh is None or [p["name"] for p in fresh] != [p["name"] for p in params]:
+                raise ValueError(f"Cannot confirm the EQ or limiter layout in slot {slot} after a display failure")
+            for old, new in zip(params, fresh, strict=True):
+                unit = _fit_unit(str(new["name"]).casefold())
+                warning = new.get("warning") or old.get("warning")
+                if unit and warning and (new.get("warning") or _parse_plugin_display(new["value_string"], unit) is None):
+                    raise ValueError(f"Cannot confirm {new['name']} in {unit}. {warning}")
+            params = fresh
+        pages[slot] = {}
+        for param in params:
+            pages[slot].setdefault(str(param["name"]).casefold(), param)
     return pages
 
 
@@ -339,7 +387,7 @@ def read_eq2_limiter_state_live(bridge: Any, track: int = 0) -> dict[str, Any]:
         raise ValueError("track must be a mixer track index >= 0")
     pick_slots = _attr("_pick_eq2_limiter_slots", _pick_eq2_limiter_slots)
     width_to_q = _attr("eq2_width_to_q", eq2_width_to_q)
-    bridge_call = _attr("_bridge_call", _bridge_call)
+    bridge_call = _eq2_read
     picked = pick_slots(bridge, track)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
     pages = _eq2_pages(bridge, track, eq_slot, limiter_slot)

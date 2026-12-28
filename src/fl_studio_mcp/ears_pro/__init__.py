@@ -188,30 +188,6 @@ def converge_eq2_master(
     def _cp_name(tag: str) -> str:
         return f"eq2-conv-{tag}-{uuid4().hex[:8]}"
 
-    def _read_limiter_gain_live(state: dict[str, Any] | None) -> float | None:
-        if isinstance(state, dict) and state.get("current_limiter_gain_db") is not None:
-            raw = state["current_limiter_gain_db"]
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
-                return float(raw)
-        readback = state.get("readback") if isinstance(state, dict) else None
-        limiter_slot = readback.get("limiter_slot") if isinstance(readback, dict) else None
-        if limiter_slot is None:
-            return None
-        try:
-            bridge_call = _attr("_bridge_call", _bridge_call)
-            loc = {"index": master_track, "slot": limiter_slot, "location": "mixer"}
-            found = bridge_call(bridge, "plugins.findParam", **loc, name_contains="Gain")
-            for match in (found or {}).get("matches") or ():
-                mname = str(match.get("name", "")).casefold()
-                if mname in ("gain", "limiter gain"):
-                    got = bridge_call(bridge, "plugins.getParam", **loc, param=match["idx"])
-                    parsed = _parse_plugin_display((got or {}).get("value_string"), "db")
-                    if parsed is not None:
-                        return parsed
-        except Exception:  # noqa: BLE001 - best-effort live gain readback
-            return None
-        return None
-
     def _measure_step() -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
         cap = capture_fn()
         temp_wav: Path | None = None
@@ -239,7 +215,7 @@ def converge_eq2_master(
                 "tolerance_db": tolerance_db,
                 "report_fn": report_fn,
             }
-            cur_lim_gain = _read_limiter_gain_live(state)
+            cur_lim_gain = _profiles._live_limiter_gain(bridge, master_track, state)
             if cur_lim_gain is not None:
                 plan_kwargs["current_limiter_gain_db"] = cur_lim_gain
             if target_lufs is not None:

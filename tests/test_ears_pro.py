@@ -1211,6 +1211,70 @@ def test_eq2_batch_transport_failures_are_not_partial_fits():
     assert not chain.names("plugins.findParam")
 
 
+@pytest.mark.parametrize("with_width", [False, True])
+@pytest.mark.parametrize("fault", ["none", "once", "level", "frequency", "ceiling", "gain", "transport", "no_batch"])
+def test_eq2_fit_observes_physical_limits_on_display_failure(
+    tmp_path, monkeypatch, checkpoints, with_width, fault,
+):
+    """Exercise the real page/targeted read handlers and the registered apply path."""
+    from test_bridge_handlers import bridge
+    from test_fl_windows import Registrar
+
+    from fl_studio_mcp.tools import mixer
+
+    np, sf = _audio()
+    audio = tmp_path / "tone.wav"
+    sf.write(audio, .2 * np.sin(2 * np.pi * 12500 * np.arange(44100) / 44100), 44100)
+    chain = _LiveEQChain([_EQ, _LIM])
+    names = [chain.PARAMS[plugin] for plugin in chain.slots]
+    key = (0, names[0].index("Band 7 level"))
+    chain.shown.update({key: "+6 dB", (0, key[1]+1): "12 kHz", (1, 0): "-3 dB", (1, 1): "1 dB"})
+    broken = {"level": key, "once": key, "frequency": (0, key[1]+1), "ceiling": (1, 0),
+              "gain": (1, 1), "no_batch": key}.get(fault)
+    failures = []
+
+    def display(pid, idx, slot, *args):
+        if (slot, pid) == broken and (fault != "once" or not failures):
+            failures.append(pid)
+            raise RuntimeError("unit display failed")
+        return chain.shown.get((slot, pid), "")
+
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((p["index"], p["slot"], False), None))
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda idx, slot, ug: len(names[slot]))
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, idx, slot, ug: names[slot][i])
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *args: .5)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    send = chain.call
+
+    def call(action, **p):
+        if action in ("plugins.params", "plugins.getParam") and not checkpoints:
+            return bridge._execute(action, p)
+        return send(action, **p)
+
+    def batch(actions):
+        if fault == "transport":
+            raise TimeoutError("unit read timed out")
+        return [{"ok": True, "result": call(a, **p)} for a, p in actions]
+
+    monkeypatch.setattr(chain, "call", call)
+    monkeypatch.setattr(chain, "call_batch", None if fault == "no_batch" else batch, raising=False)
+    monkeypatch.setattr(mixer, "get_client", lambda: chain)
+    reg = Registrar()
+    mixer.register(reg)
+    fit = reg.tools["mixer_fit_eq2_master"]
+    args = dict(audio_path=str(audio), apply=True, target="house_club", apply_width=with_width, max_step_db=2.5)
+    if fault not in ("none", "once"):
+        with pytest.raises((RuntimeError, ValueError, TimeoutError), match="unit display failed|unit read timed out"):
+            fit(**args)
+        assert not checkpoints and not any(a.startswith("plugins.set") or a == "project.saveUndo" for a, _ in chain.calls)
+        return
+    result = fit(**args)
+    assert len(failures) == int(fault == "once")
+    assert result["ok"] and result["live_state"]["bands_read"] == (7 if with_width else 1)
+    actual = float(chain.shown[key].split()[0])
+    assert actual == pytest.approx(3.5), (actual, result["eq"]["bands"][-1])
+
+
 def test_apply_eq2_plan_live_writes_gain_freq_and_calibrated_width_with_clamping():
     chain = _LiveEQChain([_EQ, _LIM])
     plan = {

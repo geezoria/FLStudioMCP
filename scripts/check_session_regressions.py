@@ -61,7 +61,8 @@ def run(ref, folder, cases):
         local = source.parent / "tests"
         local.mkdir()
         # test_file_bridge imports its registrar from test_fl_windows.
-        for name in {"conftest.py", "test_fl_windows.py", *(case.split("::")[0] for case in cases)}:
+        for name in {"conftest.py", "test_fl_windows.py", "test_bridge_handlers.py",
+                     *(case.split("::")[0] for case in cases)}:
             shutil.copyfile(tests / name, local / name)
         shutil.copyfile(tests.parent / "conftest.py", local.parent / "conftest.py")
         tests = local
@@ -98,6 +99,7 @@ if __name__ == "__main__":
     group.add_argument("--readback", action="store_true", help="Restore after display and variation failures")
     group.add_argument("--progress", action="store_true", help="Check post-edit receipts and recovery snapshots")
     group.add_argument("--presentation", action="store_true", help="Separate normalized edits from displays and media")
+    group.add_argument("--units", action="store_true", help="Check EQ step limits through real read handlers")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -132,6 +134,9 @@ if __name__ == "__main__":
                  "test_sound_design.py::test_missing_shape_media_is_reported",
                  "test_sound_design.py::test_missing_variation_media_is_reported")
         refs = [BASE, "d4c0266", "f5db9b6", args.head]
+    if args.units:
+        cases = ("test_ears_pro.py::test_eq2_fit_observes_physical_limits_on_display_failure",)
+        refs = [BASE, "37ed74a", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
