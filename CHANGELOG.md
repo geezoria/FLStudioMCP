@@ -9,6 +9,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 - Automatic sound design keeps the actual settings heard in FL, including stepped controls. Sound design and variations skip recovery writes for unpublished or confirmed cancelled commands. Refresh the bridge to also skip edits rejected inside FL before the setter runs and to recover when reading an untouched control throws. Recovery checks the full patch for linked changes and identifies the backup if verification fails.
 - Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
+- Adapters with gaps in parameter numbering can save, verify and restore the whole patch, including linked controls without a recognized musical role.
 
 - Full mix convergence checks the entire Master limiter layout before adjusting the ceiling, including unrelated labels beyond the semantic search window. It requires an exact match when restoring that ceiling and reports failed recovery.
 - The vocal chain checks Pitcher values on a second FL callback before enabling the stage. An ignored edit or a changed plugin no longer counts as verified. Refresh the bridge for the in-callback identity checks.
@@ -19,7 +20,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 - On FL 26.2, setting a built-in mixer EQ band in Hz no longer probes the frequency extremes. A delayed read could leave a band at 10 or 16,000 Hz. Refresh the bridge to pick up the fix.
 - A locked audition file no longer masks an interrupted edit or its recovery snapshot. Missing recordings at note-off produce a warning for each failed capture.
 - Semantic sound shaping reads back normalized controls after FL acknowledges a write. It reports quantization and display warnings separately and never retries a setter after an uncertain read.
-- Mastering retries a failed dB or Hz display once per affected plugin page. An unresolved read failure stops the fit before it can apply a step from an assumed starting value.
+- Mastering retries a flagged dB or Hz display failure once per affected plugin page. A missing EQ level, incomplete frequency and gain pair, or unreadable limiter display now stops the fit before a write. Older adapters may omit the displays on a flat band at the verified 0 dB position.
 - Changing a display format no longer blocks shaping or generating variations. The backup check compares full-precision normalized values, and missing audition attachments now appear in warnings.
 - A failed audition or plugin layout check after an edit now reports acknowledged writes and the recovery snapshot. The client can distinguish a rejected reset from a completed one.
 - Plugin snapshots and rollback keep working when a control's numeric value is readable but its display text fails. If a failed variation cannot be rolled back, the error identifies the saved baseline and both failures.

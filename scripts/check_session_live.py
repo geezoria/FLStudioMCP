@@ -62,6 +62,13 @@ async def check_fit_and_shape(pid, client, bridge, call):
     mix_session.save("BeforeFit", track_indices=[1])
     match, = bridge.call("plugins.findParam", **loc, name_contains="Band 7 level")["matches"]
     send, batch = bridge.call, bridge.call_batch
+    for slot, terms in ((0, ["level"]), (1, ["Gain", "Limiter ceiling"])):
+        controls = send("plugins.params", **dict(loc, slot=slot))["params"]
+        flat = [p for p in controls if (slot == 0 and p["name"].startswith("Band ") and p["name"].endswith(" level"))
+                or (slot == 1 and p["name"] in terms)]
+        assert len(flat) == (7 if slot == 0 else 2) and all(
+            p["value"] == .5 and ears_pro._profiles._parse_plugin_display(p["value_string"], "db") == 0
+            for p in flat), flat
 
     def restore():
         scratch(pid)
@@ -86,6 +93,31 @@ async def check_fit_and_shape(pid, client, bridge, call):
             await call("plugin_set_param_value", **loc, param=match["idx"], target="6 dB")
             args = dict(audio_path=str(tone), target="house_club", apply=True, master_track=1,
                         max_step_db=2.5, apply_width=width)
+            for fault in ("missing", "empty", "garbled"):
+                def incomplete_page(actions):
+                    assert all(a == "plugins.params" and p["limit"] == 64 for a, p in actions)
+                    results = batch(actions)
+                    level = results[0]["result"]["params"][match["idx"]]
+                    assert level["name"] == "Band 7 level" and level["value"] != .5
+                    if fault == "missing":
+                        level["error"] = "simulated getter failure"
+                    else:
+                        level["value_string"] = "" if fault == "empty" else "unavailable"
+                    return results
+
+                def omit_failed_getter(action, **p):
+                    assert action in ("mixer.fxSlots", "plugins.findParam", "plugins.getParam"), action
+                    reply = send(action, **p)
+                    if action == "plugins.findParam" and p["name_contains"] == "Band":
+                        reply["matches"] = [r for r in reply["matches"] if r["idx"] != match["idx"]]
+                    return reply
+
+                scratch(pid)
+                with replace.object(bridge, "call_batch", incomplete_page), replace.object(bridge, "call", omit_failed_getter):
+                    rejected = await client.call_tool("mixer_fit_eq2_master", args)
+                assert rejected.is_error and "band 7" in rejected.content[0].text.lower(), str(rejected.content)[:200]
+                assert ears_pro.read_eq2_limiter_state_live(bridge, 1)["current_bands"][6]["gain_db"] == 6.
+                print("PASS EQ width", width, fault, "unchanged +6 dB", flush=True)
             for persistent in (True, False):
                 scans.clear()
                 with replace.object(bridge, "call_batch", display_failure):
@@ -751,6 +783,45 @@ async def check_mix(pid, bridge, call):
         assert not mix_session.diff("BeforeSpeed")["changes"]
 
 
+async def check_sparse_adapter(pid, synth, bridge, call, baseline):
+    """Translate a real 3x Osc to nonordinal IDs on the client side only."""
+    from fl_studio_mcp import sound_design
+
+    send, batch = bridge.call, bridge.call_batch
+    ids = {int(i) * 2 + 10: int(i) for i in baseline["params"]}
+    expected = {str(i): baseline["params"][str(j)] for i, j in ids.items()}
+
+    def translate(page):
+        for row in page["params"]:
+            row["idx"] = row["idx"] * 2 + 10
+        return page
+
+    def read(action, **p):
+        scratch(pid)
+        reply = send(action, **p)
+        return translate(reply) if action == "plugins.params" else reply
+
+    def exchange(actions):
+        scratch(pid)
+        native = [(a, dict(p, param=ids[p["param"]]) if a == "plugins.setParam" else p) for a, p in actions]
+        replies = batch(native)
+        for (a, _), reply in zip(actions, replies, strict=True):
+            if a == "plugins.params":
+                reply["result"] = translate(reply["result"]) if forward else {"params": [], "total": 0}
+        return replies
+
+    for forward in (False, True):
+        with replace.object(bridge, "call", read), replace.object(bridge, "call_batch", exchange):
+            name = f"Sparse{int(forward)}"
+            await call("plugin_patch_morph", action="snapshot", name=name, index=synth)
+            assert sound_design.load_patch_snapshot(name)["params"] == expected
+            out = await call("plugin_patch_morph", action="restore", name=name, index=synth, dry_run=False)
+            assert out["applied_count"] == len(ids)
+        await call("plugin_patch_morph", action="snapshot", name="AfterSparse", index=synth)
+        assert sound_design.load_patch_snapshot("AfterSparse")["params"] == baseline["params"]
+        print("PASS sparse ID adapter forward", forward, "real controls", len(ids), flush=True)
+
+
 async def check(pid, synth=None, mix=False):
     from mcp.client import Client
     from fl_studio_mcp import bridge_client, mix_session, sound_design, variations
@@ -950,6 +1021,7 @@ async def check(pid, synth=None, mix=False):
             saved = await call(patch_tool, action="snapshot", name="Osc", **target)
             assert saved["plugin"].lower() == "3x osc"
             baseline = sound_design.load_patch_snapshot("Osc")
+            await check_sparse_adapter(pid, synth, bridge, call, baseline)
             await check_design_change(pid, synth, client, bridge, baseline)
             await check_design_layout(pid, synth, client, bridge, baseline)
             await check_design_rollback(pid, synth, bridge, call, baseline)

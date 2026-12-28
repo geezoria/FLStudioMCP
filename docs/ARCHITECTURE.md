@@ -434,6 +434,14 @@ history before retrying. Previous batches can already have taken effect.
 Two instances exposing the same name and layout cannot be distinguished
 by these checks. Older snapshots have only the name to check.
 
+Native FL uses consecutive parameter indices. Some adapters paginate by
+position but address setters by a different ID. If the batch inventory is
+empty or contains nonordinal IDs, the server verifies direct pages against
+the reported plugin and any batch layout. These snapshots record the IDs
+in the layout digest and preserve unmapped controls. Later write batches
+recheck the positions of the affected IDs. This adds direct reads only on
+the adapter or empty-inventory path.
+
 Automatic design and variation recovery tracks the controls in each published
 batch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
 could not publish the file or confirmed that FL acknowledged a replacement
@@ -452,6 +460,13 @@ It returns only the index and label for the other controls. A separate
 unfiltered read verifies the entire saved state afterward. Both options
 are action parameters within protocol 2. Refresh the installed bridge for
 both safeguards. Older bridges ignore them and can still fail recovery.
+
+Both master fit readers use the same physical controls. A targeted lookup
+can skip a row if its getter fails. Verify the required labels before
+planning, including all seven frequency and level pairs, even on fallback.
+Legacy adapters can leave both displays unset for a flat band. The 0 dB
+default requires the stock normalized centre of 0.5. The same restriction
+applies to an absent display for the Limiter gain and ceiling.
 
 Higher-level mixing engines (`mix_doctor.py`, `mix_balance.py`,
 `mix_converge.py`, `vocal_engine.py`, `ears_pro.py`) build checkpointed

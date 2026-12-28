@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 563 kontrol prošlo na výchozí verzi 72, po úpravách všech 563.
+Z celkem 621 kontrol prošlo na výchozí verzi 80, po úpravách všech 621.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -129,6 +129,21 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Obnova po přerušené variaci a přesná kontrola celého původního zvuku | 5/21 | 21/21 | 16 | `Test-Session --variation-reset` |
 | Odmítnutí přímo ve FL a částečně přijaté dávky | 1/30 | 30/30 | 29 | `Test-Session --callback` |
 | Výjimka při čtení ovladačů během obnovy | 1/21 | 21/21 | 20 | `Test-Session --getters` |
+| Obnova pluginu s mezerami v číslování parametrů | 4/18 | 18/18 | 14 | `Test-Session --sparse` |
+| Neúplný odečet EQ nebo limiteru před úpravou | 4/40 | 40/40 | 36 | `Test-Session --eq-read` |
+
+Na `2ec9f5b` prošly jen 2 z 18 kontrol adaptérů. Záloha mohla vynechat
+propojený parametr, který po automatické obnově zůstal na 0,75 místo 0,41.
+Nyní server nesoulad ohlásí a úplná záloha umožní ruční návrat. Oba typy
+adaptéru jsem napodobil překladem čísel u skutečného 3x Osc. Po obnově
+souhlasilo 114/114 hodnot v obou případech. Adaptér s mezerami vyžaduje
+další čtení. Běžné FL používá souvislá čísla.
+
+U sedmého pásma EQ 2 mohla chyba čtení změnit +6 dB na −2,5 dB při
+limitu 2,5 dB. Po opravě zůstala při šesti simulovaných poruchách
+hodnota ve FL na +6 dB. Dva úspěšné opakované odečty umožnily změnu na +3,5 dB.
+Při běžném úspěšném odečtu žádné volání nepřibylo. Test obou oprav běží
+v `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --synth 4`.
 
 Přísná kontrola vyžaduje přesný zápis i výslednou hodnotu. Na původním
 `main` se ovladač někdy vrátil správně díky zaokrouhlení nahoru. Meziverze
@@ -204,6 +219,10 @@ přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
   dalšími zápisy vyžaduje další výměnu s FL. Velké pluginy mohou číst více
   dat, plná záloha má limit 16 384 parametrů. Shodné názvy a stejné rozložení
   neodliší dvě instance. Po chybě mohou předchozí dávky zůstat zapsané.
+  Opakování po opravě adaptérů potvrdilo tento náklad (151 → 204 ms)
+  i úsporu za celý postup (508 → 310 ms, 13/13). Samotná oprava adaptérů
+  nepřinesla průkaznou změnu rychlosti. [Nové série](second-pass.md#replication-review-and-provenance)
+  mají příponu `-adapters`.
 - Snímek EQ 2 zabírá 1 205 → 1 482 bajtů a přesně uchovává 17 → 36 hodnot
   z 36. U Limiteru jde o 1 229 → 1 339 bajtů a 16 → 18 z 18.
   [První měření 3x Osc](../benchmarks/osc-recall-initial.txt) odhalilo,
@@ -239,7 +258,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 4 959 případů. Všech pět testů
+testů najdou oba spouštěče stejných 5 017 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 
