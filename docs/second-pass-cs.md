@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 796 kontrol prošlo na výchozí verzi 120, po úpravách všech 796.
+Z celkem 839 kontrol prošlo na výchozí verzi 142, po úpravách všech 839.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -136,6 +136,14 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Starší názvy identifikátorů a samostatné čtení počtu parametrů | 9/63 | 63/63 | 54 | `Test-Session --page-formats` |
 | Limiter s nesouvislým číslováním kolem hranice 512 parametrů | 3/24 | 24/24 | 21 | `Test-Session --limiter-pages` |
 | Ověření výběru efektů při každém kroku ladění | 4/12 | 12/12 | 8 | `Test-Session --iterations` |
+| Počet parametrů přímo na stránce, zobrazená hodnota a přesný název efektu | 22/43 | 43/43 | 21 | `Test-Session --adapter-contracts` |
+
+Na `0d75b85` uspělo 17 ze 43 dalších zkoušek. Po opravě fungují
+i adaptéry, které uvádějí počet parametrů na stránce a výslovně
+nepodporují samostatný dotaz na počet. Výpadek spojení nebo rozpor
+mezi oběma počty dál zablokuje ověření. Po zápisu dostane agent
+skutečný text hodnoty i z pole `display`. Záloha zachová název efektu
+včetně koncových mezer.
 
 Na `2e62a72` odhalila další kontrola tři problémy s kompatibilitou.
 Plugin mohl potvrdit změnu, ale při následném čtení se odmítlo označení
@@ -253,10 +261,17 @@ přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
   mají příponu `-adapters`. Další opakování po sjednocení kontrol
   (`-addresses`) naměřilo 493 → 278 ms za celý postup a 141 → 181 ms
   za samotnou obnovu. Záloha čtyř stop s osmi efekty trvala 357 → 169 ms.
-  V posledním opakování (`-formats`) vyšel celý postup 867 → 502 ms
+  V opakování `-formats` vyšel celý postup 867 → 502 ms
   (13/13), samotná obnova 257 → 324 ms a záloha čtyř stop 531 → 269 ms
   (7/7). U všech sedmi měřených postupů zůstal průkazný rozdíl proti
   PR #44. Proti `2e62a72` žádný další časový přínos nevyšel.
+  Po opravách adaptérů (`-contracts`) se znovu potvrdilo všech sedm
+  celkových zrychlení proti PR #44. Celý postup u EQ 2 trval 546 → 333 ms
+  (13/13), samotná obnova 179 → 224 ms a záloha čtyř stop 360 → 174 ms
+  (7/7). Změny proti `0d75b85` zůstaly pod limitem. Agent dostal
+  z EQ 2 správných 3 557 Hz i při záměrně zastaralé odpovědi na zápis.
+  Po ztrátě odpovědi obnovilo všech pět variant adaptéru osm změněných
+  ovladačů. Všech 114 hodnot 3x Osc souhlasilo s nezávislým čtením.
 - Snímek EQ 2 zabírá 1 205 → 1 482 bajtů a přesně uchovává 17 → 36 hodnot
   z 36. U Limiteru jde o 1 229 → 1 339 bajtů a 16 → 18 z 18.
   [První měření 3x Osc](../benchmarks/osc-recall-initial.txt) odhalilo,
@@ -292,7 +307,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 5 189 případů. Všech pět testů
+testů najdou oba spouštěče stejných 5 232 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 

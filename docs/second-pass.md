@@ -134,6 +134,7 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --page-formats
 .venv/Scripts/python.exe scripts/check_session_regressions.py --limiter-pages
 .venv/Scripts/python.exe scripts/check_session_regressions.py --iterations
+.venv/Scripts/python.exe scripts/check_session_regressions.py --adapter-contracts
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -227,6 +228,14 @@ Measure-Session map --head 611f223 --previous 2e62a72 --pairs 13
 Measure-Session map --head 611f223 --previous 2e62a72 --pairs 13 --held
 Measure-Session roundtrip --head 611f223 --previous 2e62a72 --scratch-pid $owned.Id --pairs 13
 Measure-Session roundtrip --head 611f223 --previous 2e62a72 --scratch-pid $owned.Id --held --pairs 3
+foreach ($case in 'checkpoint','patch') {
+    Measure-Session $case --head 66522e3 --previous 0d75b85
+    Measure-Session $case --head 66522e3 --previous 0d75b85 --held
+}
+Measure-Session map --head 66522e3 --previous 0d75b85 --pairs 13
+Measure-Session map --head 66522e3 --previous 0d75b85 --pairs 13 --held
+Measure-Session roundtrip --head 66522e3 --previous 0d75b85 --scratch-pid $owned.Id --pairs 13
+Measure-Session roundtrip --head 66522e3 --previous 0d75b85 --scratch-pid $owned.Id --held --pairs 3
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
 .venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix
 ```
@@ -326,10 +335,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 37 modes pass 120/796 on #44 and 796/796 on the candidate. The default 29 are already part of
+These 38 modes pass 142/839 on #44 and 839/839 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -757,13 +766,26 @@ Use them to verify behavior, not to predict real-world failure rates.
   using the existing scan. A failed slot check makes no compensating
   write. A successful adjustment from +6 dB and −9 dB ends at +3.5 dB
   and −6.5 dB with a 2.5 dB limit.
+* `--adapter-contracts` passed 22/43 on #44, 17/43 on 0d75b85 and
+  43/43 on 66522e3. Independent review found three regressions. A page
+  with `count` could fail if the adapter did not implement the extra count
+  request. The server now accepts an explicit unsupported-method response
+  with a complete page, but rejects contradictory counts and transport
+  failures. A verified normalized edit now reads the actual `display`
+  alias instead of losing the text or trusting a stale setter reply.
+  Checkpoints keep the original FX name including trailing whitespace.
+  Tests include zero parameters, nonordinal IDs and a 513-control limiter.
 
 On the disposable FL 26.2.3 project the `--synth 4` check translated
-parameter addresses on the client and ran four adapter variants. Each
+parameter addresses on the client and ran four adapter variants at
+611f223 and five at 66522e3. Each
 changed a real EQ 2 frequency, detected the difference and restored
 the mixer. Losing the first variation reply reset exactly eight 3x Osc
 controls in each case. Independent native reads matched all 114 values
 before cleanup. The direct-only client also mapped and saved the synth.
+The fifth adapter used an inline count, no separate count method, a
+trailing space on the FX slot name and an intentionally stale setter
+display. The verified response matched the native EQ 2 read of `3557Hz`.
 Hiding each slot in turn on the first scan with widths on and off
 stopped all four single and four iterative fits and kept Band 7 at +6 dB. These were injected
 reply faults. We did not provoke a real FL API failure.
@@ -994,6 +1016,7 @@ source revisions for replay with `--head` in place of HEAD in the helper.
 |Series ending in `-adapters`|32f9fa8 with 2ec9f5b in the middle. One FL 26.2.3 scratch project and the same bridge across the three servers. These measurements use native IDs.|
 |Series ending in `-addresses`, including both checkpoints|4c5e12e with 231ee69 in the middle, native IDs on the same FL 26.2.3 project and 4c5e12e bridge for all three servers.|
 |Series ending in `-formats`|611f223 with 2e62a72 in the middle. One FL 26.2.3 scratch project and the same 611f223 bridge across the three servers. Native IDs and inline totals.|
+|Series ending in `-contracts`|66522e3 with 0d75b85 in the middle. Native IDs and inline totals on one disposable FL 26.2.3 session with the same bridge across the three servers.|
 
 An initial independent review of the entire product diff at 076ba60 **blocked**
 on seven findings. The reviewer also reproduced the saved edit improvement in
@@ -1477,6 +1500,84 @@ requests H 565/405 534/409 538/448 607/539 561/466 593/476 592/468
            609/482 690/522 583/458 576/520 605/459 597/469
 ```
 
+The full review of 0d75b85 reproduced 120/796 → 796/796 in the
+previous 37 groups and found three additional adapter regressions.
+See `--adapter-contracts` above. The reviewer also ran 1,324 overlapping
+offline checks. Eight MCP listing configurations matched. The reviewer's
+additional ad hoc probes matched on 504 DSP buffers and 60 loudness reports.
+The sealed ranking and byte counts matched as well. Use these commands for
+the paired measurements. The cached loop is part of the preview run.
+
+```powershell
+Measure-Session edit --head 0d75b85 --held
+Measure-Session sketch --head 0d75b85 --held
+Measure-Session preview --head 0d75b85 --held
+Measure-Session revisions --head 0d75b85
+Measure-Session catalog --head 0d75b85
+Measure-Session catalog --head 0d75b85 --held --pairs 13
+Measure-Session requests --head 0d75b85 --held --pairs 13
+Measure-Session requests --head 0d75b85 --held --pairs 3
+Measure-Session guard --head 0d75b85 --pairs 3
+Measure-Session agent --head 0d75b85 --held --pairs 3
+```
+
+Existing development Python, single-thread BLAS, separate alternating workers, explicitly pinned base and head. Times are milliseconds with inclusive Q1 / median / Q3.
+
+| Workflow | #44 | Head | Median reduction | Wins | Gate |
+|---|---|---|---:|---:|---|
+| Held project transaction | 648.9 / 653.3 / 659.3 | 173.1 / 173.7 / 175.7 | 73.4% | 7/7 | PASS |
+| Held house sketch | 2362.8 / 2387.3 / 2419.2 | 1738.4 / 1747.9 / 1771.1 | 26.8% | 7/7 | PASS |
+| Held DnB preview | 1568.0 / 1611.5 / 1629.4 | 1170.4 / 1214.4 / 1227.8 | 24.6% | 7/7 | PASS |
+| Jam revisions and export | 3755.7 / 3766.2 / 3821.8 | 2719.1 / 2728.4 / 2760.2 | 27.6% | 7/7 | PASS |
+| Catalog through edit | 225.3 / 233.2 / 234.1 | 131.1 / 133.5 / 136.3 | 42.7% | 7/7 | PASS |
+| Catalog with keyword | 219.6 / 221.3 / 224.1 | 207.5 / 210.9 / 216.6 | 4.7% | 11/13 | MISS |
+| Held request search | 501.3 / 505.1 / 513.2 | 408.6 / 411.5 / 414.9 | 18.5% | 13/13 | PASS |
+| Cached loop | 7.8 / 8.3 / 10.0 | 7.9 / 8.4 / 9.6 | −1.6% | 2/7 | MISS |
+
+All listed workflow output checks matched across revisions. Transaction reader allocation fell from 268,444,422 to 32,859 bytes.
+
+**Raw paired observations**, baseline/head in milliseconds, rounded to one decimal.
+
+```text
+Edit
+674.6/173.7 660.7/171.1 651.9/174.0 657.8/177.5
+653.3/191.0 645.9/173.0 643.1/173.1
+
+Sketch
+2414.7/1758.9 2345.9/1701.0 2327.8/1740.2 2379.6/1747.9
+2427.9/1783.3 2387.3/1799.6 2423.6/1736.5
+
+Preview
+1708.1/1236.9 1638.9/1269.8 1611.5/1147.0 1551.3/1169.2
+1620.0/1171.5 1575.4/1218.8 1560.7/1214.4
+
+Revisions
+3910.1/2781.4 3761.3/2728.4 3766.2/2707.2 3866.6/2753.4
+3777.0/2767.0 3750.2/2717.4 3742.9/2720.8
+
+Catalog
+243.8/184.6 215.4/135.8 223.1/133.5 233.2/136.8
+227.4/129.1 234.4/133.2 233.8/126.5
+
+Catalog with keyword
+242.7/232.9 224.1/234.2 225.8/210.9 223.6/216.6
+219.7/222.3 226.3/207.5 221.3/215.6 222.7/210.9
+215.1/212.3 218.8/207.2 220.6/206.5 218.1/207.0
+219.6/207.8
+
+Held requests
+513.2/411.6 505.1/409.7 498.5/408.6 498.1/414.9
+501.5/406.6 507.5/408.2 501.3/406.4 500.5/411.8
+502.7/453.8 525.1/422.4 546.3/409.0 513.4/411.5
+511.9/414.9
+
+Cached loop
+11.9/13.1 8.3/7.9 7.5/8.0 7.5/8.4
+11.6/7.9 8.0/10.8 8.3/8.4
+```
+
+The earlier three-pair deterministic request check overlapped other offline work and yielded 535.2/537.0, 602.9/444.3 and 522.7/441.3. The timing claim uses the separate 13-pair series.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -1558,6 +1659,19 @@ requests H 565/405 534/409 538/448 607/539 561/466 593/476 592/468
   seven complete timed tasks passed against #44, none against 2e62a72.
   All three 3x Osc trials applied 104 → 114 → 114 controls with
   68 → 114 → 114 exact readings and no drift after reset.
+* After the adapter contract fixes the `*-contracts` comparisons
+  tested #44 → 0d75b85 → 66522e3. Checkpoints took 360 → 176 → 174 ms
+  for four inserts and 211 → 120 → 118 for two. Saving EQ 2 and
+  Limiter took 287 → 58 → 57 and 272 → 53 → 51 ms. Two successive
+  maps took 350 → 124 → 117 on EQ 2 and 441 → 205 → 201 on 3x Osc.
+  The full EQ 2 round trip took 546 → 313 → 333 ms, including
+  179 → 205 → 224 ms for restore alone. All seven complete timed
+  workflows passed against #44. None passed against 0d75b85.
+  The three additional 3x Osc comparisons matched 68 → 114 → 114
+  values exactly with no drift after reset. Median worker peak grew
+  by up to 0.3 MiB versus #44. CPU for the four-insert checkpoint
+  rose from 47 to 63 ms, and for 3x Osc restore including verification
+  from 156 to 219 ms in three observations.
 * To profile again set `$env:FLMCP_BENCH_PROFILE='1'` only for
   `Measure-Session edit --pairs 1`, `Measure-Session sketch --pairs 1`,
   `Measure-Session revisions --pairs 1` or `Measure-Session requests --pairs 1`.
@@ -1608,11 +1722,11 @@ reproduce the runner's concurrent load. Run
 on each checkout with its own source on the import path.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 5,160 tests and skipped five. All 24 timing tests passed with the
+passed 5,203 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 5,189 distinct, case-sensitive test IDs once each.
+combined produced the same 5,232 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 765 new regression tests were added. The first run with
+cases moved and 808 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -1636,6 +1750,7 @@ With callback and getter tests both collected 4,959 and passed all five at 1f5ce
 With sparse adapter and EQ readback tests both collected 5,017 and passed all five at f181619.
 With adapter integration and slot discovery tests both collected 5,093 and passed all five at 4c5e12e.
 With legacy page formats, limiter and iterative tests both collected 5,189 and passed all five at 611f223.
+With the adapter contract tests both collected 5,232 and passed all five at 66522e3.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell
