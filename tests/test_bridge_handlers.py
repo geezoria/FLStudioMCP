@@ -1561,7 +1561,10 @@ def test_variation_display_recovery(tmp_path, monkeypatch, fault):
         assert interrupted and values != [.2, .2] and len(writes) == 4
 
 
-@pytest.mark.parametrize("fault", ["exact", "quantized", "display", "both", "lost", "swap", "relabel", "failed"])
+@pytest.mark.parametrize("fault", [
+    "exact", "quantized", "display", "both", "lost", "swap", "relabel", "failed",
+    "nearest_up", "nearest_down", "adjacent", "off_grid",
+])
 def test_semantic_control_checks_real_value_after_acknowledgement(monkeypatch, fault):
     from test_fl_windows import Registrar
 
@@ -1580,7 +1583,10 @@ def test_semantic_control_checks_real_value_after_acknowledgement(monkeypatch, f
     def setter(v, *args):
         if fault == "failed":
             raise ValueError("setter rejected")
-        writes.append(.75 if fault in ("quantized", "both") else v)
+        writes.append({
+            "quantized": .75, "both": .75, "nearest_up": 52429/65536, "nearest_down": 18204/65536,
+            "adjacent": 52428/65536, "off_grid": .800006,
+        }.get(fault, v))
 
     class Host:
         def call(self, action, **params):
@@ -1602,20 +1608,21 @@ def test_semantic_control_checks_real_value_after_acknowledgement(monkeypatch, f
     monkeypatch.setattr(bridge.plugins, "setParamValue", setter)
     reg = Registrar()
     plugins.register(reg)
-    result = reg.tools["plugin_shape_sound"](channel=0, controls={"cutoff": .8})
+    target = .277778 if fault == "nearest_down" else .8
+    result = reg.tools["plugin_shape_sound"](channel=0, controls={"cutoff": target})
     row, = result["applied"]
     if fault == "failed":
         assert not result["all_verified"] and not writes and not batches
         assert "setter rejected" in row["error"]
         return
-    expected = fault in ("exact", "display")
+    expected = fault in ("exact", "display", "nearest_up", "nearest_down")
     assert result["ok"] is result["all_verified"] is expected
     if fault == "exact":
         assert row["after"] == .8 and writes == [.8]
         return
     assert len(batches) == 1 and len(writes) == 1 and row["acknowledged"]
     assert row["verified"] is result["changes"][0]["verified"] is expected
-    assert row["after"] == (None if fault in ("lost", "swap", "relabel") else writes[0])
+    assert row["after"] == (None if fault in ("lost", "swap", "relabel") else round(writes[0], 6))
     if not expected:
         assert "acknowledged" in result["errors"][0]["error"]
     if fault in ("display", "both"):

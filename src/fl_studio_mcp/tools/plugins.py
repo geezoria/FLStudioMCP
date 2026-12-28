@@ -223,7 +223,10 @@ def _verify_normalized_changes(client, loc, name, applied, changes, errors, warn
                 row["after_display"] = actual.get("value_string") or ""
                 if actual.get("warning"):
                     warnings.append(actual["warning"])
-                if not math.isclose(actual["value"], row["target"], abs_tol=1e-6):
+                # FL 26.2.3 EQ 2 rounds normalized frequency to the nearest
+                # 1/65536 step. Keep the actual readback, not the setter echo.
+                nearest = round(row["target"] * 65536) / 65536
+                if actual["value"] != nearest and not math.isclose(actual["value"], row["target"], abs_tol=1e-6):
                     raise ValueError(f"Requested {row['target']}, read {row['after']}")
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 message = f"Write acknowledged but not verified. {exc}. Check the plugin before retrying."

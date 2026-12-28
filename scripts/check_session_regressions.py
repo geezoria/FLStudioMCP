@@ -141,7 +141,7 @@ if __name__ == "__main__":
         refs = [BASE, "37ed74a", args.head]
     if args.semantic:
         cases = ("test_bridge_handlers.py::test_semantic_control_checks_real_value_after_acknowledgement",)
-        refs = [BASE, "37ed74a", args.head]
+        refs = [BASE, "37ed74a", "278f3cc", args.head]
     if args.capture:
         cases = ("test_sound_design.py::test_locked_audition_does_not_replace_failure",
                  "test_sound_design.py::test_audition_lost_at_note_off")
