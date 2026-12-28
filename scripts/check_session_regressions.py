@@ -116,6 +116,8 @@ if __name__ == "__main__":
     group.add_argument("--ceiling", action="store_true", help="Require exact Master ceiling rollback")
     group.add_argument("--dispatch", action="store_true", help="Separate failed design checks from sent writes")
     group.add_argument("--master-layout", action="store_true", help="Check all limiter addresses before probing")
+    group.add_argument("--publication", action="store_true", help="Distinguish unpublished commands from lost replies")
+    group.add_argument("--variation-reset", action="store_true", help="Verify variation recovery with unreadable knobs")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -208,6 +210,11 @@ if __name__ == "__main__":
                   "test_sound_design.py::test_variations_only_reset_dispatched_batches")
                  if args.dispatch else ("test_mix_plugin_recovery.py::test_master_layout",))
         refs = [BASE, "6433d8e", *(["62ca03e"] if args.master_layout else []), args.head]
+    if args.publication or args.variation_reset:
+        cases = (("test_mix_plugin_recovery.py::test_setter_publication",)
+                 if args.publication else ("test_mix_plugin_recovery.py::test_variation_reset",
+                                           "test_mix_plugin_recovery.py::test_reset_second_batch"))
+        refs = [BASE, "b3cc64a", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
