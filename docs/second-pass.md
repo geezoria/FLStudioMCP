@@ -119,6 +119,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --speed
 .venv/Scripts/python.exe scripts/check_session_regressions.py --exact
 .venv/Scripts/python.exe scripts/check_session_regressions.py --design-rollback
+.venv/Scripts/python.exe scripts/check_session_regressions.py --coupled
+.venv/Scripts/python.exe scripts/check_session_regressions.py --ceiling
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -289,10 +291,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 22 modes pass 50/398 on #44 and 398/398 on 3f1e690. The default 29 are already part of
+These 24 modes pass 55/420 on #44 and 420/420 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -572,6 +574,28 @@ Use them to verify behavior, not to predict real-world failure rates.
   Suppressing the reset while acknowledging it triggered an error.
   Both cases took eight batch calls each, excluding individual calls
   and the independent snapshots. Run the `--synth 4` check above.
+* `--coupled` passed 2/10 on #44 and 77b125f (different cases), then 10/10
+  on 234eec4. On 77b125f restoring cutoff moved resonance from 0.5 to 0.75
+  after it had been excluded from the write list. Rollback now restores the
+  attempted controls in order, even those already reading correctly. The same
+  final scan checks every saved value, including linked knobs outside the write
+  list. An unexpected movement fails verification without an extra write to
+  that knob. Retaining the best readback costs one bounded parameter map.
+  The live 3x Osc check also detected a simulated change outside the reset
+  list in the final reply. All three live cases took eight batches each.
+* `--ceiling` passed 3/12 on #44, 6/12 on 77b125f and 12/12 on d9170b1.
+  Full mix recovery exercises the optimizer, its safety check and exception
+  handling. A 2⁻²¹ residual around 0.5 could escape both the restore plan and
+  verification at 77b125f. On #44 a second unconditional setter sometimes
+  fixed the residual but could overwrite the precise checkpoint. These tests
+  require a single guarded reset and accurate status. The ceiling uses the
+  checkpoint's full precision in the existing plan and verification reads.
+  Other fields and ordinary checkpoint comparisons keep their tolerance.
+  The `--mix` check forced a real 0 to −1 to 0 dB round trip twice on FL
+  26.2.3. Each reset issued one guarded write. In the second run, injecting
+  the 2⁻²¹ residual into the verification reply produced an explicit failure.
+  A separate live read confirmed the original value both times. Neither
+  simulation implies that these stock plugins have the modeled fault.
 
 The three `--layout` count checks stop at the first audition. Each cell
 shows exchanges / rows read on a cold map, then the two warm observations.
@@ -923,6 +947,23 @@ They reproduced the saved edit at 717 → 169 ms, the sketch at 2,731 →
 Their automatic rollback finding prompted 3f1e690. An independent evaluator
 also replayed the sealed cases on 2ca3f1a with unchanged choices and ranks.
 
+The sixteenth reviewer checked all 87 files at 77b125f. They confirmed the
+16 timing gates, both test launchers, 398 regressions, 1,343 selected tests,
+132 matching DSP outputs and 45 full meter reports. The linked knob and
+Master ceiling examples above came from that review. The independent
+sealed evaluation on 77b125f confirmed all 18 calls and all 300 ranked
+suggestions in three submission orders, with unchanged input timestamps.
+These independent timing repeats are separate from the archived series.
+
+|Task|#44 median [Q1–Q3] ms|77b125f median [Q1–Q3] ms|Wins|Gate|
+|---|---:|---:|---:|---|
+|Saved project|679 [656–732]|182 [176–201]|7/7|Pass|
+|Sketch|2,502 [2,416–2,652]|2,192 [2,090–2,210]|13/13|Miss, 12.4%|
+|Jam revisions|4,648 [4,492–4,749]|3,385 [3,295–3,396]|7/7|Pass|
+|Held preview|1,771 [1,746–1,840]|1,354 [1,245–1,387]|7/7|Pass|
+|Catalog|275 [261–288]|152 [142–175]|7/7|Pass|
+|Held critique|767 [753–806]|832 [792–907]|1/7|Miss, overlapping quartiles|
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -1009,11 +1050,11 @@ and on 3.12.10 against 1d4a237. CI used 3.13.17. The cause remains unknown.
 The test and deadline are unchanged.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,758 tests and skipped five. All 24 timing tests passed with the
+passed 4,786 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 4,787 distinct, case-sensitive test IDs once each.
+combined produced the same 4,815 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 363 new regression tests were added. The first run with
+cases moved and 391 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -1029,6 +1070,8 @@ Shipping the repository's root conftest restores the same import path and
 module isolation in the source distribution. Both launchers collected
 the same 4,769 IDs and passed all five measurement tests at 728ff40.
 With the design rollback tests both collected 4,787 and passed all five at 3f1e690.
+With linked controls and exact ceiling checks both collected 4,815
+and passed all five at d9170b1.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell

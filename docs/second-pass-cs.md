@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 398 kontrol prošlo na výchozí verzi 50, po úpravách všech 398.
+Z celkem 420 kontrol prošlo na výchozí verzi 55, po úpravách všech 420.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -121,6 +121,8 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Rozlišení skutečného kroku Pitcheru od sousedních hodnot | 5/20 | 20/20 | 15 | `Test-Session --speed` |
 | Přesnost obnovených a prolínaných hodnot pluginů | 0/25 | 25/25 | 25 | `Test-Session --exact` |
 | Automatický návrat po poslechu, včetně přerušení a ztraceného zápisu | 0/18 | 18/18 | 18 | `Test-Session --design-rollback` |
+| Návrat propojených ovladačů a kontrola ostatních hodnot | 2/10 | 10/10 | 8 | `Test-Session --coupled` |
+| Přesný návrat stropu limiteru na Masteru | 3/12 | 12/12 | 9 | `Test-Session --ceiling` |
 
 Přísná kontrola vyžaduje přesný zápis i výslednou hodnotu. Na původním
 `main` se ovladač někdy vrátil správně díky zaokrouhlení nahoru. Meziverze
@@ -129,6 +131,12 @@ Na skutečném 3x Osc s pevně daným vyhodnocením poslechu se po automatickém
 návratu 12 ovladačů shodovalo všech 114 hodnot před ruční obnovou.
 Server rozpoznal i simulovanou ztrátu zápisu. Ověření stojí jedno čtení
 celého pluginu navíc a pohyblivý parametr může přesnou kontrolu odmítnout.
+
+V meziverzi `77b125f` dokázal návrat jednoho parametru změnit sousední
+rezonanci z 0,5 na 0,75. Server teď obnoví celou skupinu ovladačů, na které
+zapisoval, a porovná všechny hodnoty s nejlepším poslechem. K tomu uchovává
+jednu mapu hodnot navíc. U stropu limiteru odhalí i odchylku 2⁻²¹ po zápisu.
+Ostatní kontroly mixu mají původní toleranci. Jde o simulace chování pluginů.
 
 Na závěr v jednorázovém projektu s prázdným Masterem a insertem 5 spusťte
 `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix`.
@@ -162,7 +170,10 @@ přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
   stavu z 1 547 na 1 828 ms ve třech vzorcích. Nepřibyly výchozí závislosti.
 - Samostatné opakování na vytíženém počítači u Jam neuspělo
   (13,11 → 13,16 s, 5/7), stejně jako jedna replikace skici
-  (3 123 → 2 802 ms, 10/13). Samostatná analýza hlasitosti i studený
+  (3 123 → 2 802 ms, 10/13). V další nezávislé zkoušce skica vyhrála
+  13/13, ale ušetřila jen 12,4 %. Hodnocení mixu se v téže zkoušce
+  prodloužilo ze 767 na 832 ms s překryvem mezikvartilových rozpětí.
+  Samostatná analýza hlasitosti i studený
   start včetně prvního hledání nesplnily limit. Změna vah vyhledávání
   pomohla FPC a zhoršila návrat změn. Sloučení čtení pro porovnání FLP
   porušilo kompatibilitu. Oba pokusy zůstaly mimo produkt.
@@ -175,7 +186,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 4 787 případů. Všech pět testů
+testů najdou oba spouštěče stejných 4 815 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 
