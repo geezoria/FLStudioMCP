@@ -114,6 +114,35 @@ async def check_fit_and_shape(pid, client, bridge, call):
         print("PASS five EQ 2 frequency readbacks on the nearest 1/65536 step", flush=True)
     finally:
         restore()
+    try:
+        shape = dict(track=1, slot=0, controls={"cutoff": "880 Hz"})
+        change, = (await call("plugin_shape_sound", dry_run=True, **shape))["changes"]
+        param = change["index"]
+        initial = await call("plugin_get_param", **loc, param=param)
+        for field in ("expected_name", "expected_label", "expected_count"):
+            def stale(action, **p):
+                if action == "plugins.setParamValue":
+                    assert field in p
+                    p[field] = 10000 if field == "expected_count" else "replacement"
+                return send(action, **p)
+
+            with replace.object(bridge, "call", stale):
+                refused = await call("plugin_shape_sound", **shape, failure=True)
+            assert "changed" in str(refused["errors"])
+            assert initial == await call("plugin_get_param", **loc, param=param)
+        # A frequency cannot be expressed as a duration. Both endpoints
+        # display Hz in EQ 2. Verify recovery after the incompatible search.
+        bad = await call("plugin_set_param_value", **loc, param=param, target="80 ms", failure=True)
+        assert "at its ends" in bad["error"], bad
+        assert initial == await call("plugin_get_param", **loc, param=param)
+        verified = await call("plugin_shape_sound", **shape)
+        final = await call("plugin_get_param", **loc, param=param)
+        assert verified["all_verified"] and verified["applied"][0]["after_display"] == final["value_string"]
+        assert abs(float(final["value_string"].lower().replace("hz", "")) - 880) <= 1
+        print("PASS stale real-unit targets refused, restored", initial["value_string"],
+              "and verified", final["value_string"], flush=True)
+    finally:
+        restore()
     for stepped in (False, True):
         writes = []
 
@@ -139,6 +168,46 @@ async def check_fit_and_shape(pid, client, bridge, call):
             print("PASS semantic cutoff, requested .8, actual", row["after"], "verified", row["verified"], flush=True)
         finally:
             restore()
+
+
+async def check_design_change(pid, synth, client, bridge, baseline):
+    """Make a small real edit while FL would be playing the first audition."""
+    from fl_studio_mcp import sound_design
+
+    # 3x Osc quantizes a 1/65536 move on the filter cutoff back to
+    # its initial value. The resonance envelope hold supports a finer step.
+    param = baseline["controls"]["filter_resonance"]["idx"]
+    loc = dict(index=synth, location="channel", slot=-1, param=param)
+    scratch(pid)
+    start = bridge.call("plugins.getParam", **loc)["value"]
+    manual = []
+    batch = bridge.call_batch
+
+    def audition(*args, **kwargs):
+        scratch(pid)
+        bridge.call("plugins.setParam", value=start - 1/65536, **loc)
+        manual.append(bridge.call("plugins.getParam", **loc)["value"])
+        assert manual[0] != start and round(manual[0], 4) == round(start, 4), manual
+        return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    def require_read(actions):
+        assert all(action != "plugins.setParam" for action, _ in actions)
+        return batch(actions)
+
+    try:
+        with replace.object(sound_design, "audition_channel_sound", audition), \
+                replace.object(bridge, "call_batch", require_read):
+            reply = await client.call_tool("plugin_design_to_target", dict(
+                channel=synth, intent="bright_lead", dry_run=False, max_iterations=2))
+        assert reply.is_error and "changed during audition" in reply.content[0].text, reply.content
+        assert len(manual) == 1
+        assert bridge.call("plugins.getParam", **loc)["value"] == manual[0]
+        print("PASS design stopped after manual envelope change", start, "to", manual[0], flush=True)
+    finally:
+        scratch(pid)
+        bridge.call("plugins.setParam", value=start, **loc)
+        assert bridge.call("plugins.getParam", **loc)["value"] == start
 
 
 async def check_locked_capture(pid, synth, client, call):
@@ -403,6 +472,7 @@ async def check(pid, synth=None):
             saved = await call(patch_tool, action="snapshot", name="Osc", **target)
             assert saved["plugin"].lower() == "3x osc"
             baseline = sound_design.load_patch_snapshot("Osc")
+            await check_design_change(pid, synth, client, bridge, baseline)
             await check_locked_capture(pid, synth, client, call)
             await check_shape_recovery(pid, synth, client, bridge, call, baseline)
             # Fail the second save after real writes. Ask FL to reject rollback
