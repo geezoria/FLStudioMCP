@@ -105,7 +105,11 @@ packages = ["src/fl_studio_mcp"]
 "fl_bridge/piano_roll/ComposeWithLLM.pyscript" = "fl_studio_mcp/fl_bridge/piano_roll/ComposeWithLLM.pyscript"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "fl_bridge", "tests", "docs", "mcpb", "mcpb-audio", "README.md", "CHANGELOG.md", "LICENSE", "server.json"]
+include = [
+    "src", "fl_bridge", "tests", "docs", "mcpb", "mcpb-audio",
+    "README.md", "CHANGELOG.md", "LICENSE", "server.json",
+    "scripts/measure_workflows.py", "scripts/session_cases.py",
+]
 exclude = ["docs/demo.gif"]
 
 [tool.pytest.ini_options]
