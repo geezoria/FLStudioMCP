@@ -41,6 +41,7 @@ SLOTS = ("test_bridge_handlers.py::test_unreadable_slot_never_becomes_an_empty_c
 RECOVERY = (
     "test_bridge_handlers.py::test_invalid_fx_read_cannot_become_a_restore_target",
     "test_mix_session.py::test_invalid_checkpoint_slot_rejected_before_writing",
+    "test_sound_design.py::test_variation_recording_ownership",
 )
 WRITES = (
     "test_sound_design.py::test_swap_between_write_batches_stops_before_replacement",

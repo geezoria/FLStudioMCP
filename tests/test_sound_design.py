@@ -507,6 +507,60 @@ def test_failed_backup_cleans_only_its_own_audition(tmp_path, monkeypatch):
     assert list(other.parent.rglob("*.wav")) == [other]
 
 
+@pytest.mark.parametrize("case", ["swap", "explicit", "other_path", "partial", "registered"])
+def test_variation_recording_ownership(tmp_path, monkeypatch, case):
+    from fl_studio_mcp import live_audio
+
+    client = FakeSynthClient()
+    store = variations.TakesStore()
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setattr(variations, "get_takes_store", lambda: store)
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    monkeypatch.setattr(plugin_tools.tempfile, "gettempdir", lambda: str(tmp_path))
+    other = tmp_path / "fLMCP_takes" / "other.wav"
+    other.parent.mkdir()
+    other.write_bytes(b"keep")
+    outputs = []
+
+    def capture(*args, output_path, **kwargs):
+        outputs.append(output_path)
+        output_path.write_bytes(b"scratch")
+        if case == "partial":
+            raise RuntimeError("interrupted recording")
+        if len(outputs) == 2 and case != "registered":
+            client.plugin_name = "Different"
+        return {"ok": True, "path": str(other if case == "other_path" else output_path)}
+
+    monkeypatch.setattr(live_audio, "capture_live", capture)
+    monkeypatch.setattr(plugin_tools, "_ensure_pcm_wav", lambda path: path)
+    args = {"index": 0, "count": 2, "audition": True}
+    if case == "explicit":
+        args["output_dir"] = str(tmp_path / "producer")
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            reply = await mcp.call_tool("fl_plugins", {"action": "variations", "args": args})
+            if case in ("partial", "registered"):
+                assert reply.structured_content["ok"]
+                if case == "partial":
+                    assert "interrupted recording" in str(reply.structured_content["warnings"])
+                else:
+                    assert [Path(t["audio_path"]) for t in reply.structured_content["takes"]] == outputs
+            else:
+                assert reply.is_error and "plugin" in str(reply.content).lower()
+                assert not store.list_takes()
+
+    run(exercise)
+    assert len(set(outputs)) == 2 and other.read_bytes() == b"keep"
+    assert list((tmp_path / "patches").glob("*_base.json"))
+    for path in outputs:
+        if case in ("registered", "explicit"):
+            assert path.read_bytes() == b"scratch"
+        else:
+            assert not path.exists()
+
+
 @pytest.mark.parametrize("operation", ["restore", "morph", "variation"])
 @pytest.mark.parametrize("replace", ["name", "layout"])
 def test_swap_between_write_batches_stops_before_replacement(tmp_path, monkeypatch, operation, replace):

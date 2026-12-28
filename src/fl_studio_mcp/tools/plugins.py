@@ -1874,6 +1874,7 @@ def register(tools: ToolRegistrar) -> None:
         # The takes store keeps only its own keys, so provenance is attached to the
         # returned takes afterwards, matched by (label, seed, snapshot_name).
         take_provenance: dict[tuple[str, Any, str], dict[str, Any]] = {}
+        pending_wavs: set[Path] = set()
 
         def _take_key(take: dict[str, Any]) -> tuple[str, Any, str]:
             return (str(take.get("label") or ""), take.get("seed"), str(take.get("snapshot_name") or ""))
@@ -1886,7 +1887,11 @@ def register(tools: ToolRegistrar) -> None:
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 stem = str(take.get("snapshot_name") or take.get("label") or "plugin_take")
                 safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_") or "plugin_take"
-                wav_path = dest_dir / f"{safe}.wav"
+                wav_path = dest_dir.resolve() / f"{safe}.wav"
+                if output_dir is None:
+                    # Only claim a new destination, never a backend-supplied path.
+                    wav_path.touch(exist_ok=False)
+                    pending_wavs.add(wav_path)
 
                 if location == "channel":
                     client.call("channels.triggerNote", index=index, note=int(audition_note), velocity=108)
@@ -1918,8 +1923,12 @@ def register(tools: ToolRegistrar) -> None:
                             except Exception:
                                 log.debug("Could not stop transport after mixer take capture", exc_info=True)
 
+                if cap.get("ok") is False:
+                    raise RuntimeError(cap.get("error") or "Take capture failed")
                 saved = Path(cap.get("path") or wav_path)
-                if saved.is_file():
+                if saved == wav_path:
+                    if not saved.is_file() or not saved.stat().st_size:
+                        raise RuntimeError("Take capture produced no recording")
                     _ensure_pcm_wav(saved)
                 out_cap: dict[str, Any] = {"ok": True, "path": str(saved)}
                 prov = cap.get("capture_provenance")
@@ -1931,19 +1940,30 @@ def register(tools: ToolRegistrar) -> None:
 
             capture_fn = _capture_plugin_take
 
-        result = variations.generate_plugin_variations(
-            call_bridge=client,
-            index=index,
-            slot=slot,
-            location=location,
-            count=count,
-            amount=amount,
-            lock_groups=lock_groups,
-            seed_base=seed_base,
-            capture_fn=capture_fn,
-            output_dir=output_dir,
-            dry_run=dry_run,
-        )
+        try:
+            result = variations.generate_plugin_variations(
+                call_bridge=client,
+                index=index,
+                slot=slot,
+                location=location,
+                count=count,
+                amount=amount,
+                lock_groups=lock_groups,
+                seed_base=seed_base,
+                capture_fn=capture_fn,
+                output_dir=output_dir,
+                dry_run=dry_run,
+            )
+            # A failed recording can leave a usable take with no audio.
+            for take in result.get("takes") or []:
+                if take.get("audio_path"):
+                    pending_wavs.discard(Path(take["audio_path"]))
+        finally:
+            for path in pending_wavs:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("Could not remove unused variation recording %s", path, exc_info=True)
         if take_provenance:
             for take in result.get("takes") or []:
                 if isinstance(take, dict):
