@@ -300,7 +300,7 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
     send = bridge.call_batch
     features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
                     sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
-    for fault in ("none", "lost", "linked"):
+    for fault in ("none", "lost", "linked", "preflight", "unreadable"):
         batches, writes = [], []
         linked = []
 
@@ -313,6 +313,12 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
                 if fault == "lost" and len(writes) == 2:
                     return [{"ok": True, "result": {}} for _ in actions]
             replies = send(actions)
+            if (fault == "preflight" and len(batches) == 3) or (fault == "unreadable" and len(writes) == 1):
+                for (action, _), reply in zip(actions, replies, strict=True):
+                    if action == "plugins.params":
+                        other = next(p for p in reply["result"]["params"] if not writes or p["idx"] not in writes[0])
+                        linked.append(other["idx"])
+                        other["value"] = -1
             if fault == "linked" and len(writes) == 2:
                 for (action, _), reply in zip(actions, replies, strict=True):
                     if action == "plugins.params":
@@ -330,12 +336,19 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
                                     max_iterations=1, dry_run=False, failure=fault != "none")
             await call("plugin_patch_morph", action="snapshot", name="AfterAuto", index=synth)
             current = sound_design.load_patch_snapshot("AfterAuto")["params"]
+            if fault == "preflight":
+                assert linked and not writes and current == baseline["params"]
+                assert result["apply_error"] and not result["rolled_back_to_best"]
+                print("PASS failed design preflight, zero setter batches before cleanup", flush=True)
+                continue
             assert len(writes) == 2 and writes[1], writes
             assert all(v == baseline["params"][str(i)] for i, v in writes[1].items())
-            assert result["rolled_back_to_best"] == (fault == "none") and result["backup_snapshot"]
+            assert result["rolled_back_to_best"] == (fault in ("none", "unreadable")) and result["backup_snapshot"]
             assert (current == baseline["params"]) == (fault != "lost")
             assert "plugins.params" in batches[-1], batches
-            if fault != "none":
+            if fault == "unreadable":
+                assert len(linked) == 2 and result["audition_error"] and not result["ok"]
+            elif fault != "none":
                 assert result["rollback_error"]
             if fault == "linked":
                 assert linked and f"Parameter {linked[0]} " in result["rollback_error"]

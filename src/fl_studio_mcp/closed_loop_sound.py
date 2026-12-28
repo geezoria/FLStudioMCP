@@ -1434,6 +1434,7 @@ def converge_sound_design(
     audition_fn: Callable[[], dict[str, Any]],
     readback_fn: Callable[[], Mapping[int, float]] | None = None,
     initial_readback: Mapping[int, float] | None = None,
+    restore_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     max_iterations: int = 8,
     tolerance: float = 0.08,
     lock_groups: list[str] | None = None,
@@ -1664,6 +1665,7 @@ def converge_sound_design(
     history: list[dict[str, Any]] = []
     iterations_used = 0
     apply_error: str | None = None
+    unconfirmed_write = False
     audition_error: str | None = None
     attempted_keys: set[str] = set()
 
@@ -1756,7 +1758,6 @@ def converge_sound_design(
 
         iterations_used += 1
         touched_keys = {c["control"] for c in changes}
-        attempted_keys.update(touched_keys)
         # A proposed delta below the write threshold never reached the plugin.
         for j, spec in enumerate(ctrl_specs):
             if spec["key"] not in touched_keys:
@@ -1764,27 +1765,26 @@ def converge_sound_design(
         try:
             apply_res = apply_fn(changes)
         except Exception as exc:  # noqa: BLE001 - guarantee rollback on apply failure
-            apply_error = str(exc) or type(exc).__name__
-            history.append({
-                "iteration": step_idx,
-                "phase": phase,
-                "applied_changes": changes,
-                "accepted": False,
-                "error": apply_error,
-            })
-            break
+            apply_res = {"ok": False, "error": str(exc) or type(exc).__name__}
 
         if isinstance(apply_res, Mapping) and apply_res.get("ok") is False:
+            # Legacy callbacks can raise after a partial edit. Without a
+            # dispatch record conservatively include the whole proposal.
+            sent = apply_res.get("dispatched_params")
+            dispatched = [c for c in changes if sent is None or c["param"] in sent]
+            unconfirmed_write = bool(dispatched)
+            attempted_keys.update(c["control"] for c in dispatched)
             apply_error = str(apply_res.get("error") or "apply_fn returned ok=False")
             history.append({
                 "iteration": step_idx,
                 "phase": phase,
-                "applied_changes": changes,
+                "applied_changes": dispatched,
                 "accepted": False,
                 "error": apply_error,
             })
             break
 
+        attempted_keys.update(touched_keys)
         current_vec = list(cand_vec)
         try:
             cand_aud = audition_fn()
@@ -1897,10 +1897,10 @@ def converge_sound_design(
     rolled_back = False
     rollback_error: str | None = None
     final_params = _full_params(best_vec)
-    if attempted_keys and (apply_error or audition_error or current_vec != best_vec or actual != best_readback):
+    if attempted_keys and (unconfirmed_write or audition_error or current_vec != best_vec or actual != best_readback):
         restore_changes = _build_change_list(ctrl_specs, current_vec, best_vec, restore_keys=attempted_keys)
         try:
-            rb_res = apply_fn(restore_changes)
+            rb_res = (restore_fn or apply_fn)(restore_changes)
             if isinstance(rb_res, Mapping) and rb_res.get("ok") is False:
                 rollback_error = str(rb_res.get("error") or "rollback apply_fn returned ok=False")
             else:
@@ -1919,7 +1919,7 @@ def converge_sound_design(
     )
 
     step_error = apply_error or audition_error
-    ok = (rollback_error is None) and (step_error is None or best_iteration > 0)
+    ok = (rollback_error is None) and (step_error is None or (best_iteration > 0 and rolled_back))
     final_hints = _collect_safety_hints(tgt_features, best_features)
 
     result: dict[str, Any] = {

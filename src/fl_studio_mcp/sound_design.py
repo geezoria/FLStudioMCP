@@ -609,6 +609,7 @@ def apply_param_changes(
     location: str,
     changes: list[dict[str, Any]],
     target: PluginTarget | None = None,
+    dispatched: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply normalized plugin parameter edits in chunks of 32 via `call_batch`."""
     results: list[dict[str, Any]] = []
@@ -638,6 +639,10 @@ def apply_param_changes(
             })
             for c in chunk
         ]
+        # A lost reply can hide a completed write. Preflight and later
+        # batches that have not been sent cannot have modified the plugin.
+        if dispatched is not None:
+            dispatched.update(p["param"] for _, p in batch)
         try:
             rows = client.call_batch(batch)
         except Exception as exc:
@@ -803,13 +808,20 @@ def load_patch_snapshot(name: str) -> dict[str, Any]:
 
 
 def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
-                       readback: dict[int, float] | None = None) -> PluginTarget:
+                       readback: dict[int, float] | None = None,
+                       resetting: set[int] | None = None) -> PluginTarget:
     """Check the target and optionally retain values from this same validated inventory."""
     loc = dict(index=index, slot=slot, location=location)
     expected = [s["layout_sha256"] for s in snapshots if "layout_sha256" in s]
     rows = []
     if expected and hasattr(client, "call_batch"):
-        live_name, _, rows = _inventory(client, loc)
+        # During automatic recovery an unrelated knob may only become
+        # readable again after the reset. Require its address and label,
+        # never consume its value. Full verification still reads everything.
+        live_name, _, rows = next(inventories(
+            client, [loc], max_total=16384, value_indices=resetting if readback is None else None,
+        ))
+        live_name = live_name.strip()
         layout = _layout(rows)
     else:
         # Older patch files carry only the plugin name. Keep the specific
@@ -835,7 +847,7 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
             )
     if expected and (not layout or any(value != layout for value in expected)):
         raise ValueError("Plugin parameter layout differs from the saved patch. Check the original plugin layout.")
-    labels = {p["idx"]: p["name"] for p in rows} if expected else {}
+    labels = {p["idx"]: p["name"].strip() for p in rows} if expected else {}
     total = len(rows) if expected else None
     supplemental = {}
     for snap in snapshots:

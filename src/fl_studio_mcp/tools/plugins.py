@@ -2353,24 +2353,33 @@ def register(tools: ToolRegistrar) -> None:
         acknowledged = 0
         attempted: set[int] = set()
 
-        def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
+        def _apply_fn(changes: list[dict[str, Any]], *, restoring=False) -> dict[str, Any]:
             nonlocal acknowledged
             # Auditions may take seconds. Never use an old control index on
             # a different layout, even to roll back a failed iteration.
-            target = None
-            if baseline_patch is not None:
-                target = sound_design.check_patch_target(client, baseline_patch, **loc)
-            attempted.update(c["param"] for c in changes)
-            applied = sound_design.apply_param_changes(client, **loc, changes=changes, target=target)
+            sent: set[int] = set()
+            try:
+                target = None
+                if baseline_patch is not None:
+                    resetting = {c["param"] for c in changes} if restoring else None
+                    target = sound_design.check_patch_target(client, baseline_patch, **loc, resetting=resetting)
+                applied = sound_design.apply_param_changes(
+                    client, **loc, changes=changes, target=target, dispatched=sent,
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc) or type(exc).__name__, "dispatched_params": sent}
+            finally:
+                attempted.update(sent)
             receipt = sound_design.write_receipt(applied, len(changes))
             acknowledged += receipt["applied_count"]
-            return {**receipt, "applied": applied}
+            return {**receipt, "applied": applied, "dispatched_params": sent}
 
         try:
             res = closed_loop_sound.converge_sound_design(
                 controls=controls,
                 target=resolved_target,
                 apply_fn=_apply_fn,
+                restore_fn=lambda changes: _apply_fn(changes, restoring=True),
                 audition_fn=_audition_fn,
                 readback_fn=_readback_fn if baseline_patch is not None else None,
                 initial_readback=baseline,
@@ -2384,7 +2393,7 @@ def register(tools: ToolRegistrar) -> None:
             if not dry_run and baseline:
                 try:
                     changes = [{"param": i, "after": v} for i, v in baseline.items() if i in attempted]
-                    reset = _apply_fn(changes) if changes else {"ok": True}
+                    reset = _apply_fn(changes, restoring=True) if changes else {"ok": True}
                     if not reset["ok"]:
                         detail += f" Baseline restore failed. {reset['error']}"
                     else:

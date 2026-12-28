@@ -823,6 +823,35 @@ def test_missing_setter_confirmations_are_not_retried(failure):
     assert client.call_batch.call_count == 2
 
 
+@pytest.mark.parametrize("failure,expected", [("invalid", 0), ("timeout", 32), ("before-second", 32)])
+def test_variations_only_reset_dispatched_batches(tmp_path, monkeypatch, failure, expected):
+    client, store = _session_synth(tmp_path, monkeypatch)
+    client.params = [dict(idx=i, name=f"Macro {i}", value=.2, value_string="0.2") for i in range(33)]
+    monkeypatch.setattr(sound_design, "classify_parameters", lambda rows: {
+        str(i): {"idx": i, "name": p["name"], "group": "filter"} for i, p in enumerate(rows)
+    })
+    changes = [dict(param=i, after=.5) for i in range(33)]
+    if failure == "invalid":
+        changes[-1]["after"] = -1
+    monkeypatch.setattr(sound_design, "plan_mutate_patch", lambda *a, **k: {"changes": changes})
+    send = client.call_batch
+
+    def interrupt(actions):
+        if failure == "before-second" and actions[-1][1].get("offset") == 32:
+            raise TimeoutError("interrupted check")
+        result = send(actions)
+        if failure == "timeout" and len(client.writes) == 32 and actions[0][0] == "plugins.setParam":
+            raise TimeoutError("lost reply")
+        return result
+
+    monkeypatch.setattr(client, "call_batch", interrupt)
+    with pytest.raises((ValueError, RuntimeError), match="Invalid value|interrupted check|lost reply"):
+        variations.generate_plugin_variations(call_bridge=client, index=0, count=2, store=store)
+    assert [w["param"] for w in client.writes] == list(range(expected)) * 2
+    assert all(p["value"] == .2 for p in client.params)
+    assert not store.list_takes()
+
+
 def _session_synth(tmp_path, monkeypatch):
     class TrackedSynth(FakeSynthClient):
         def __init__(self):

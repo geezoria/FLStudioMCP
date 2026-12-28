@@ -32,11 +32,12 @@ def matches_normalized(actual, target):
     return actual == round(target * 65536) / 65536 or math.isclose(actual, target, abs_tol=1e-6)
 
 
-def validate_param(item, expected):
+def validate_param(item, expected, *, need_value=True):
     if (type(item.get("idx")) is not int or item["idx"] != expected
             or not isinstance(item.get("name"), str) or item.get("error")):
         raise ValueError(f"Could not capture parameter {expected}: {item.get('error') or 'invalid row'}")
-    require_normalized(item.get("value"), expected)
+    if need_value:
+        require_normalized(item.get("value"), expected)
 
 
 @dataclass(frozen=True)
@@ -91,7 +92,7 @@ class PluginTarget:
                         raise ValueError(f"Plugin layout changed at parameter {i}")
 
 
-def inventories(client, locations, *, limit=None, max_total=None):
+def inventories(client, locations, *, limit=None, max_total=None, value_indices=None):
     """Yield (plugin name, total, parameters) in location order. At most 512 controls per wake."""
     for start in range(0, len(locations), 4):
         group = locations[start:start + 4]
@@ -124,7 +125,11 @@ def inventories(client, locations, *, limit=None, max_total=None):
                 if not isinstance(items, list) or len(items) != min(128, target - len(params[i])):
                     raise ValueError("Incomplete plugin parameter list during capture")
                 for item in items:
-                    validate_param(item, len(params[i]))
+                    index = len(params[i])
+                    need_value = value_indices is None or index in value_indices
+                    validate_param(item, index, need_value=need_value)
+                    if not need_value:
+                        item = {"idx": index, "name": item["name"]}
                     params[i].append(item)
                 if len(params[i]) < target:
                     more.append(i)

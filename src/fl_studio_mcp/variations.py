@@ -2087,9 +2087,9 @@ def generate_plugin_variations(
             changes = plan["changes"]
             planned = {int(c["param"]) for c in changes}
             resets = [{"param": p, "after": base_values[p]} for p in sorted(touched - planned)]
-            touched |= planned
             applied = sound_design.apply_param_changes(
                 client, **loc, target=sound_design.PluginTarget.from_map(mapped),
+                dispatched=touched,
                 changes=[{"param": c["param"], "after": c["after"]} for c in changes] + resets)
             receipt = sound_design.write_receipt(applied, len(changes) + len(resets))
             acknowledged += receipt["applied_count"]
