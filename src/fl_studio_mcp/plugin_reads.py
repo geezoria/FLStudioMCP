@@ -4,6 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+from .protocol import RPCError
+
+
+_COUNT_ACTION = "plugins.paramCount"
+_UNKNOWN_COUNT = f"unknown action: {_COUNT_ACTION}"
+_COUNT_DISPATCH_ERROR = f"ValueError: {_UNKNOWN_COUNT}"
+
 
 def checked_batch(client, actions, *, direct=False):
     """Only for read actions. Never replay a failed batch as individual calls."""
@@ -40,37 +47,54 @@ def matches_normalized(actual, target):
 def _count_unsupported(reply):
     """Recognize an absent method, never a transport or device failure."""
     error = reply.get("error")
+    if error == _COUNT_DISPATCH_ERROR:
+        return True
     if isinstance(error, dict):
         return error.get("code") == -32601
     if reply.get("code") == -32601:
         return True
     return isinstance(error, str) and error.strip().casefold().replace("_", " ") in {
         "unsupported", "unsupported operation", "unsupported action", "unknown action",
-        "unknown action: plugins.paramcount", "unsupported action: plugins.paramcount",
+        _UNKNOWN_COUNT.casefold(), "unsupported action: plugins.paramcount",
         "method not found", "not implemented",
     }
 
 
 def page_total(client, loc, page):
     """Use a page's declared size, or the legacy count RPC. Never infer it from a prefix."""
+    inline = page.get("count")
+    if "count" in page and (type(inline) is not int or inline < 0):
+        raise ValueError("Invalid inline plugin parameter count")
     if "total" in page:
         total = page["total"]
     else:
         # Some adapters only supply an inline count. Cross-check both
         # declarations when available, even on a single-control readback.
         try:
-            count = client.call("plugins.paramCount", **loc)
+            count = client.call(_COUNT_ACTION, **loc)
         except NotImplementedError:
-            if "count" not in page:
+            if inline is None:
                 raise
-            count = {}
+            return inline
+        except ValueError as exc:
+            # A direct adapter may dispatch through the bridge's _execute.
+            if inline is None or str(exc) != _UNKNOWN_COUNT:
+                raise
+            return inline
+        except RPCError as exc:
+            # Protocol 2 wraps that same dispatcher error with its type.
+            # A transport refusal (CommandNotRun) is never a capability signal.
+            if (inline is None or type(exc) is not RPCError or exc.action != _COUNT_ACTION
+                    or exc.message != _COUNT_DISPATCH_ERROR):
+                raise
+            return inline
         if not isinstance(count, dict):
             raise ValueError(f"Could not read plugin parameter count: {count}")
         if count.get("ok") is False or count.get("error"):
             if "count" not in page or "count" in count or not _count_unsupported(count):
                 raise ValueError(f"Could not read plugin parameter count: {count}")
-        total = count.get("count", page.get("count"))
-    if "count" in page and (type(page["count"]) is not int or page["count"] != total):
+        total = count.get("count", inline)
+    if inline is not None and inline != total:
         raise ValueError("Conflicting plugin parameter counts")
     if type(total) is not int or total < 0:
         raise ValueError("Missing or invalid plugin parameter count")
