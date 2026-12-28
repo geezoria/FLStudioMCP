@@ -360,6 +360,74 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
         assert sound_design.load_patch_snapshot("AfterManual")["params"] == baseline["params"]
 
 
+async def check_delivery_and_variations(pid, synth, bridge, call, baseline):
+    """Distinguish a blocked command from a hidden FL acknowledgement before manual cleanup."""
+    from fl_studio_mcp import sound_design, variations
+    from fl_studio_mcp.protocol import RPCError
+
+    publish, receive = bridge._write_command, bridge._wait_for_response
+    features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+    for fault in ("denied", "lost-reply", "unreadable", "persistent"):
+        proposed, sent, injected = [], [], []
+
+        def write(body, deadline):
+            scratch(pid)
+            command = json.loads(body)
+            edits = [item["params"] for item in command.get("batch", []) if item["action"] == "plugins.setParam"]
+            if edits:
+                proposed.append(command["id"])
+                if fault == "denied" and len(proposed) == 1:
+                    raise PermissionError("simulated command rejection")
+            publish(body, deadline)
+            if edits:
+                sent.append({p["param"]: p["value"] for p in edits})
+
+        def read(action, request_id, *args, **kwargs):
+            response = receive(action, request_id, *args, **kwargs)
+            if fault == "lost-reply" and proposed == [request_id]:
+                assert sent and all(r["ok"] for r in response["results"])
+                raise RPCError(action, "simulated lost setter reply")
+            if sent and (fault == "persistent" or (fault == "unreadable" and len(sent) == 1)):
+                for row in response.get("results", []):
+                    params = (row.get("result") or {}).get("params")
+                    if params:
+                        other = next(p for p in params if p["idx"] not in sent[0])
+                        injected.append(other["idx"])
+                        other["value"] = -1
+            return response
+
+        try:
+            with replace.object(bridge, "_write_command", write), replace.object(bridge, "_wait_for_response", read):
+                if fault in ("denied", "lost-reply"):
+                    with replace.object(sound_design, "audition_channel_sound", return_value=features):
+                        result = await call("plugin_design_to_target", channel=synth, intent="bright_lead",
+                                            max_iterations=1, dry_run=False, failure=True)
+                    assert "simulated" in result["apply_error"]
+                    assert result["rolled_back_to_best"] == (fault == "lost-reply")
+                else:
+                    try:
+                        variations.generate_plugin_variations(call_bridge=bridge, index=synth, count=2,
+                                                              store=variations.TakesStore())
+                    except ValueError as exc:
+                        assert "Invalid value" in str(exc) and "_base" in str(exc)
+                        assert ("Could not restore baseline" in str(exc)) == (fault == "persistent")
+                        assert len(injected) == (3 if fault == "persistent" else 2)
+                    else:
+                        raise AssertionError("Invalid snapshot accepted")
+            if fault == "denied":
+                assert len(proposed) == 1 and not sent
+            else:
+                assert len(sent) == 2 and sent[0].keys() == sent[1].keys()
+                assert all(v == baseline["params"][str(i)] for i, v in sent[1].items())
+            await call("plugin_patch_morph", action="snapshot", name="AfterDelivery", index=synth)
+            assert sound_design.load_patch_snapshot("AfterDelivery")["params"] == baseline["params"]
+            print("PASS before cleanup", fault, "published setters", [len(s) for s in sent],
+                  "matching parameters", len(baseline["params"]), flush=True)
+        finally:
+            await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
+
+
 async def check_locked_capture(pid, synth, client, call):
     from fl_studio_mcp import live_audio, sound_design
 
@@ -825,6 +893,7 @@ async def check(pid, synth=None, mix=False):
             await check_design_change(pid, synth, client, bridge, baseline)
             await check_design_layout(pid, synth, client, bridge, baseline)
             await check_design_rollback(pid, synth, bridge, call, baseline)
+            await check_delivery_and_variations(pid, synth, bridge, call, baseline)
             await check_locked_capture(pid, synth, client, call)
             await check_shape_recovery(pid, synth, client, bridge, call, baseline)
             # Fail the second save after real writes. Ask FL to reject rollback

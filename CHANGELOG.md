@@ -7,7 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
-- Automatic sound design keeps the actual settings heard in FL, including stepped controls. Recovery checks the full patch for linked changes and identifies the backup if verification fails. Sound design and variations reset only controls in dispatched batches. A failed preflight can no longer trigger the first write.
+- Automatic sound design keeps the actual settings heard in FL, including stepped controls. Sound design and variations skip recovery writes for unpublished or confirmed cancelled commands. A temporarily unreadable, untouched control no longer prevents a reset. Recovery checks the full patch for linked changes and identifies the backup if verification fails.
 - Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
 
 - Full mix convergence checks the entire Master limiter layout before adjusting the ceiling, including unrelated labels beyond the semantic search window. It requires an exact match when restoring that ceiling and reports failed recovery.

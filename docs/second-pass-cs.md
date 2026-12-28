@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 459 kontrol prošlo na výchozí verzi 61, po úpravách všech 459.
+Z celkem 512 kontrol prošlo na výchozí verzi 70, po úpravách všech 512.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -125,6 +125,8 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Přesný návrat stropu limiteru na Masteru | 3/12 | 12/12 | 9 | `Test-Session --ceiling` |
 | Odlišení zamítnutého návrhu od odeslaného zápisu | 2/23 | 23/23 | 21 | `Test-Session --dispatch` |
 | Shoda všech parametrů limiteru se zálohou před zápisem | 4/16 | 16/16 | 12 | `Test-Session --master-layout` |
+| Odmítnutí před předáním příkazu, potvrzené zrušení a ztracené odpovědi | 4/32 | 32/32 | 28 | `Test-Session --publication` |
+| Obnova po přerušené variaci a přesná kontrola celého původního zvuku | 5/21 | 21/21 | 16 | `Test-Session --variation-reset` |
 
 Přísná kontrola vyžaduje přesný zápis i výslednou hodnotu. Na původním
 `main` se ovladač někdy vrátil správně díky zaokrouhlení nahoru. Meziverze
@@ -142,12 +144,22 @@ Ostatní kontroly mixu mají původní toleranci. Jde o simulace chování plugi
 
 V meziverzi `6433d8e` mohl po chybě vstupní kontroly první zápis provést
 sám návrat k výchozímu zvuku. Takto dokázal přepsat i ruční úpravu.
-Server nově eviduje čísla ovladačů až při odeslání dávky. Při ztrátě
-potvrzení se pokusí obnovit celou odeslanou dávku. Na skutečném 3x Osc
+První oprava evidovala ovladače při vstupu do funkce odesílající dávku.
+Při ztrátě potvrzení se server pokusí obnovit celou odeslanou dávku. Na skutečném 3x Osc
 po simulované chybě před zápisem neodeslal žádnou dávku. Po výpadku čtení
 vedlejšího ovladače až po zápisu vrátil 12 změn a ověřil všech 114 hodnot.
 Když se čtení neobnoví, server úspěch nepotvrdí. Příkaz pro oba případy je
 `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --synth 4`.
+
+Revize `b3cc64a` ještě nerozeznala chybu při samotném předání příkazu.
+Po neúspěšném zápisu souboru s příkazem mohl návrat přepsat ruční změnu
+z 0,33 na 0,25. Nově server vynechá příkaz, který neodeslal nebo u nějž
+má potvrzené zrušení. Při simulaci odmítnutí na 3x Osc neodeslal žádnou
+změnu. Při skrytí odpovědi po skutečném zápisu vrátil 12 ovladačů.
+U variace vrátil osm ovladačů i při nečitelném sousedním parametru.
+Po obnově navíc načte celý plugin. Při trvající chybě čtení úspěch
+nepotvrdil. Nezávislé načtení po skončení simulace ukázalo ve všech
+čtyřech případech přesnou shodu 114 hodnot. Příkaz je stejný jako výše.
 
 Přejmenování sousedního parametru limiteru na Masteru původně umožnilo
 30 zápisů při hledání správného stropu. Po opravě nenastal ani jeden.
@@ -192,8 +204,10 @@ přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
   prodloužilo ze 767 na 832 ms s překryvem mezikvartilových rozpětí.
   Na `6433d8e` další nezávislé měření potvrdilo zrychlení úpravy FLP
   (731 → 197 ms) a druhého scénáře Jam (4 692 → 3 385 ms). Skica opět
-  vyhrála 13/13, ale se 14,83 % zůstala pod hranicí. Celkový čas 18 volání
-  agenta se průkazně nezměnil.
+  vyhrála 13/13, ale se 14,83 % zůstala pod hranicí. Na `b3cc64a` další
+  nezávislé měření opět překročilo hranici u skici (2 683 → 2 140 ms),
+  Jam (4 299 → 3 098 ms) a FLP (718 → 189 ms). Celkový čas 18 volání
+  agenta se průkazně nezměnil (2 225 → 2 174 ms, 7/13).
   Samostatná analýza hlasitosti i studený
   start včetně prvního hledání nesplnily limit. Změna vah vyhledávání
   pomohla FPC a zhoršila návrat změn. Sloučení čtení pro porovnání FLP
@@ -207,7 +221,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 4 854 případů. Všech pět testů
+testů najdou oba spouštěče stejných 4 907 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 

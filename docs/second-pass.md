@@ -123,6 +123,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --ceiling
 .venv/Scripts/python.exe scripts/check_session_regressions.py --dispatch
 .venv/Scripts/python.exe scripts/check_session_regressions.py --master-layout
+.venv/Scripts/python.exe scripts/check_session_regressions.py --publication
+.venv/Scripts/python.exe scripts/check_session_regressions.py --variation-reset
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -293,10 +295,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 26 modes pass 61/459 on #44 and 459/459 on the candidate. The default 29 are already part of
+These 28 modes pass 70/512 on #44 and 512/512 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -602,10 +604,10 @@ Use them to verify behavior, not to predict real-world failure rates.
   At 6433d8e a failed preflight could cause the first write during rollback.
   A cutoff reset to 0.25 moved a linked knob from 0.41 to 0.75. In another
   case it overwrote a manual change to 0.33. Both now leave the plugin alone.
-  Design and variations track the actual batches sent. A lost reply still
-  requires recovery of that batch. A failed check before the next batch
-  cannot authorize writing it. This costs a set of indices per operation.
-  For automatic design recovery only, a negative reading on an untouched
+  This first fix tracked batches at the entry to `call_batch`, too early
+  for failures inside the transport. See `--publication` below. A failed
+  check before the next batch cannot authorize writing it. This costs a set
+  of indices per operation. During recovery a negative reading on an untouched
   control can be discarded during the identity check. Its label must match,
   every reset control must be readable, every target must be valid, and
   verification must read the entire patch exactly. A persistent failure
@@ -625,6 +627,36 @@ Use them to verify behavior, not to predict real-world failure rates.
   window. The `--mix` check simulated a changed sibling label in the live
   Fruity Limiter preflight. There were no probes or checkpoint differences.
   These checks cannot make separate callbacks atomic against manual edits.
+* `--publication` passed 4/32 on #44, 8/32 on b3cc64a and 32/32 on c069988.
+  The fixture routes setters through the real file client into an isolated
+  directory and simulates FL responses with the bridge handlers. In one
+  failure, only the compensating write was published. It changed an unrelated
+  linked control from 0.41 to 0.75. In another it overwrote a manual 0.33
+  with 0.25. A lock timeout, missing heartbeat, encoding error, denied
+  replacement or acknowledged cancellation now excludes that request from
+  recovery. An unconfirmed reply can still require resetting every setter.
+  Cases include the single-call adapter and an unavailable display getter.
+  On #44 some of those paths skipped the proposal or continued after the
+  failure, so the counts include coverage and error handling. The normal
+  path adds no exchange. `CommandNotRun` is local to the server. It wraps
+  pre-publication errors as an RPC error, retaining the original cause.
+* `--variation-reset` passed 5/21 on #44, 10/21 on b3cc64a and c069988,
+  then 21/21 on e971c20. A temporarily invalid sibling prevented automatic
+  recovery after a lost reply or failed snapshot. At b3cc64a the cutoff
+  stayed at 0.1064 instead of 0.25. #44 restored the cutoff but also wrote
+  to changed targets in other cases. Automatic recovery now checks addresses
+  and reads the affected controls, even across sparse batches. It makes
+  one extra full scan after a reset to detect missing writes, linked changes,
+  a 2⁻²¹ residual or persistent invalid readings. No second reset follows.
+  The ordinary snapshot and manual restore validation remain strict.
+
+The `--synth 4` live check injected failures on 3x Osc in FL 26.2.3.
+A simulated command-file denial published zero setters. Withholding a real
+acknowledgement after FL executed 12 edits led to 12 resets. Returning −1
+on an untouched knob after a variation triggered eight resets for eight
+edits. Keeping the fault through verification produced an explicit failure.
+An independent snapshot matched all 114 controls before manual cleanup in
+all four runs. These are controlled faults on real controls.
 
 The three `--layout` count checks stop at the first audition. Each cell
 shows exchanges / rows read on a cold map, then the two warm observations.
@@ -1043,6 +1075,46 @@ loudness H 900/884 928/859 912/883 902/912 882/833 883/854 963/945
 plan H     373/346 380/352 365/345 374/335 380/382 375/353 364/362
 ```
 
+The eighteenth reviewer covered all 87 files at b3cc64a. They confirmed
+61/459 → 459/459 on the earlier cases and found both gaps addressed by
+`--publication` and `--variation-reset`. They passed 878 selected offline
+tests and 465 additional audio and meter comparisons. The reviewer
+confirmed the byte counts without a tokenizer. The independent sealed
+evaluation separately reproduced the token counts, byte-identical tool
+catalogs and 300 suggestions in three orders. No ranking improvement.
+On the 34 eligible prompts sharing no target with development, first
+place scored 7/34 and top three 15/34. The four abstention prompts still
+returned suggestions, including a destructive action in case 4.
+
+The following independent repetitions use the same commands as above
+with `--head b3cc64a`. Only `requests` takes `--held` here. Extend the
+first seven pairs for `trace` to 13, preserving the original observations.
+All task digests matched. Catalog readiness alone rose 2.46% (2/7 wins)
+and sketch creation alone saved 13.34% (7/7), both below the gate.
+The trace worker peak was 414.0 → 170.9 MiB. Search on these fixed
+prompts includes no model decision time.
+
+|Task|#44 median [Q1–Q3] ms|b3cc64a median [Q1–Q3] ms|Wins|Gate|
+|---|---:|---:|---:|---|
+|edit|718 [686–753]|189 [171–208]|7/7|Pass|
+|sketch|2,683 [2,550–2,751]|2,140 [2,126–2,224]|7/7|Pass|
+|revisions|4,299 [4,185–4,364]|3,098 [3,077–3,208]|7/7|Pass|
+|catalog|263 [254–300]|180 [155–189]|7/7|Pass|
+|requests H|640 [591–689]|457 [442–513]|7/7|Pass|
+|trace extended|2,225 [2,176–2,407]|2,174 [2,106–2,495]|7/13|Miss|
+
+Rounded observations in pair order, #44 / b3cc64a.
+
+```text
+edit       718/214 766/179 777/202 665/164 642/157 707/189 740/220
+sketch     2683/2028 2463/2116 2336/2140 2730/2248 2799/2199 2772/2310 2636/2136
+revisions  4342/3205 4128/3480 4156/3098 4213/3211 4620/3031 4386/3063 4299/3092
+catalog    260/182 366/197 321/170 263/140 234/180 248/135 279/228
+requests H 640/512 711/515 538/440 666/434 733/457 639/575 543/444
+trace      2854/2572 2176/2052 2225/1912 2207/2106 2206/1965 2016/2132 2029/2174
+extension  2598/2615 2001/2151 2407/2495 2386/2590 2399/2299 2472/2268
+```
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -1129,11 +1201,11 @@ and on 3.12.10 against 1d4a237. CI used 3.13.17. The cause remains unknown.
 The test and deadline are unchanged.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,825 tests and skipped five. All 24 timing tests passed with the
+passed 4,878 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 4,854 distinct, case-sensitive test IDs once each.
+combined produced the same 4,907 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 430 new regression tests were added. The first run with
+cases moved and 483 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -1152,6 +1224,7 @@ With the design rollback tests both collected 4,787 and passed all five at 3f1e6
 With linked controls and exact ceiling checks both collected 4,815
 and passed all five at d9170b1.
 With dispatch and Master layout checks both collected 4,854 and passed all five at fa32c96.
+With publication and variation recovery tests both collected 4,907 and passed all five at e971c20.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell

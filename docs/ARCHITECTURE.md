@@ -433,6 +433,16 @@ before dispatch. On a mismatch, check the original instance and its undo
 history before retrying. Previous batches can already have taken effect.
 Two instances exposing the same name and layout cannot be distinguished
 by these checks. Older snapshots have only the name to check.
+
+Automatic design and variation recovery tracks the controls in each published
+batch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
+could not publish the file or confirmed that FL acknowledged a replacement
+no-op. A missing reply alone leaves execution uncertain. Recovery includes
+those uncertain controls and excludes commands known never to have run.
+It checks every label and requires valid readings for all reset targets.
+Unrelated values can be temporarily unreadable, including between targets
+on the same page. A separate read verifies the entire saved state afterward.
+
 Higher-level mixing engines (`mix_doctor.py`, `mix_balance.py`,
 `mix_converge.py`, `vocal_engine.py`, `ears_pro.py`) build checkpointed
 preview-then-apply workflows for diagnosis, role-based balancing, live stem
