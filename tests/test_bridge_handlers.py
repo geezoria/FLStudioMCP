@@ -1561,6 +1561,67 @@ def test_variation_display_recovery(tmp_path, monkeypatch, fault):
         assert interrupted and values != [.2, .2] and len(writes) == 4
 
 
+@pytest.mark.parametrize("fault", ["exact", "quantized", "display", "both", "lost", "swap", "relabel", "failed"])
+def test_semantic_control_checks_real_value_after_acknowledgement(monkeypatch, fault):
+    from test_fl_windows import Registrar
+
+    from fl_studio_mcp.tools import plugins
+
+    writes, batches = [], []
+
+    def value(*args):
+        return writes[-1] if writes else .2
+
+    def display(*args):
+        if writes and fault in ("display", "both"):
+            raise RuntimeError("no text")
+        return f"{100 * value():g}%"
+
+    def setter(v, *args):
+        if fault == "failed":
+            raise ValueError("setter rejected")
+        writes.append(.75 if fault in ("quantized", "both") else v)
+
+    class Host:
+        def call(self, action, **params):
+            return {"ok": True} if action == "project.saveUndo" else bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            batches.append(actions)
+            if fault == "lost":
+                raise TimeoutError("bridge lost")
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Other" if writes and fault == "swap" else "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "Vol" if writes and fault == "relabel" else "Fil Cutoff")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", value)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", setter)
+    reg = Registrar()
+    plugins.register(reg)
+    result = reg.tools["plugin_shape_sound"](channel=0, controls={"cutoff": .8})
+    row, = result["applied"]
+    if fault == "failed":
+        assert not result["all_verified"] and not writes and not batches
+        assert "setter rejected" in row["error"]
+        return
+    expected = fault in ("exact", "display")
+    assert result["ok"] is result["all_verified"] is expected
+    if fault == "exact":
+        assert row["after"] == .8 and writes == [.8]
+        return
+    assert len(batches) == 1 and len(writes) == 1 and row["acknowledged"]
+    assert row["verified"] is result["changes"][0]["verified"] is expected
+    assert row["after"] == (None if fault in ("lost", "swap", "relabel") else writes[0])
+    if not expected:
+        assert "acknowledged" in result["errors"][0]["error"]
+    if fault in ("display", "both"):
+        assert any("no text" in msg for msg in result["warnings"])
+
+
 def test_normalized_set_keeps_value_on_display_failure(monkeypatch):
     writes = []
     monkeypatch.setattr(bridge, "_log", lambda *_: None)

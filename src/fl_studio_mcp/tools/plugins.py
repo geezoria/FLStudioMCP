@@ -179,6 +179,46 @@ def _audition_channel_with_wav(
     return out
 
 
+def _verify_normalized_changes(client, loc, name, applied, changes, errors, warnings):
+    """A setter echoes its input. Read the actual controls on a later FL callback."""
+    from ..plugin_reads import checked_batch, validate_param
+
+    pending = [(row, change) for row, change in zip(applied, changes, strict=True)
+               if row.get("acknowledged")]
+    for start in range(0, len(pending), 31):
+        group = pending[start:start + 31]
+        actions = [("plugins.name", loc)]
+        actions.extend(("plugins.params", dict(loc, offset=row["index"], limit=1)) for row, _ in group)
+        try:
+            identity, *pages = checked_batch(client, actions)
+            if identity.get("name", "").strip() != name:
+                raise ValueError("Plugin changed before readback")
+        except Exception as exc:
+            # A failed read does not undo an accepted write. Never resend it.
+            pages = [{"error": str(exc) or type(exc).__name__}] * len(group)
+        for (row, change), page in zip(group, pages, strict=True):
+            try:
+                if page.get("error"):
+                    raise ValueError(page["error"])
+                actual, = page["params"]
+                validate_param(actual, row["index"])
+                if actual["name"].strip() != row["name"].strip():
+                    raise ValueError("Parameter label changed before readback")
+                row["after"] = round(actual["value"], 6)
+                row["after_display"] = actual.get("value_string") or ""
+                if actual.get("warning"):
+                    warnings.append(actual["warning"])
+                if not math.isclose(actual["value"], row["target"], abs_tol=1e-6):
+                    raise ValueError(f"Requested {row['target']}, read {row['after']}")
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                message = f"Write acknowledged but not verified. {exc}. Check the plugin before retrying."
+                row.update(verified=False, ok=False, error=message)
+                change.update(verified=False, ok=False, error=message)
+                errors.append({k: row[k] for k in ("control", "index", "name", "error")})
+            else:
+                row["verified"] = change["verified"] = True
+
+
 def _resolve_semantic_target(
     *,
     channel: int | None = None,
@@ -1360,6 +1400,7 @@ def register(tools: ToolRegistrar) -> None:
             applied: list[dict[str, Any]] = []
             result_changes: list[dict[str, Any]] = []
             errors: list[dict[str, Any]] = []
+            warnings = []
             for change in plan["changes"]:
                 change_out = dict(change)
                 rpc_exc: Exception | None = None
@@ -1380,6 +1421,8 @@ def register(tools: ToolRegistrar) -> None:
                             index=eff_index,
                             param=change["index"],
                             value=float(change["target"]),
+                            expected_name=live_name,
+                            expected_label=change["name"].strip(),
                             slot=eff_slot,
                             location=eff_location,
                         )
@@ -1418,8 +1461,10 @@ def register(tools: ToolRegistrar) -> None:
                     continue
 
                 resp_dict = resp if isinstance(resp, dict) else {}
-                rpc_ok = resp_dict.get("ok", True) is not False
-                after_val = resp_dict.get("value", change["target"] if change["mode"] == "normalized" and rpc_ok else None)
+                if resp_dict.get("warning"):
+                    warnings.append(resp_dict["warning"])
+                rpc_ok = bool(resp_dict) and resp_dict.get("ok", True) is not False
+                after_val = resp_dict.get("value")
                 after_display = str(resp_dict.get("value_string", resp_dict.get("display", "")) or "")
                 clamped_val = bool(resp_dict["clamped"]) if "clamped" in resp_dict else bool(change.get("clamped", False))
                 has_verified = "verified" in resp_dict
@@ -1446,6 +1491,8 @@ def register(tools: ToolRegistrar) -> None:
                 }
                 change_out["clamped"] = clamped_val
                 change_out["ok"] = item_ok
+                if change["mode"] == "normalized" and item_ok:
+                    entry.update(acknowledged=True, after=None, after_display="")
                 if verified_val is not None:
                     entry["verified"] = verified_val
                     change_out["verified"] = verified_val
@@ -1467,12 +1514,15 @@ def register(tools: ToolRegistrar) -> None:
                 applied.append(entry)
                 result_changes.append(change_out)
 
+            loc = dict(location=eff_location, index=eff_index, slot=eff_slot)
+            _verify_normalized_changes(client, loc, live_name, applied, result_changes, errors, warnings)
             all_verified = all(item.get("verified", item["ok"]) is True for item in applied)
             return {
                 **base_out,
                 "changes": result_changes,
                 "ok": all(item["ok"] for item in applied) and all_verified,
                 "all_verified": all_verified,
+                **({"warnings": list(dict.fromkeys(warnings))} if warnings else {}),
                 "errors": errors,
                 "applied": applied,
             }
