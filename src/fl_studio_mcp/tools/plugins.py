@@ -92,13 +92,17 @@ def _ensure_pcm_wav(path: Path) -> Path:
 def _extract_wav_path(audition_result: Any) -> Path | None:
     if not isinstance(audition_result, dict):
         return None
+    requested = None
     for key in ("path", "audio_path", "wav_path"):
         val = audition_result.get(key)
         if isinstance(val, (str, Path)) and str(val).strip():
             p = Path(val).expanduser()
             if p.is_file():
                 return p
-    return None
+            requested = p
+    # Let the attachment builder report a missing file instead of treating
+    # it as an audition that never requested a recording.
+    return requested
 
 
 def _pick_metric(source: Any, *keys: str) -> float | None:
@@ -1477,8 +1481,11 @@ def register(tools: ToolRegistrar) -> None:
 
         eff_dry_run = True if dry_run is None else bool(dry_run)
         client = get_client()
-        mapped = sound_design.map_plugin_controls(client, index=eff_index, slot=eff_slot, location=eff_location)
+        mapped = sound_design.map_plugin_controls(client, index=eff_index, slot=eff_slot, location=eff_location,
+                                                  for_edit=not eff_dry_run)
         plan = sound_design.plan_shape_sound(mapped, intent=intent, amount=amount, lock_groups=lock_groups)
+        if mapped.get("warnings"):
+            plan["warnings"] = mapped["warnings"]
         if eff_dry_run or not plan["changes"]:
             return {**plan, "dry_run": eff_dry_run}
 
@@ -1553,27 +1560,25 @@ def register(tools: ToolRegistrar) -> None:
         }
         before_wav = _extract_wav_path(before_audio)
         after_wav = _extract_wav_path(after_audio)
+        warnings = [w for source in (mapped, backup, receipt) for w in source.get("warnings", [])]
         media: list[dict[str, Any]] = []
         if before_wav is not None or after_wav is not None:
             from .. import mcp_ux
 
-            if before_wav is not None:
+            for stage, wav in (("before", before_wav), ("after", after_wav)):
+                if wav is None:
+                    continue
                 try:
                     media.append(mcp_ux.make_media_entry(
-                        "audio", before_wav, label=f"{mapped['plugin']} before ({intent})",
+                        "audio", wav, label=f"{mapped['plugin']} {stage} ({intent})",
                     ))
-                except (OSError, ValueError):
-                    log.debug("Could not attach before-audition media for %s", before_wav, exc_info=True)
-            if after_wav is not None:
-                try:
-                    media.append(mcp_ux.make_media_entry(
-                        "audio", after_wav, label=f"{mapped['plugin']} after ({intent})",
-                    ))
-                except (OSError, ValueError):
-                    log.debug("Could not attach after-audition media for %s", after_wav, exc_info=True)
+                except (OSError, ValueError) as exc:
+                    warnings.append(f"Could not attach the {stage} audition. {exc}")
+        if warnings:
+            result["warnings"] = list(dict.fromkeys(warnings))
         if media:
             result["_media"] = media
-        if before_wav is not None and after_wav is not None:
+        if len(media) == 2:
             from .. import session_console
 
             session_console.record_ab_audio(

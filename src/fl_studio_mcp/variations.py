@@ -1993,7 +1993,7 @@ def generate_plugin_variations(
     if location not in ("channel", "mixer"):
         raise ValueError("location must be 'channel' or 'mixer'")
 
-    mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
+    mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location, for_edit=not dry_run)
     plugin = str(mapped["plugin"])
     if not mapped.get("controls"):
         raise ValueError(f"No mappable sound-design controls found on {plugin!r}")
@@ -2156,13 +2156,13 @@ def generate_plugin_variations(
         "takes": batch["takes"],
         "console_takes": console_takes,
         "console": _console_meta(),
-        "warnings": list(dict.fromkeys(warnings)),
         "next_steps": [
             "Keep a take with keep_take(take_id) to restore its snapshot onto the plugin, "
             f"or restore '{base_name}' to go back to where you started."
         ],
     }
     media = _media_for(batch["takes"], warnings)
+    result["warnings"] = list(dict.fromkeys(warnings))
     if media:
         result["_media"] = media
     return result

@@ -786,3 +786,90 @@ def test_interrupted_edit_recovery(tmp_path, monkeypatch, stage):
     else:
         assert client.params[0]["value"] != .2
     assert len(store.list_takes()) == (2 if stage == "registered" else 0)
+
+
+@pytest.mark.parametrize("action", ["shape_sound", "variations"])
+@pytest.mark.parametrize("change", ["format", "missing", "early_missing", "label", "value", "small_change"])
+def test_optional_display_during_planning(tmp_path, monkeypatch, action, change):
+    client, _ = _session_synth(tmp_path, monkeypatch)
+    call = client.call
+
+    def read(method, **params):
+        result = call(method, **params)
+        if method == "plugins.params" and client.param_scans == (1 if change == "early_missing" else 2):
+            row = dict(result["params"][0])
+            if change == "format":
+                row["value_string"] = "20%"
+            elif change.endswith("missing"):
+                row.update(value_string=None, warning="display temporarily unavailable")
+            elif change == "label":
+                row["name"] = "Master Gain"
+            elif change == "small_change":
+                row.update(value=.20001, value_string="20.001%")
+            else:
+                row["value"] = .9
+            result["params"][0] = row
+        return result
+
+    monkeypatch.setattr(client, "call", read)
+    reply = _session_action(action, audition=False)
+    if change in ("label", "value", "small_change"):
+        assert reply.is_error and "changed after planning" in reply.content[0].text
+        assert not client.writes
+        return
+    assert not reply.is_error and reply.structured_content["ok"], reply.content
+    assert len(client.writes) == (2 if action == "shape_sound" else 4)
+    assert client.params[0]["value"] != .2
+    if change.endswith("missing"):
+        assert "display temporarily unavailable" in reply.structured_content["warnings"]
+
+
+def test_missing_shape_media_is_reported(tmp_path, monkeypatch):
+    client, _ = _session_synth(tmp_path, monkeypatch)
+    paths = [tmp_path / "before.wav", tmp_path / "after.wav"]
+
+    def audition(*args, **kwargs):
+        if client.writes:
+            paths[0].unlink()
+            return {"ok": True, "path": str(paths[1])}
+        paths[0].write_bytes(b"scratch")
+        return {"ok": True, "path": str(paths[0])}
+
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+    reply = _session_action("shape_sound", audition=True)
+    assert not reply.is_error and reply.structured_content["ok"]
+    assert len(client.writes) == 2
+    warnings = reply.structured_content["warnings"]
+    assert len(warnings) == 2
+    assert all(any(path.name in msg for msg in warnings) for path in paths)
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_missing_variation_media_is_reported(tmp_path, monkeypatch, missing):
+    from fl_studio_mcp import live_audio
+
+    client, store = _session_synth(tmp_path, monkeypatch)
+    paths = []
+    payload = store.console_takes_payload
+
+    def capture(*args, output_path, **kwargs):
+        paths.append(output_path)
+        output_path.write_bytes(b"scratch")
+        return {"ok": True, "path": str(output_path)}
+
+    def lose_audio():
+        assert len(paths) == len(store.list_takes()) == 2
+        for path in paths[:missing]:
+            path.unlink()
+        return payload()
+
+    monkeypatch.setattr(live_audio, "capture_live", capture)
+    monkeypatch.setattr(plugin_tools, "_ensure_pcm_wav", lambda path: path)
+    monkeypatch.setattr(store, "console_takes_payload", lose_audio)
+    reply = _session_action("variations", audition=True)
+    assert not reply.is_error and reply.structured_content["ok"], reply.content
+    assert len(client.writes) == 4 and len(store.list_takes()) == 2
+    warnings = reply.structured_content["warnings"]
+    assert len(warnings) == missing
+    for take in reply.structured_content["takes"][:missing]:
+        assert any("attach audio" in msg and take["label"] in msg for msg in warnings)

@@ -97,6 +97,7 @@ if __name__ == "__main__":
     group.add_argument("--display", action="store_true", help="Distinguish accepted writes from display failures")
     group.add_argument("--readback", action="store_true", help="Restore after display and variation failures")
     group.add_argument("--progress", action="store_true", help="Check post-edit receipts and recovery snapshots")
+    group.add_argument("--presentation", action="store_true", help="Separate normalized edits from displays and media")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -126,6 +127,11 @@ if __name__ == "__main__":
         cases = ("test_sound_design.py::test_post_edit_recovery_names_backup_and_writes",
                  "test_sound_design.py::test_interrupted_edit_recovery")
         refs = [BASE, "d4c0266", args.head]
+    if args.presentation:
+        cases = ("test_sound_design.py::test_optional_display_during_planning",
+                 "test_sound_design.py::test_missing_shape_media_is_reported",
+                 "test_sound_design.py::test_missing_variation_media_is_reported")
+        refs = [BASE, "d4c0266", "f5db9b6", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

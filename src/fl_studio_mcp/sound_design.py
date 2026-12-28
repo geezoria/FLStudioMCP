@@ -425,7 +425,7 @@ def _layout(rows):
     return hashlib.sha256(json.dumps(labels, ensure_ascii=True).encode()).hexdigest()
 
 
-def _control_map(loc, name, total, rows, cached=None):
+def _control_map(loc, name, total, rows, cached=None, *, for_edit=False):
     mapped = cached if cached is not None else classify_parameters(rows)
     if cached is None and rows:
         key = f"{_ONTOLOGY_VERSION}::{name}::{total}"
@@ -445,12 +445,17 @@ def _control_map(loc, name, total, rows, cached=None):
             "value_string": str(live.get("value_string") or ""),
         }
     warnings = [row["warning"] for row in rows if row.get("warning")]
-    return {
+    result = {
         "ok": True, "plugin": name, **loc, "param_count": total,
         **({"warnings": warnings} if warnings else {}),
         "from_cache": cached is not None, "mapped_count": len(enriched),
         "controls": enriched, "available_intents": sorted(SOUND_INTENTS),
     }
+    if for_edit:
+        # A control's display can change format or fail independently. Keep
+        # full precision until backup, outside the public map and disk cache.
+        result["_values"] = {p["idx"]: values[p["idx"]]["value"] for p in enriched.values()}
+    return result
 
 
 def map_plugin_controls(
@@ -460,6 +465,7 @@ def map_plugin_controls(
     slot: int = -1,
     location: str = "channel",
     refresh: bool = False,
+    for_edit: bool = False,
 ) -> dict[str, Any]:
     """Reuse classification only if all labels, including previously unmapped ones, still match."""
     loc = dict(index=index, slot=slot, location=location)
@@ -475,8 +481,8 @@ def map_plugin_controls(
                 and 0 <= i < total and rows[i]["name"] == info.get("name")
                 for info in mapped.values()
             ):
-                return _control_map(loc, name, total, rows, mapped)
-    return _control_map(loc, name, total, rows)
+                return _control_map(loc, name, total, rows, mapped, for_edit=for_edit)
+    return _control_map(loc, name, total, rows, for_edit=for_edit)
 
 
 def plan_shape_sound(
@@ -669,6 +675,14 @@ def _supplemental_targets(client, loc, indices):
     return found
 
 
+def _plan_state(mapped):
+    controls = {
+        key: (p["idx"], p["name"], p["group"], p["value"])
+        for key, p in mapped["controls"].items()
+    }
+    return mapped["plugin"], mapped["param_count"], controls, mapped.get("_values")
+
+
 def save_patch_snapshot(
     client: Any,
     name: str,
@@ -690,10 +704,9 @@ def save_patch_snapshot(
         plugin_name != expected_patch["plugin"] or _layout(inventory) != expected_patch["layout_sha256"]
     ):
         raise ValueError("The plugin layout changed while applying the variation. Check the baseline snapshot.")
-    mapped = _control_map(loc, plugin_name, total, inventory)
-    if expected_map is not None and any(
-        mapped[key] != expected_map[key] for key in ("plugin", "param_count", "controls")
-    ):
+    mapped = _control_map(loc, plugin_name, total, inventory,
+                          for_edit=expected_map is not None and "_values" in expected_map)
+    if expected_map is not None and _plan_state(mapped) != _plan_state(expected_map):
         raise ValueError("Plugin controls changed after planning. No edits applied. Preview the sound again.")
     supplemental = {}
     if expected_targets is not None:
