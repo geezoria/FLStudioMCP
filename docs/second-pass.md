@@ -96,6 +96,7 @@ Measure-Session trace --pairs 3
 Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py
 .venv/Scripts/python.exe scripts/check_session_regressions.py --followup
+.venv/Scripts/python.exe scripts/check_session_regressions.py --bounds
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -119,6 +120,12 @@ Measure-Session patch --previous 3a85511
 Measure-Session patch --held --previous 3a85511
 Measure-Session patch --previous 64fb7f8
 Measure-Session patch --held --previous 64fb7f8
+Measure-Session map --pairs 13 --previous 8c1fd97
+Measure-Session map --held --pairs 13 --previous 8c1fd97
+Measure-Session patch --previous 8c1fd97
+Measure-Session patch --held --previous 8c1fd97
+Measure-Session checkpoint --previous 8c1fd97
+Measure-Session checkpoint --held --previous 8c1fd97
 $owned = Get-Process FL64
 .venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --synth 4
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
@@ -136,7 +143,8 @@ Profiling runs do not enter the timing results.
 ## What changed in a session
 
 Times below are milliseconds, Q1 / median / Q3, inclusive quartiles. Each
-row won all seven pairs, except the extended Jam comparison which won 13/13.
+row won all seven pairs, except the extended Jam and control map comparisons
+which each won 13/13.
 These sessions overlap. Do not sum the rows or extrapolate to a population
 of clients. The machine was shared
 throughout. The strict gates and reporting of all observations matter more than
@@ -146,10 +154,12 @@ the last decimal place.
 |---|---:|---:|---:|---|
 |Inspect, stage four changes, preview, commit, inspect and undo|824 / 863 / 929|235 / 260 / 301|−69.9%|Preview and rollback preserve original bytes, archive equals installed bytes|
 |Same with the house fixture|1,039 / 1,337 / 1,548|300 / 312 / 365|−76.7%|Second arrangement and project size|
-|Four-insert checkpoint, eight FX|463 / 485 / 488|210 / 226 / 264|−53.4%|10 → 4 bridge exchanges, same ordered data|
-|Two-insert checkpoint|257 / 273 / 327|164 / 174 / 192|−36.4%|6 → 3 exchanges|
-|Save EQ 2 patch|449 / 459 / 509|90 / 97 / 105|−78.75%|8 → 1 exchanges including labels, values and a layout checksum|
-|Save Limiter patch|364 / 380 / 417|67 / 77 / 88|−79.7%|8 → 1 exchanges, different plugin|
+|Four-insert checkpoint, eight FX|385 / 402 / 426|181 / 184 / 210|−54.2%|10 → 4 bridge exchanges, same ordered data|
+|Two-insert checkpoint|238 / 256 / 258|120 / 131 / 148|−48.8%|6 → 3 exchanges|
+|Map EQ 2 controls, first and repeated call together|338 / 370 / 387|108 / 116 / 120|−68.7%|8 → 2 exchanges, 36 parameters|
+|Map 3x Osc controls, first and repeated call together|374 / 399 / 418|143 / 158 / 175|−60.3%|8 → 2 exchanges, 114 parameters|
+|Save EQ 2 patch|307 / 330 / 336|63 / 68 / 77|−79.5%|8 → 1 exchanges including labels, values and a layout checksum|
+|Save Limiter patch|291 / 303 / 330|55 / 61 / 64|−80.0%|8 → 1 exchanges, different plugin|
 |8 bars, dark trap, first WAV and two more auditions|3,257 / 3,338 / 3,579|2,562 / 2,630 / 2,681|−21.2%|Same complete WAVs, reports and levels|
 |8 bars, house, same workflow|3,626 / 3,735 / 3,857|2,390 / 2,421 / 2,526|−35.2%|Same checks at both rates|
 |Optional Jam, five changes, six auditions and project build, jump up|5,097 / 5,402 / 5,574|3,711 / 3,852 / 4,161|−28.7%|13 pairs. Six distinct loop hashes, section reports, final spec and parsed project match. One earlier seven-pair repeat missed, see below|
@@ -166,6 +176,15 @@ work and 3,793 ms with both changes. No additional client calls or hidden
 background processing. The mixer listing plus edit took 358 ms after text compaction
 and 187 ms after removing needless indexing. If a keyword search intervenes, that
 index still has to be built. There is no accepted speed claim for that longer path.
+
+The map tests start after a ping with an empty classification cache. The first
+EQ map took 231 → 57 ms and the second 130 → 56 ms. With 3x Osc those were
+264 → 91 and 135 → 71 ms. The two responses match across all three versions,
+including the cache hit flag and live values. Versus 8c1fd97 the final change
+saves a further exchange, 3 → 2 in total, but the paired session medians
+151 → 116 and 175 → 158 ms miss the 50 ms threshold. The gains in the table
+are for the whole PR. Both plugins fit in one page each. For large plugins,
+reading every label and display value can be slower than #44's sparse lookup.
 
 ### Safety and recovery
 
@@ -196,6 +215,15 @@ index still has to be built. There is no accepted speed claim for that longer pa
   Large layouts exercised indices #44 omitted. A failed assertion there can
   mean missing coverage or an incorrect rejection, not necessarily a wrong write.
   These are targeted regressions. They do not estimate the population error rate.
+* The separate `--bounds` replay passed 1/9 on #44, 0/9 on 8c1fd97 and
+  9/9 on 265b983. Four tests count the real bridge handlers' calls to stubbed
+  FL getters. With one mapped knob, swapping 23 parameters for 16,385 between
+  a count probe and the next callback caused 16,386 reads of each kind in
+  that callback on 8c1fd97. The new path stops after 128. On #44 the warm
+  path could read one value without checking any labels. The other five
+  checks cover rejecting whitespace at capture (a regression since #44) and
+  blocking restore and morph with missing identity, with or without a digest.
+  Blank names in the live test's disposable snapshot were also rejected.
 * In three real wake-only trials per version, resolving the channel after idle
   succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
   of the default insert also improved 0 → 3. Only the channel is the first idle
@@ -278,13 +306,15 @@ producer replies, transport framing and actual FL execution.
   It can cost a wake or a larger list. Ambiguity still fails. Ordered reads
   cover at most four 128-value pages per batch. Plugin identity and totals
   must agree across pages. Checkpoint and patch writes remain sequential.
-  Four-track worker peak changed from 33.7 to 33.8 MiB. Two-track CPU rose
-  by one 15.6 ms tick at the median. No CPU or peak figures here cover FL.
+  Four-track worker peak stayed at 33.9 MiB. Two-track CPU rose by one 15.6 ms
+  tick on the first run and fell on repetition. No CPU or peak figures here cover FL.
   A multi-callback read is not atomic against manual edits. A final manual
   change after the backup can still race a write. No retry of uncertain edits.
 * Only classifications are reused. The on-disk cache is capped at 128 entries
-  on insertion. A warm hit checks the ordered labels and rereads mapped live
-  values. Large or changed layouts fall back to pages. Full snapshots now
+  on insertion. Even a warm hit reads all live labels and values together in
+  pages of 128. The cache test counts one classification over two maps and
+  exactly one read per row per map. Counting only multi-row page calls missed
+  the unbounded search and single-row reads. Full snapshots now
   include unnamed and previously truncated parameters. Above 16,384 controls
   they fail explicitly. New patches store an ordered label digest. Restore
   and morph read up to 128 values per page to check it, even for previews.
@@ -364,6 +394,8 @@ source revisions for replay with `--head` in place of HEAD in the helper.
 |`patch-recheck`, `patch-limiter`, `trace-final`, `requests-finalblind`|70ef2c7 after review fixes|
 |`patch-guarded`, `patch-guarded-limiter`|64fb7f8, with 3a85511 as the middle version|
 |`patch-final-eq`, `patch-final-limiter`|2edf74e, with 64fb7f8 as the middle version|
+|`sketch-fallback-13`|8c1fd97, dry run and production build without stock presets|
+|`eq-map`, `osc-map`, `*-identity`|265b983, with 8c1fd97 as the middle version|
 
 An initial independent review of the entire product diff at 076ba60 **blocked**
 on seven findings. The reviewer also reproduced the saved edit improvement in
@@ -384,6 +416,28 @@ failed backup. Its separate edit run took 722 → 176 ms in seven pairs.
 backup. 2edf74e checks iteration targets, uses saved baseline values for
 rollback and confines cleanup to the requested audition destination.
 
+A third review at 8c1fd97 reproduced the saved edit improvement and the
+35-case replay. It blocked on unbounded warm reads, blank plugin identity
+and failed test collection in the source distribution. The new bounds
+checks above reproduce both plugin issues. A Hatchling source archive
+at 5577268 had one collection error importing measurement helpers. After
+including both modules at 70d1735, the unpacked archive collected all
+4,424 tests and its four measurement tests passed. Wheel contents and
+runtime dependencies are unchanged. To repeat from a checkout at either
+revision (Python 3.12 and uv, no FL required):
+
+```powershell
+$python = (Resolve-Path .venv/Scripts/python.exe).Path
+$dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+uv build --sdist --python $python --out-dir $dir.FullName
+& $python -m tarfile -e (Get-ChildItem $dir.FullName -Filter '*.tar.gz').FullName $dir.FullName
+Push-Location (Get-ChildItem $dir.FullName -Directory).FullName
+try {
+    & $python -m pytest --collect-only
+    & $python -m pytest tests/test_session_measurements.py
+} finally { Pop-Location }
+```
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -398,7 +452,11 @@ rollback and confines cleanup to the requested audition destination.
   against a separate live read after timing on the new version. All versions
   do that read. Other than timestamps and the new checksum, every field must
   match. The first triples with that checksum took 400 → 82 → 79 and
-  382 → 64 → 65 ms. The final reruns took 459 → 95 → 97 and 380 → 75 → 77 ms.
+  382 → 64 → 65 ms. The next reruns took 459 → 95 → 97 and 380 → 75 → 77 ms.
+  The table reports the final runs after identity validation, 330 → 69 → 68
+  and 303 → 62 → 61 ms. The four- and two-track checkpoints first took
+  485 → 226 and 273 → 174 ms. The final triples took 402 → 219 → 184
+  and 256 → 128 → 131 ms. All four output digests match the earlier trials.
   None of the incremental differences passes the timing rule.
 * To profile again set `$env:FLMCP_BENCH_PROFILE='1'` only for
   `Measure-Session edit --pairs 1`, `Measure-Session sketch --pairs 1`,
@@ -428,9 +486,11 @@ FLP. Local Q1 / median / Q3 in milliseconds were 1,352 / 1,447 / 1,602 →
 rule. Worker peak fell from 360.5 to 141 MiB. The archive retains all pairs,
 including the initial seven with a 3% slower session median.
 
-With the dev environment active and FL closed, the pre-marker local split was
-4,399 passed and five skipped, then 20 timing tests passed with the original
-budgets. The first run with scratch FL open had 12 failures. Stale batch
+With the dev environment active and FL closed, the final local split was
+4,404 passed and five skipped, then 24 timing tests passed with the original
+budgets. The earlier split had 4,399 passes, five skips and 20 timing tests.
+Four cases moved and nine new regressions were added. The first run with
+scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
 Those tests can encounter the real unsaved-work guard. No real project was
