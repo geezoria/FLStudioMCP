@@ -410,6 +410,7 @@ def _build_closed_loop_controls(
     location: Literal["channel", "mixer"],
     index: int,
     slot: int,
+    for_edit: bool = False,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """Merge `sound_design.map_plugin_controls` with `plugin_semantics.map_plugin_parameters`."""
     from .. import plugin_semantics, sound_design
@@ -420,12 +421,15 @@ def _build_closed_loop_controls(
     mapped_sd: dict[str, Any] = {}
     try:
         mapped_sd = sound_design.map_plugin_controls(
-            client, index=index, slot=slot, location=location,
+            client, index=index, slot=slot, location=location, for_edit=for_edit,
         )
     except Exception as exc:
         log.debug("sound_design.map_plugin_controls failed; trying plugin_semantics: %s", exc)
 
     plugin_name = str(mapped_sd.get("plugin") or "").strip()
+    # Public maps round at different precisions. During the initial audition
+    # keep the live value from each source until the backup check completes.
+    original_values = mapped_sd.get("_values", {})
     controls: dict[str, dict[str, Any]] = {}
     used_indices: dict[int, str] = {}
     for key, info in (mapped_sd.get("controls") or {}).items():
@@ -439,7 +443,7 @@ def _build_closed_loop_controls(
             "idx": idx,
             "index": idx,
             "name": str(info.get("name") or key),
-            "value": float(info.get("value", 0.5)),
+            "value": float(original_values.get(idx, info.get("value", 0.5))),
             "polarity": int(info.get("polarity", 1)),
         }
         resolved_grp = _resolve_control_group(key, info.get("group"), sem_controls, sd_groups)
@@ -457,6 +461,7 @@ def _build_closed_loop_controls(
         if live_name:
             plugin_name = plugin_name or live_name
         sem = plugin_semantics.map_plugin_parameters(live_name or plugin_name, raw_params)
+        semantic_values = {p["index"]: p["value"] for p in raw_params} if for_edit else {}
         for sem_key, s_info in (sem.get("controls") or {}).items():
             if not isinstance(s_info, dict) or s_info.get("index") is None:
                 continue
@@ -478,7 +483,7 @@ def _build_closed_loop_controls(
                     "idx": s_idx,
                     "index": s_idx,
                     "name": str(s_info.get("name") or sem_key),
-                    "value": float(s_info.get("value", 0.5)),
+                    "value": float(semantic_values.get(s_idx, s_info.get("value", 0.5))),
                     "polarity": int(s_info.get("polarity", 1)),
                 }
                 if resolved_grp is not None:
@@ -2189,7 +2194,7 @@ def register(tools: ToolRegistrar) -> None:
                     offline_reason="bridge_offline",
                 )
             plugin_name, controls = _build_closed_loop_controls(
-                client, location=eff_location, index=eff_index, slot=eff_slot,
+                client, location=eff_location, index=eff_index, slot=eff_slot, for_edit=not dry_run,
             )
         except Exception as exc:
             if can_offline_plan and _is_bridge_offline_error(exc):

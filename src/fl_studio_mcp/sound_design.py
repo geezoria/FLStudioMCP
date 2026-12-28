@@ -715,14 +715,13 @@ def save_patch_snapshot(
         missing = {i for i in by_id if not 0 <= i < total}
         if missing:
             supplemental = _supplemental_targets(client, loc, missing)
-        # Design blends two ontologies. Check actual controls, not the
-        # classifiers' keys or their different rounding conventions.
+        # Design retains the raw live value for both mapping sources until
+        # this check. Rounding here could erase a small manual adjustment.
         if expected_name != plugin_name:
             raise ValueError("Plugin changed during audition. Preview again.")
         for i, spec in by_id.items():
             row = supplemental[i] if i in missing else inventory[i]
-            if (row["name"].strip() != spec["name"].strip()
-                    or spec["value"] not in (round(row["value"], 4), round(row["value"], 6))):
+            if row["name"].strip() != spec["name"].strip() or spec["value"] != row["value"]:
                 raise ValueError("Plugin layout or control values changed during audition. Preview again.")
     if mapped_only:
         params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}

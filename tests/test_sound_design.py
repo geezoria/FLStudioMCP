@@ -480,6 +480,52 @@ def test_design_checks_layout_after_audition_even_on_rollback(tmp_path, monkeypa
     run(exercise)
 
 
+@pytest.mark.parametrize("semantic_only", [False, True])
+@pytest.mark.parametrize("delta", [0., .0001, .00001, .0000001])
+def test_design_detects_small_manual_changes(tmp_path, monkeypatch, semantic_only, delta):
+    client = FakeSynthClient()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    if semantic_only:
+        monkeypatch.setattr(sound_design, "map_plugin_controls", lambda *a, **kw: {
+            "plugin": "Serum", "controls": {}})
+    cutoff = client.params[7]
+    cutoff.update(name="Fil Cutoff" if semantic_only else "Filter 1 Cutoff",
+                  value=.2 if delta else .234567891)
+    auditions, writes = [], []
+    batch = client.call_batch
+
+    def observe(actions):
+        writes.extend(p for a, p in actions if a == "plugins.setParam")
+        return batch(actions)
+
+    def audition(*args, **kwargs):
+        if not auditions:
+            cutoff["value"] += delta
+        auditions.append(True)
+        return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+    monkeypatch.setattr(client, "call_batch", observe)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            return await mcp.call_tool("fl_plugins", {"action": "design_to_target", "args": {
+                "channel": 0, "intent": "bright_lead", "max_iterations": 2, "dry_run": False}})
+
+    result = run(exercise)
+    if delta:
+        assert not writes, len(writes)
+        assert len(auditions) == 1 and cutoff["value"] == .2 + delta
+        assert result.is_error and "changed during audition" in str(result.content)
+        assert not list((tmp_path / "patches").glob("*.json"))
+    else:
+        assert not result.is_error and result.structured_content["ok"], result.content
+        assert writes and result.structured_content["backup_snapshot"]
+
+
 def test_failed_backup_cleans_only_its_own_audition(tmp_path, monkeypatch):
     monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
     client = FakeSynthClient()
