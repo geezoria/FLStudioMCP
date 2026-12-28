@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 420 kontrol prošlo na výchozí verzi 55, po úpravách všech 420.
+Z celkem 459 kontrol prošlo na výchozí verzi 61, po úpravách všech 459.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -123,6 +123,8 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Automatický návrat po poslechu, včetně přerušení a ztraceného zápisu | 0/18 | 18/18 | 18 | `Test-Session --design-rollback` |
 | Návrat propojených ovladačů a kontrola ostatních hodnot | 2/10 | 10/10 | 8 | `Test-Session --coupled` |
 | Přesný návrat stropu limiteru na Masteru | 3/12 | 12/12 | 9 | `Test-Session --ceiling` |
+| Odlišení zamítnutého návrhu od odeslaného zápisu | 2/23 | 23/23 | 21 | `Test-Session --dispatch` |
+| Shoda všech parametrů limiteru se zálohou před zápisem | 4/16 | 16/16 | 12 | `Test-Session --master-layout` |
 
 Přísná kontrola vyžaduje přesný zápis i výslednou hodnotu. Na původním
 `main` se ovladač někdy vrátil správně díky zaokrouhlení nahoru. Meziverze
@@ -137,6 +139,21 @@ rezonanci z 0,5 na 0,75. Server teď obnoví celou skupinu ovladačů, na které
 zapisoval, a porovná všechny hodnoty s nejlepším poslechem. K tomu uchovává
 jednu mapu hodnot navíc. U stropu limiteru odhalí i odchylku 2⁻²¹ po zápisu.
 Ostatní kontroly mixu mají původní toleranci. Jde o simulace chování pluginů.
+
+V meziverzi `6433d8e` mohl po chybě vstupní kontroly první zápis provést
+sám návrat k výchozímu zvuku. Takto dokázal přepsat i ruční úpravu.
+Server nově eviduje čísla ovladačů až při odeslání dávky. Při ztrátě
+potvrzení se pokusí obnovit celou odeslanou dávku. Na skutečném 3x Osc
+po simulované chybě před zápisem neodeslal žádnou dávku. Po výpadku čtení
+vedlejšího ovladače až po zápisu vrátil 12 změn a ověřil všech 114 hodnot.
+Když se čtení neobnoví, server úspěch nepotvrdí. Příkaz pro oba případy je
+`.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --synth 4`.
+
+Přejmenování sousedního parametru limiteru na Masteru původně umožnilo
+30 zápisů při hledání správného stropu. Po opravě nenastal ani jeden.
+U vybraného limiteru musí souhlasit celé rozložení se zálohou. Za hranicí
+512 parametrů to vyžaduje jedno další čtení na každých započatých 128.
+Na Fruity Limiteru kontrola zastavila změnu po simulovaném přejmenování.
 
 Na závěr v jednorázovém projektu s prázdným Masterem a insertem 5 spusťte
 `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix`.
@@ -173,6 +190,10 @@ přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
   (3 123 → 2 802 ms, 10/13). V další nezávislé zkoušce skica vyhrála
   13/13, ale ušetřila jen 12,4 %. Hodnocení mixu se v téže zkoušce
   prodloužilo ze 767 na 832 ms s překryvem mezikvartilových rozpětí.
+  Na `6433d8e` další nezávislé měření potvrdilo zrychlení úpravy FLP
+  (731 → 197 ms) a druhého scénáře Jam (4 692 → 3 385 ms). Skica opět
+  vyhrála 13/13, ale se 14,83 % zůstala pod hranicí. Celkový čas 18 volání
+  agenta se průkazně nezměnil.
   Samostatná analýza hlasitosti i studený
   start včetně prvního hledání nesplnily limit. Změna vah vyhledávání
   pomohla FPC a zhoršila návrat změn. Sloučení čtení pro porovnání FLP
@@ -186,7 +207,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 4 815 případů. Všech pět testů
+testů najdou oba spouštěče stejných 4 854 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 

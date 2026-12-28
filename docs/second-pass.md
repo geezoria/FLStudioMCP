@@ -121,6 +121,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --design-rollback
 .venv/Scripts/python.exe scripts/check_session_regressions.py --coupled
 .venv/Scripts/python.exe scripts/check_session_regressions.py --ceiling
+.venv/Scripts/python.exe scripts/check_session_regressions.py --dispatch
+.venv/Scripts/python.exe scripts/check_session_regressions.py --master-layout
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -291,10 +293,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 24 modes pass 55/420 on #44 and 420/420 on the candidate. The default 29 are already part of
+These 26 modes pass 61/459 on #44 and 459/459 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -596,6 +598,33 @@ Use them to verify behavior, not to predict real-world failure rates.
   the 2⁻²¹ residual into the verification reply produced an explicit failure.
   A separate live read confirmed the original value both times. Neither
   simulation implies that these stock plugins have the modeled fault.
+* `--dispatch` passed 2/23 on #44, 7/23 on 6433d8e and 23/23 on 62ca03e.
+  At 6433d8e a failed preflight could cause the first write during rollback.
+  A cutoff reset to 0.25 moved a linked knob from 0.41 to 0.75. In another
+  case it overwrote a manual change to 0.33. Both now leave the plugin alone.
+  Design and variations track the actual batches sent. A lost reply still
+  requires recovery of that batch. A failed check before the next batch
+  cannot authorize writing it. This costs a set of indices per operation.
+  For automatic design recovery only, a negative reading on an untouched
+  control can be discarded during the identity check. Its label must match,
+  every reset control must be readable, every target must be valid, and
+  verification must read the entire patch exactly. A persistent failure
+  prevents confirmation. Ordinary captures and manual restores still require
+  valid readings. On 3x Osc, injecting −1 before the first write produced
+  zero setter batches. Injecting it on an unrelated control after dispatch
+  and during reset still allowed the 12 edited controls to return and all
+  114 to verify. Repeat with the `--synth 4` live check.
+* `--master-layout` passed 4/16 on #44, 6433d8e and 62ca03e, then 16/16
+  on fa32c96. Renaming Drive to Gain previously allowed 30 setter calls
+  and left a normalized ceiling of 0.3999500274658203 instead of 0.5. Both
+  improving and worsening mix reports are covered. The first repair checked
+  all labels but failed four additional negative-value tests. Convergence
+  now checks the saved layout and requires readable values before probing.
+  It reads one extra page per 128 parameters beyond 512 on the selected
+  limiter for each full lookup. Semantic discovery keeps its 512-entry
+  window. The `--mix` check simulated a changed sibling label in the live
+  Fruity Limiter preflight. There were no probes or checkpoint differences.
+  These checks cannot make separate callbacks atomic against manual edits.
 
 The three `--layout` count checks stop at the first audition. Each cell
 shows exchanges / rows read on a cold map, then the two warm observations.
@@ -964,6 +993,56 @@ These independent timing repeats are separate from the archived series.
 |Catalog|275 [261–288]|152 [142–175]|7/7|Pass|
 |Held critique|767 [753–806]|832 [792–907]|1/7|Miss, overlapping quartiles|
 
+The seventeenth reviewer checked the complete diff at 6433d8e. They
+reproduced the two new failures covered by `--dispatch` and `--master-layout`.
+All 205 earlier cases they ran passed, along with 1,090 selected tests,
+80 independent complete loudness comparisons and 256 DSP comparisons.
+The independent sealed evaluation confirmed all ten choices, the 18-call
+replay, all 300 suggestions in three submission orders and byte-identical
+compact, lean and full catalogs. The evaluator found no change to the four
+inputs or their timestamps. Neither review established improved agent success.
+
+The 16 archived headline rows met the original rule when recalculated.
+These separate repetitions on 6433d8e include both successes and misses.
+Use `.venv/Scripts/python.exe scripts/measure_workflows.py CASE --base $base --head 6433d8e --pairs 7`
+with the setup above. Append `--held` where marked H. The last three
+metrics come from one `analysis --held` run. For sketch keep
+`--json first-seven.json` and rerun with `--pairs 13 --extend first-seven.json`.
+Times in ms exclude tokenization. Search timing here covers the deterministic
+verbatim request set only. The 18-call trace had no accepted speed gain.
+
+|Task|#44 median [Q1–Q3]|6433d8e median [Q1–Q3]|Wins|Gate|
+|---|---:|---:|---:|---|
+|edit|731 [713–755]|197 [191–199]|7/7|Pass|
+|preview H|1,979 [1,920–1,994]|1,431 [1,420–1,476]|7/7|Pass|
+|revisions H|4,692 [4,622–4,795]|3,385 [3,167–3,496]|7/7|Pass|
+|sketch|2,700 [2,622–2,833]|2,296 [2,289–2,366]|7/7|Miss|
+|sketch extended|2,665 [2,524–2,810]|2,270 [2,157–2,296]|13/13|Miss, 14.83%|
+|catalog|246 [237–262]|149 [137–152]|7/7|Pass|
+|catalog H|286 [270–305]|265 [264–288]|5/7|Miss|
+|requests H|728 [710–732]|551 [532–565]|7/7|Pass|
+|trace|2,302 [2,287–2,322]|2,274 [2,222–2,346]|4/7|Miss|
+|critique H|881 [862–914]|846 [840–859]|7/7|Miss|
+|loudness H|902 [891–920]|883 [856–898]|6/7|Miss|
+|plan H|374 [369–377]|352 [346–358]|6/7|Miss|
+
+Rounded observations in pair order, #44 / 6433d8e. Jam uses `revisions`.
+
+```text
+edit       764/193 731/199 708/199 714/181 746/205 786/197 712/189
+preview H  1955/1411 2036/1429 1987/1493 1847/1431 1885/1488 1979/1394 2002/1465
+Jam H      5007/3596 4562/3385 4139/3006 4692/3035 4772/3716 4818/3298 4682/3395
+sketch     2810/2290 2946/2288 2700/2296 2524/2157 2554/2372 2855/2392 2689/2360
+extension  2454/2064 2394/2026 2665/2012 2817/2223 2642/2170 2367/2270
+catalog    278/167 270/152 240/149 234/134 246/136 234/153 255/138
+catalog H  286/286 240/302 312/264 271/289 368/260 269/265 299/265
+requests H 734/592 704/561 728/527 682/537 760/523 716/570 729/551
+trace      2984/3326 2317/2354 2327/2241 2283/2337 2281/2204 2291/2079 2302/2274
+critique H 922/838 880/852 881/865 905/846 844/842 830/809 1121/867
+loudness H 900/884 928/859 912/883 902/912 882/833 883/854 963/945
+plan H     373/346 380/352 365/345 374/335 380/382 375/353 364/362
+```
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -1050,11 +1129,11 @@ and on 3.12.10 against 1d4a237. CI used 3.13.17. The cause remains unknown.
 The test and deadline are unchanged.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,786 tests and skipped five. All 24 timing tests passed with the
+passed 4,825 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 4,815 distinct, case-sensitive test IDs once each.
+combined produced the same 4,854 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 391 new regression tests were added. The first run with
+cases moved and 430 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -1072,6 +1151,7 @@ the same 4,769 IDs and passed all five measurement tests at 728ff40.
 With the design rollback tests both collected 4,787 and passed all five at 3f1e690.
 With linked controls and exact ceiling checks both collected 4,815
 and passed all five at d9170b1.
+With dispatch and Master layout checks both collected 4,854 and passed all five at fa32c96.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell
