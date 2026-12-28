@@ -129,6 +129,7 @@ if __name__ == "__main__":
     group.add_argument("--iterations", action="store_true", help="Confirm FX slots in iterative EQ fits")
     group.add_argument("--adapter-contracts", action="store_true", help="Check inline counts, displays and FX names")
     group.add_argument("--count-rpc", action="store_true", help="Check declined count methods through protocol 2")
+    group.add_argument("--mix-scope", action="store_true", help="Preserve manual changes across full mix recovery")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -265,6 +266,10 @@ if __name__ == "__main__":
         cases = ("test_inventory_adapters.py::test_missing_count_method",
                  "test_inventory_adapters.py::test_count_rpc_failure")
         refs = [BASE, "ea8c09a", args.head]
+    if args.mix_scope:
+        cases = ("test_mix_plugin_recovery.py::test_full_mix_preflight",
+                 "test_mix_plugin_recovery.py::test_full_mix_scope")
+        refs = [BASE, "205b68f", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

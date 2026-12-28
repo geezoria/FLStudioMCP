@@ -587,6 +587,162 @@ def test_master_layout(monkeypatch, rack, peak, case):
         assert rack.values[0] == .5 and not result["ok"] and result["error"]
 
 
+@pytest.mark.parametrize("initial_db", [-20., 0.])
+@pytest.mark.parametrize("fault", [
+    "throw", "negative", "persistent", "bypass", "manual-ceiling", "lost", "cancelled",
+    "guard", "getter", "readback", "stale-name",
+])
+def test_full_mix_preflight(monkeypatch, rack, initial_db, fault):
+    """Run the planner. A rejected ceiling probe must never undo a producer's edit."""
+    from fl_studio_mcp import protocol
+
+    rack.track = 0
+    rack.labels = ["Limiter ceiling", "Drive"]
+    rack.values = [.85, .41]
+    send = rack.call
+    gain = initial_db
+    bypass = False
+    setters = []
+    reads = 0
+    triggered = []
+
+    def call(action, **p):
+        nonlocal reads, gain, bypass
+        if action.startswith(("mixer.set", "plugins.set")):
+            setters.append((action, p.get("param")))
+        if action == "mixer.setVolumeDb":
+            gain = p["db"]
+        if action == "mixer.setVolume":
+            gain = round(p["volume"] * 25 - 20, 2)
+        if action == "mixer.setSlot":
+            bypass = not p["enabled"]
+        if action == "mixer.trackInfo" and fault == "readback" and gain != initial_db:
+            triggered.append(True)
+            rack.values[1] = .33
+            raise getattr(protocol, "CommandNotRun", protocol.RPCError)(action, "read cancelled")
+        if action == "plugins.params":
+            reads += 1
+            if reads == 4 and fault not in ("lost", "cancelled", "guard", "getter", "readback"):
+                triggered.append(True)
+                rack.values[1] = .33
+                if fault == "bypass":
+                    bypass = True
+                if fault == "manual-ceiling":
+                    rack.values[0] = .73
+                if fault == "stale-name":
+                    rack.labels[1] = "Changed Drive"
+                if fault == "throw":
+                    raise OSError("transient read")
+        if action == "plugins.setParamValue" and fault in ("lost", "cancelled", "guard", "getter"):
+            triggered.append(True)
+            rack.values[:] = [.73, .33]
+            if fault == "cancelled":
+                raise getattr(protocol, "CommandNotRun", protocol.RPCError)(action, "cancelled")
+            if fault == "lost":
+                raise TimeoutError("probe reply lost")
+            with monkeypatch.context() as m:
+                if fault == "guard":
+                    m.setattr(bridge.plugins, "getPluginName", lambda *_: "Other FX")
+                else:
+                    m.setattr(bridge.plugins, "getParamValue", lambda *_: -1)
+                return send(action, **p)
+        result = send(action, **p)
+        if action in ("mixer.trackInfo", "mixer.checkpointTrack") and p["track"] == 0:
+            result.update(volume_db=gain, volume=(gain + 20) / 25)
+            if action == "mixer.checkpointTrack" and p["track"] == 0:
+                result["slots"]["0"]["enabled"] = not bypass
+        if action == "plugins.params" and (reads == 4 and fault in ("negative", "bypass", "manual-ceiling")
+                                            or reads >= 4 and fault == "persistent"):
+            result["params"][1]["value"] = -1
+        return result
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(loudness, "report", lambda *_: {"integrated_lufs": -9., "true_peak_dbtp": .5})
+    result = rack.tools["mixer_converge_mix"](mode="full", max_iterations=1, dry_run=False)
+    if fault == "readback" and initial_db == -20.:
+        # At the floor the plan has no fader edit. The valid ceiling remains reversible.
+        assert not triggered and rack.values == [.85, .41] and result["rolled_back_to_best"]
+        return
+    assert triggered and not result["ok"] and result.get("error"), result
+    assert rack.values == ([.73, .33] if fault in ("manual-ceiling", "cancelled", "guard", "getter")
+                           else [.85, .33]), (setters, result)
+    assert bypass == (fault == "bypass") and not rack.enabled
+    assert gain == initial_db
+    assert [a for a, _ in setters if a.startswith("mixer.")] == (
+        [] if initial_db == -20. else ["mixer.setVolumeDb", "mixer.setVolume"])
+    assert [(i, v) for _, i, v in rack.writes] == ([(0, .85)] if fault == "lost" else [])
+    assert not result["rolled_back_to_best"] and result.get("rollback_error"), result
+
+
+@pytest.mark.parametrize("field", ["pan", "stereo_separation", "eq", "volume"])
+@pytest.mark.parametrize("failure", ["cancelled", "lost", "failed", "after-best", "after-reset"])
+def test_full_mix_scope(monkeypatch, rack, field, failure):
+    """Scope belongs to a checkpoint. Include uncertain writes, exclude later rejected ones."""
+    from fl_studio_mcp import protocol
+
+    rack.track = 0
+    controls = {"pan": .1, "stereo_separation": .1, "volume": .8}
+    bands = {str(b): dict(gain=.5, frequency=.4, bandwidth=.3) for b in range(3)}
+    fields = {
+        "pan": (dict(kind="pan", track=1, after=.3), "mixer.setPan", "pan"),
+        "stereo_separation": (dict(kind="stereo_separation", track=1, after=.3), "mixer.setStereoSep", "separation"),
+        "eq": (dict(kind="eq_band", track=1, band=2, freq_hz=4000, after_db=1.), "mixer.setEQBand", "gain"),
+        "volume": (dict(kind="gain_db", track=1, after_db=-2.), "mixer.setVolumeDb", "db"),
+    }
+    act, setter, arg = fields[field]
+    old = .5 if field == "eq" else controls[field]
+    send = rack.call
+    attempts = []
+    initial = []
+
+    def call(action, **p):
+        if action == "mixer.checkpointTrack" and p["track"] == 1:
+            return dict(send(action, **p), **controls, eq=bands)
+        if action == "mixer.setVolume":
+            attempts.append(action)
+            controls["volume"] = p["volume"]
+        if action == setter:
+            attempts.append(action)
+            cancel = failure == "cancelled" or failure.startswith("after-") and len(attempts) > 1
+            if field == "eq":
+                assert p["band"] == 2, "wrong EQ band"
+                bands["2"]["gain"] = .9 if cancel else (.6 if p.get("gain_db") else p[arg])
+            else:
+                controls[field] = .9 if cancel else (.6 if field == "volume" else p[arg])
+            if cancel:
+                raise getattr(protocol, "CommandNotRun", protocol.RPCError)(action, "unpublished")
+            if len(attempts) == 1 and failure == "lost":
+                raise TimeoutError("unknown setter outcome")
+        return send(action, **p)
+
+    def drive(**cb):
+        initial.append(cb["measure_fn"]()["snapshot"])
+        try:
+            cb["apply_fn"]([act])
+            if failure == "after-best":
+                initial.append(cb["measure_fn"]()["snapshot"])
+            if failure == "after-reset":
+                assert cb["restore_fn"](initial[-1])["ok"]
+            if failure.startswith("after-"):
+                cb["apply_fn"]([act])
+        except (protocol.RPCError, TimeoutError):
+            pass
+        rack.values[0] = .66
+        bands["0"]["gain"] = .7
+        restore = cb["restore_fn"](initial[-1])
+        return dict(ok=False, rollback_error=restore.get("error"))
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(loudness, "report", lambda *_: {"integrated_lufs": -9., "true_peak_dbtp": .5})
+    monkeypatch.setattr(closed_loop_mix, "converge_multitrack_mix", drive)
+    result = rack.tools["mixer_converge_mix"](mode="full", dry_run=False, kick_track=1)
+    assert initial and attempts and result.get("rollback_error"), result
+    expected = old if failure in ("lost", "failed") else .9
+    assert (bands["2"]["gain"] if field == "eq" else controls[field]) == expected
+    assert bands["0"]["gain"] == .7 and rack.values == [.66] and not rack.writes
+    assert len(attempts) == {"cancelled": 1, "lost": 2, "failed": 2, "after-best": 2, "after-reset": 3}[failure]
+
+
 @pytest.mark.parametrize("key", ["idx", "index", "separate"])
 @pytest.mark.parametrize("case", ["512", "513", "641", "relabel", "duplicate", "missing", "value", "alias"])
 def test_limiter_page_addresses(monkeypatch, rack, key, case):
