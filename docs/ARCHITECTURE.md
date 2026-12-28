@@ -426,6 +426,11 @@ The existing `plugins.setParam` and `mixer.setSlot` actions accept optional
 expected plugin names. Parameter writes can also check the control count and
 label inside the FL callback. The protocol 2 envelope is unchanged. Refresh
 the installed bridge to enable these checks and strict checkpoint reads.
+Master fits request the same strict rack scan with `mixer.fxSlots`.
+When a single-step fit reads live settings, the two selected slots must
+match on the existing second scan before any checkpoint or auto-load.
+Older bridges ignore the strict option. Repeated identical omissions
+can defeat the two-scan check on those versions.
 
 Patch restores check the full layout once for new snapshots. For writes
 beyond the first 32 controls the server reads the next target addresses again
@@ -439,8 +444,13 @@ position but address setters by a different ID. If the batch inventory is
 empty or contains nonordinal IDs, the server verifies direct pages against
 the reported plugin and any batch layout. These snapshots record the IDs
 in the layout digest and preserve unmapped controls. Later write batches
-recheck the positions of the affected IDs. This adds direct reads only on
-the adapter or empty-inventory path.
+recheck the positions of the affected IDs. Mixer checkpoints use the
+same checks. Recovery passes the IDs to read in `value_indices` for each
+page, using the full backup order to locate them. An adapter translating
+IDs must translate this list as well as setters. Final verification reads
+all values. Semantic edits use the position from the original scan and
+verify the returned ID. Single-call clients can inspect and save via
+direct pages. No failed batch is replayed as individual writes.
 
 Automatic design and variation recovery tracks the controls in each published
 batch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it

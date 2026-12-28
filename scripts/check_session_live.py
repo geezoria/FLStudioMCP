@@ -93,6 +93,25 @@ async def check_fit_and_shape(pid, client, bridge, call):
             await call("plugin_set_param_value", **loc, param=match["idx"], target="6 dB")
             args = dict(audio_path=str(tone), target="house_club", apply=True, master_track=1,
                         max_step_db=2.5, apply_width=width)
+            for missing_slot in (0, 1):
+                reads = []
+
+                def hide_slot(action, **p):
+                    scratch(pid)
+                    assert not action.startswith("plugins.set") and action != "project.saveUndo"
+                    reply = send(action, **p)
+                    if action == "mixer.fxSlots":
+                        assert p["strict"] is True
+                        reads.append(action)
+                        if len(reads) == 1:
+                            reply["slots"][missing_slot].update(valid=False, name=None, plugin_id=-1)
+                    return reply
+
+                with replace.object(bridge, "call", hide_slot):
+                    rejected = await client.call_tool("mixer_fit_eq2_master", args)
+                assert rejected.is_error and "slot changed" in rejected.content[0].text and len(reads) == 2
+                assert ears_pro.read_eq2_limiter_state_live(bridge, 1)["current_bands"][6]["gain_db"] == 6.
+                print("PASS EQ width", width, "hidden slot", missing_slot, "unchanged +6 dB", flush=True)
             for fault in ("missing", "empty", "garbled"):
                 def incomplete_page(actions):
                     assert all(a == "plugins.params" and p["limit"] == 64 for a, p in actions)
@@ -785,7 +804,8 @@ async def check_mix(pid, bridge, call):
 
 async def check_sparse_adapter(pid, synth, bridge, call, baseline):
     """Translate a real 3x Osc to nonordinal IDs on the client side only."""
-    from fl_studio_mcp import sound_design
+    from types import SimpleNamespace
+    from fl_studio_mcp import mix_session, sound_design, variations
 
     send, batch = bridge.call, bridge.call_batch
     ids = {int(i) * 2 + 10: int(i) for i in baseline["params"]}
@@ -798,7 +818,15 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
 
     def read(action, **p):
         scratch(pid)
+        if action in ("plugins.setParam", "plugins.getParam"):
+            p["param"] = ids[p["param"]]
+        if "value_indices" in p:
+            p["value_indices"] = [ids[i] for i in p["value_indices"]]
         reply = send(action, **p)
+        if "value_indices" in p:
+            values = {r["idx"] for r in reply["params"] if "value" in r}
+            assert values == set(p["value_indices"]) and all("name" in r for r in reply["params"])
+            filtered.append(values)
         return translate(reply) if action == "plugins.params" else reply
 
     def exchange(actions):
@@ -808,15 +836,50 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
         for (a, _), reply in zip(actions, replies, strict=True):
             if a == "plugins.params":
                 reply["result"] = translate(reply["result"]) if forward else {"params": [], "total": 0}
+        if interrupt and actions[0][0] == "plugins.setParam":
+            writes.append({p["param"] for _, p in native})
+            if len(writes) == 1:
+                raise TimeoutError("simulated lost adapter reply")
         return replies
 
+    direct = SimpleNamespace(call=read)
+    assert sound_design.map_plugin_controls(direct, index=synth, refresh=True)["controls"]
+    sound_design.save_patch_snapshot(direct, "Direct", index=synth)
+    assert sound_design.load_patch_snapshot("Direct")["params"] == expected
     for forward in (False, True):
+        interrupt = False
+        filtered, writes = [], []
         with replace.object(bridge, "call", read), replace.object(bridge, "call_batch", exchange):
             name = f"Sparse{int(forward)}"
             await call("plugin_patch_morph", action="snapshot", name=name, index=synth)
             assert sound_design.load_patch_snapshot(name)["params"] == expected
             out = await call("plugin_patch_morph", action="restore", name=name, index=synth, dry_run=False)
             assert out["applied_count"] == len(ids)
+            mix_session.save(name, track_indices=[1])
+            try:
+                shape = await call("plugin_shape_sound", track=1, slot=0, controls={"cutoff": .75})
+                assert shape["all_verified"] and shape["applied"][0]["after"] == .75
+                assert len(mix_session.diff(name)["changes"]) == 1
+            finally:
+                assert mix_session.restore(name)["ok"]
+            assert not mix_session.diff(name)["changes"]
+        assert not mix_session.diff("Scratch")["changes"]
+        try:
+            interrupt = True
+            with replace.object(bridge, "call", read), replace.object(bridge, "call_batch", exchange):
+                try:
+                    variations.generate_plugin_variations(call_bridge=bridge, index=synth, count=2,
+                                                          store=variations.TakesStore())
+                except RuntimeError as err:
+                    assert "simulated lost adapter reply" in str(err) and "all saved values verified" in str(err), err
+                else:
+                    raise AssertionError("An interrupted variation was accepted")
+            assert writes[1:] == filtered == [writes[0]]
+            await call("plugin_patch_morph", action="snapshot", name="AfterReset", index=synth)
+            assert sound_design.load_patch_snapshot("AfterReset")["params"] == baseline["params"]
+            print("PASS sparse checkpoint, direct reads and recovery", forward, len(writes[0]), flush=True)
+        finally:
+            await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
         await call("plugin_patch_morph", action="snapshot", name="AfterSparse", index=synth)
         assert sound_design.load_patch_snapshot("AfterSparse")["params"] == baseline["params"]
         print("PASS sparse ID adapter forward", forward, "real controls", len(ids), flush=True)
