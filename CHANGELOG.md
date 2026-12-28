@@ -7,7 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
-- Automatic sound design keeps the actual settings heard in FL, including stepped controls. It verifies a rollback before reporting success and identifies the backup if a plugin ignores the restore.
+- Automatic sound design keeps the actual settings heard in FL, including stepped controls. A rollback resets only the controls it attempted and checks the full patch for linked changes before reporting success. Failed recovery identifies the backup.
 - Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
 
 - Full mix convergence respects the checkpoint's verified limiter settings and reports failed recovery. It leaves replacement effects and changed parameter layouts alone.

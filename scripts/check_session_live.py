@@ -300,8 +300,9 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
     send = bridge.call_batch
     features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
                     sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
-    for ignore in (False, True):
+    for fault in ("none", "lost", "linked"):
         batches, writes = [], []
+        linked = []
 
         def intercept(actions):
             scratch(pid)
@@ -309,25 +310,36 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
             if actions[0][0] == "plugins.setParam":
                 assert all(a == "plugins.setParam" for a, _ in actions)
                 writes.append({p["param"]: p["value"] for _, p in actions})
-                if ignore and len(writes) == 2:
+                if fault == "lost" and len(writes) == 2:
                     return [{"ok": True, "result": {}} for _ in actions]
-            return send(actions)
+            replies = send(actions)
+            if fault == "linked" and len(writes) == 2:
+                for (action, _), reply in zip(actions, replies, strict=True):
+                    if action == "plugins.params":
+                        # Simulate the reset moving an unrequested knob in the final FL read.
+                        other = next(p for p in reply["result"]["params"] if p["idx"] not in writes[0])
+                        assert other["idx"] not in writes[1]
+                        linked.append(other["idx"])
+                        other["value"] = .25 if other["value"] != .25 else .5
+            return replies
 
         try:
             with replace.object(sound_design, "audition_channel_sound", return_value=features), \
                     replace.object(bridge, "call_batch", intercept):
                 result = await call("plugin_design_to_target", channel=synth, intent="bright_lead",
-                                    max_iterations=1, dry_run=False, failure=ignore)
+                                    max_iterations=1, dry_run=False, failure=fault != "none")
             await call("plugin_patch_morph", action="snapshot", name="AfterAuto", index=synth)
             current = sound_design.load_patch_snapshot("AfterAuto")["params"]
             assert len(writes) == 2 and writes[1], writes
             assert all(v == baseline["params"][str(i)] for i, v in writes[1].items())
-            assert result["rolled_back_to_best"] == (not ignore) and result["backup_snapshot"]
-            assert (current == baseline["params"]) == (not ignore)
+            assert result["rolled_back_to_best"] == (fault == "none") and result["backup_snapshot"]
+            assert (current == baseline["params"]) == (fault != "lost")
             assert "plugins.params" in batches[-1], batches
-            if ignore:
+            if fault != "none":
                 assert result["rollback_error"]
-            print("PASS automatic rollback before cleanup, simulated lost restore", ignore,
+            if fault == "linked":
+                assert linked and f"Parameter {linked[0]} " in result["rollback_error"]
+            print("PASS automatic rollback before cleanup, simulated fault", fault,
                   "controls", len(writes[1]), "batches", len(batches), flush=True)
         finally:
             await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)

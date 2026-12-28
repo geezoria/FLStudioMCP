@@ -2325,7 +2325,7 @@ def register(tools: ToolRegistrar) -> None:
             backup_name = snap["name"]
             if snap.get("path"):
                 baseline_patch = sound_design.load_patch_snapshot(backup_name)
-                baseline = {i: float(baseline_patch["params"][str(i)]) for i in baseline}
+                baseline = {int(i): float(value) for i, value in baseline_patch["params"].items()}
                 for spec in controls.values():
                     spec["value"] = baseline[int(spec["idx"])]
             client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
@@ -2373,6 +2373,7 @@ def register(tools: ToolRegistrar) -> None:
                 apply_fn=_apply_fn,
                 audition_fn=_audition_fn,
                 readback_fn=_readback_fn if baseline_patch is not None else None,
+                initial_readback=baseline,
                 max_iterations=max_iterations,
                 lock_groups=eff_lock_groups,
                 dry_run=dry_run,
@@ -2388,7 +2389,7 @@ def register(tools: ToolRegistrar) -> None:
                         detail += f" Baseline restore failed. {reset['error']}"
                     else:
                         if changes and baseline_patch is not None:
-                            closed_loop_sound.verify_restoration(changes, _readback_fn())
+                            closed_loop_sound.verify_restoration(baseline, _readback_fn())
                         rollback_ok = True
                 except Exception as rollback:
                     detail += f" Baseline restore failed. {rollback}"
