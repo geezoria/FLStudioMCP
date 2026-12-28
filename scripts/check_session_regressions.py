@@ -134,6 +134,7 @@ if __name__ == "__main__":
     group.add_argument("--eq-refusal", action="store_true", help="Check real bridge EQ refusals before recovery")
     group.add_argument("--unrelated-fx", action="store_true", help="Recover with a broken unrelated FX getter")
     group.add_argument("--track-refusal", action="store_true", help="Distinguish track refusal from setter failure")
+    group.add_argument("--tx-history", action="store_true", help="Check refused commits with pending version recovery")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -284,6 +285,10 @@ if __name__ == "__main__":
         case = "test_full_mix_unrelated_fx" if args.unrelated_fx else "test_mix_track_refusal"
         cases = ("test_mix_plugin_recovery.py::" + case,)
         refs = [BASE, "dbc124b", args.head]
+    if args.tx_history:
+        cases = ("test_tools_project_v11.py::test_tx_confirmation_preserves_pending_history",
+                 "test_tools_project_v11.py::test_peer_cannot_append_unapproved_edits")
+        refs = [BASE, "4c12c28", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
