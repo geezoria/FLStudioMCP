@@ -50,7 +50,7 @@ def check_builtin_eq(pid):
 
 
 async def check_fit_and_shape(pid, client, bridge, call):
-    """Run actual stock setters and readbacks. Simulate only unavailable displays and a stepped knob."""
+    """Run stock setters and readbacks, injecting faults in otherwise real replies."""
     import numpy as np
     import soundfile as sf
     from fl_studio_mcp import ears_pro, mix_session
@@ -141,6 +141,42 @@ async def check_fit_and_shape(pid, client, bridge, call):
         assert abs(float(final["value_string"].lower().replace("hz", "")) - 880) <= 1
         print("PASS stale real-unit targets refused, restored", initial["value_string"],
               "and verified", final["value_string"], flush=True)
+    finally:
+        restore()
+    shape = dict(track=1, slot=0, controls={"cutoff": .8})
+    change, = (await call("plugin_shape_sound", dry_run=True, **shape))["changes"]
+    control = change["index"]
+
+    def unreadable(action, **p):
+        scratch(pid)
+        assert action not in ("project.saveUndo", "plugins.setParam", "plugins.setParamValue")
+        result = send(action, **p)
+        if action == "plugins.params":
+            result["params"][control].update(value=None, value_string=None, warning="simulated invalid reading")
+        return result
+
+    with replace.object(bridge, "call", unreadable):
+        reply = await client.call_tool("plugin_shape_sound", shape)
+    assert reply.is_error and f"parameter {control}" in reply.content[0].text
+    assert not mix_session.diff("BeforeFit")["changes"]
+
+    def changed_count(actions):
+        scratch(pid)
+        replies = batch(actions)
+        for (method, p), reply in zip(actions, replies, strict=True):
+            if method == "plugins.params" and p["limit"] == 1:
+                reply["result"]["total"] += 1
+        return replies
+
+    try:
+        with replace.object(bridge, "call_batch", changed_count):
+            result = await call("plugin_shape_sound", **shape, failure=True)
+        row, = result["applied"]
+        assert row["acknowledged"] and not row["verified"] and not result["all_verified"]
+        assert "count changed" in row["error"] and row["after"] is None
+        read = await call("plugin_get_param", **loc, param=control)
+        assert read["value"] == round(.8 * 65536) / 65536
+        print("PASS invalid EQ reading refused before undo, changed count not verified", read["value"], flush=True)
     finally:
         restore()
     for stepped in (False, True):
@@ -408,6 +444,25 @@ async def check(pid, synth=None):
         # Inject only the expectation, leaving FL to reject each real setter.
         send = bridge.call_batch
 
+        def capture_sentinel(actions):
+            replies = send(actions)
+            for (method, p), reply in zip(actions, replies, strict=True):
+                if method == "plugins.params" and p["slot"] == 0:
+                    reply["result"]["params"][0].update(value=-1, value_string=None)
+            return replies
+
+        with replace.object(bridge, "call_batch", capture_sentinel):
+            scratch(pid)
+            reply = await client.call_tool(patch_tool, dict(action="snapshot", name="BadLive", **loc))
+            assert reply.is_error and "parameter 0" in reply.content[0].text
+            try:
+                mix_session.save("BadLive", track_indices=[1])
+            except ValueError as exc:
+                assert "parameter 0" in str(exc)
+            else:
+                raise AssertionError("Invalid live value entered a checkpoint")
+        assert not mix_session._path("BadLive").exists() and not (path.parent / "BadLive.json").exists()
+
         def stale(actions):
             return send([(a, dict(p, expected_name="wrong plugin") if a == "plugins.setParam" else p)
                          for a, p in actions])
@@ -420,6 +475,24 @@ async def check(pid, synth=None):
         await call(patch_tool, action="snapshot", name="Rejected", **loc)
         assert sound_design.load_patch_snapshot("Rejected")["params"] == patch["params"]
         print("PASS live rejected writes", rejected["failed_count"], "unsent", rejected["unattempted_count"], flush=True)
+        # A formerly unreadable control can still be invalid in a saved file.
+        # Keep a guard in the harness, too, so no sentinel is sent to FL.
+        other["plugin"] = patch["plugin"]
+        other["params"]["0"] = -1
+        path.write_text(json.dumps(other), encoding="utf-8")
+
+        def reads_only(actions):
+            assert all(a in ("plugins.params", "plugins.name") for a, _ in actions)
+            return send(actions)
+
+        prior = mix_session.capture(track_indices=[1])
+        with replace.object(bridge, "call_batch", reads_only):
+            for operation in (args, dict(action="restore", name="EQ2-copy", **loc)):
+                scratch(pid)
+                reply = await client.call_tool(patch_tool, dict(operation, dry_run=False))
+                assert reply.is_error and "parameter 0" in reply.content[0].text, reply.content
+        assert prior == mix_session.capture(track_indices=[1])
+        print("PASS simulated -1 rejected on capture, restore and morph before writes", flush=True)
         assert (await call(patch_tool, dry_run=False, **restore))["applied_count"] == patch["param_count"]
         # FL has no switch for breaking a stock plugin's display getter. Simulate
         # the missing display only after a real acknowledgement from the setter.
