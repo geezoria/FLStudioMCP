@@ -94,6 +94,7 @@ Measure-Session requests --held --pairs 3
 Measure-Session trace --pairs 3
 Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py
+.venv/Scripts/python.exe scripts/check_session_regressions.py --followup
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -102,8 +103,9 @@ With a single disposable Windows FL project as described above, named
 `PassTwoBench.flp` from the Basic template with channel 0 named 808 Kick and
 track 1 named Insert 1, use the commands below. The last two **write** to
 that project. Leave the Piano Roll request queue empty. The direct script
-checks the title and PID before acting. Supply a generator channel for the
-full live suite. The suite leaves empty pattern slots. Never run on a working song.
+checks the title and PID before acting. Add a stock 3x Osc as channel 4 to the
+Basic template for the synth checks. These trigger test notes and request
+FL-only process capture. The suite leaves empty pattern slots. Never run on a working song.
 
 ```powershell
 Measure-Session idle --pairs 3
@@ -112,8 +114,12 @@ Measure-Session checkpoint --held
 Measure-Session patch
 Measure-Session patch --previous f3090c8
 Measure-Session patch --held
+Measure-Session patch --previous 3a85511
+Measure-Session patch --held --previous 3a85511
+Measure-Session patch --previous 64fb7f8
+Measure-Session patch --held --previous 64fb7f8
 $owned = Get-Process FL64
-.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id
+.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --synth 4
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
 ```
 
@@ -141,8 +147,8 @@ the last decimal place.
 |Same with the house fixture|1,039 / 1,337 / 1,548|300 / 312 / 365|−76.7%|Second arrangement and project size|
 |Four-insert checkpoint, eight FX|463 / 485 / 488|210 / 226 / 264|−53.4%|10 → 4 bridge exchanges, same ordered data|
 |Two-insert checkpoint|257 / 273 / 327|164 / 174 / 192|−36.4%|6 → 3 exchanges|
-|Save EQ 2 patch|408 / 419 / 425|86 / 88 / 95|−79.0%|8 → 1 exchanges including labels and values, after review fixes|
-|Save Limiter patch|315 / 334 / 338|60 / 68 / 72|−79.8%|8 → 1 exchanges, different plugin|
+|Save EQ 2 patch|449 / 459 / 509|90 / 97 / 105|−78.75%|8 → 1 exchanges including labels, values and a layout checksum|
+|Save Limiter patch|364 / 380 / 417|67 / 77 / 88|−79.7%|8 → 1 exchanges, different plugin|
 |8 bars, dark trap, first WAV and two more auditions|3,257 / 3,338 / 3,579|2,562 / 2,630 / 2,681|−21.2%|Same complete WAVs, reports and levels|
 |8 bars, house, same workflow|3,626 / 3,735 / 3,857|2,390 / 2,421 / 2,526|−35.2%|Same checks at both rates|
 |Optional Jam, five changes, six auditions and project build, jump up|5,097 / 5,402 / 5,574|3,711 / 3,852 / 4,161|−28.7%|13 pairs. Six distinct loop hashes, section reports, final spec and parsed project match. One earlier seven-pair repeat missed, see below|
@@ -167,7 +173,7 @@ index still has to be built. There is no accepted speed claim for that longer pa
   One corrected filtered edit was delivered on both versions. Three identical
   rounds with mocked writes. A direct live mute typo also left the insert unchanged.
 * The archived source replay uses the same current assertions on both revisions.
-  It passed 1/25 then 25/25. The one positive control is a successful score
+  It passed 1/29 then 29/29. The one positive control is a successful score
   replacement. Three failed replacements (first insertion, second insertion and
   overflow) preserve the previous native notes. Peer appends at two different
   points require a fresh approval. Three rollback checks pin an approved HEAD
@@ -179,6 +185,15 @@ index still has to be built. There is no accepted speed claim for that longer pa
   Six more checks from review cover a failed assignment on just one installed
   version, a new role on a previously unmapped knob, three large or unnamed
   layouts and a swap of cutoff with master volume between planning and backup.
+  Four post-save layout changes were accepted on 3a85511. Restore, morph
+  (including its second input), variation recall and a mapped-only backup
+  now reject these before undo or writes. A separate legacy fixture restores.
+  The expanded `--followup` replay adds two variation cases, three design
+  cases and an audition cleanup check. Across #44, 3a85511, 64fb7f8 and
+  2edf74e the same 35 assertions passed 2, 25, 30 and 35 times, respectively.
+  The cleanup case passed on #44 and failed on both intermediate revisions.
+  Large layouts exercised indices #44 omitted. A failed assertion there can
+  mean missing coverage or an incorrect rejection, not necessarily a wrong write.
   These are targeted regressions. They do not estimate the population error rate.
 * In three real wake-only trials per version, resolving the channel after idle
   succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
@@ -187,6 +202,14 @@ index still has to be built. There is no accepted speed claim for that longer pa
   reported timeout. No p95 or p99 claim follows from three repetitions.
 * A real scratch session exercised checkpoint, mute, diff, restore, patch,
   control map, a failed score replacement and the corrected single-note edit.
+  A mismatched layout checksum blocked both restore and morph. Restoring
+  the matching EQ 2 patch preserved all 36 values on live readback.
+  A 3x Osc trial shaped a sound, generated two variations and restored all
+  114 parameters. Isolated process capture returned silence. The real design
+  call aborted with zero iterations and a verified unchanged patch. A separate
+  run substituted a fixed feature vector for the unavailable audio feedback.
+  Two iterations and rollback used actual FL controls. This verifies the edit
+  path only. No driver, device or system volume changes were made.
   The check compares a committed FL readback because the host quantizes velocity.
   FL Studio 26.2.3 build 5893, API 46, 186 passed, zero failed, one inapplicable
   balance check without audible role measurements. The two installed scripts
@@ -262,9 +285,17 @@ producer replies, transport framing and actual FL execution.
   on insertion. A warm hit checks the ordered labels and rereads mapped live
   values. Large or changed layouts fall back to pages. Full snapshots now
   include unnamed and previously truncated parameters. Above 16,384 controls
-  they fail explicitly. Callers must retry a stale plan and fix misspellings
+  they fail explicitly. New patches store an ordered label digest. Restore
+  and morph read up to 128 values per page to check it, even for previews.
+  A mapped-only backup now also reads all pages. Legacy files without a digest
+  retain their name check. Changes hidden behind identical names and labels
+  cannot be detected. Callers must retry a stale plan and fix misspellings
   that used to be silently dropped. Controller assignment errors can require
   a manual MIDI selection even when script installation succeeded.
+  In live design, failed snapshot persistence now blocks the edit. Rechecking
+  after audition and before rollback costs additional reads, especially for
+  large plugins. If the target changes, restore the original plugin layout
+  before using the saved backup. The tool will not write a stale rollback.
 * Preview still decodes the complete written file and measures true peak and
   loudness. Full analysis keeps its original fields. Waveform, meter, padding,
   channel count, finite-sample and delay checks are in
@@ -330,6 +361,8 @@ source revisions for replay with `--head` in place of HEAD in the helper.
 |`revisions-house`|5765321, the **roller** fixture despite the file label|
 |`revisions-audit-final`, `sketch-audit-final`|33608c5, final audio code and stronger driver checks|
 |`patch-recheck`, `patch-limiter`, `trace-final`, `requests-finalblind`|70ef2c7 after review fixes|
+|`patch-guarded`, `patch-guarded-limiter`|64fb7f8, with 3a85511 as the middle version|
+|`patch-final-eq`, `patch-final-limiter`|2edf74e, with 64fb7f8 as the middle version|
 
 An initial independent review of the entire product diff at 076ba60 **blocked**
 on seven findings. The reviewer also reproduced the saved edit improvement in
@@ -341,6 +374,15 @@ The driver now pins Git object IDs before extracting code and refuses to extend
 a working tree comparison. Worker temporary directories own the previews and
 are removed on success and failure. See `tests/test_session_measurements.py`.
 
+A second completed independent review at 3a85511 confirmed all seven fixes
+and blocked on four new issues. It reproduced a same-name layout switch on
+restore and morph, a variation plan reused across a baseline change, stale
+design and rollback controls across audition, and a leaked preview on a
+failed backup. Its separate edit run took 722 → 176 ms in seven pairs.
+64fb7f8 added the ordered layout guard and bound variation plans to their
+backup. 2edf74e checks iteration targets, uses saved baseline values for
+rollback and confines cleanup to the requested audition destination.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -349,10 +391,14 @@ are removed on success and failure. See `tests/test_session_measurements.py`.
   The new peak was 415.5 → 294.5 MiB. The time benefit is workload dependent.
   The roller preview passed narrowly on repetition (`preview-frozen`).
 * Repeating the sketch in the isolated temp layout gave 2,945 [2,878–3,086]
-  → 2,321 [2,286–2,407] ms, 7/7 wins. The two patch comparisons in the
-  main table are the post-review repeats. The earlier ones were 362 → 78 and
-  411 → 72 ms. For EQ 2 the earlier and final implementations took 87.87
-  and 87.90 ms in the same triples. The extra safety cost here was negligible.
+  → 2,321 [2,286–2,407] ms, 7/7 wins. Early patch comparisons were 362 → 78
+  and 411 → 72 ms, then 419 → 88 and 334 → 68 ms after review. The table
+  uses the last repetitions with a layout checksum. The checksum is checked
+  against a separate live read after timing on the new version. All versions
+  do that read. Other than timestamps and the new checksum, every field must
+  match. The first triples with that checksum took 400 → 82 → 79 and
+  382 → 64 → 65 ms. The final reruns took 459 → 95 → 97 and 380 → 75 → 77 ms.
+  None of the incremental differences passes the timing rule.
 * To profile again set `$env:FLMCP_BENCH_PROFILE='1'` only for
   `Measure-Session edit --pairs 1`, `Measure-Session sketch --pairs 1`,
   `Measure-Session revisions --pairs 1` or `Measure-Session requests --pairs 1`.
@@ -368,7 +414,7 @@ are removed on success and failure. See `tests/test_session_measurements.py`.
 ### Local checks
 
 With the dev environment active and FL closed, the final local split was
-4,388 passed and five skipped, then 20 timing tests passed with the original
+4,399 passed and five skipped, then 20 timing tests passed with the original
 budgets. The first run with scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
