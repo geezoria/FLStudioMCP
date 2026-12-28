@@ -1556,7 +1556,7 @@ def test_variation_display_recovery(tmp_path, monkeypatch, fault):
         assert interrupted and any(v != .2 for _, v in writes) and values == [.2, .2]
     else:
         detail = "lost label" if fault == "rollback_label" else "rollback refused"
-        with pytest.raises(ValueError, match=f"disk full.*_base.*{detail}"):
+        with pytest.raises(RuntimeError, match=f"disk full.*_base.*{detail}"):
             variations.generate_plugin_variations(**args)
         assert interrupted and values != [.2, .2] and len(writes) == 4
 

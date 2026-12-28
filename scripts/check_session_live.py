@@ -181,6 +181,36 @@ async def check(pid, synth=None):
             saved = await call(patch_tool, action="snapshot", name="Osc", **target)
             assert saved["plugin"].lower() == "3x osc"
             baseline = sound_design.load_patch_snapshot("Osc")
+            # Fail the second save after real writes. Ask FL to reject rollback
+            # by passing a stale expectation, then restore the verified original.
+            snapshot = sound_design.save_patch_snapshot
+            interrupted = False
+
+            def fail_second(client, name, **kwargs):
+                nonlocal interrupted
+                if name.endswith("_v2"):
+                    interrupted = True
+                    raise RuntimeError("simulated storage error")
+                return snapshot(client, name, **kwargs)
+
+            def reject_reset(actions):
+                scratch(pid)
+                return stale(actions) if interrupted else send(actions)
+
+            try:
+                with replace.object(sound_design, "save_patch_snapshot", fail_second), \
+                        replace.object(bridge, "call_batch", reject_reset):
+                    variations.generate_plugin_variations(call_bridge=bridge, index=synth, count=2,
+                                                          store=variations.TakesStore())
+            except RuntimeError as err:
+                assert interrupted and all(s in str(err) for s in ("simulated storage error", "_base", "changed")), err
+            else:
+                raise AssertionError("Double failure was not reported")
+            finally:
+                await call(patch_tool, action="restore", name="Osc", dry_run=False, **target)
+            await call(patch_tool, action="snapshot", name="Osc-recovered", **target)
+            assert sound_design.load_patch_snapshot("Osc-recovered")["params"] == baseline["params"]
+            print("PASS variation error, rejected reset and verified manual recovery", flush=True)
             for operation, kwargs in (
                 ("plugin_shape_sound", dict(index=synth, intent="brighter", audition=True)),
                 ("plugin_variations", dict(index=synth, count=2, audition=True)),

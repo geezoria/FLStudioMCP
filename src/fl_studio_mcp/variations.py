@@ -2121,8 +2121,10 @@ def generate_plugin_variations(
         try:
             _restore_baseline()
         except Exception as rollback:
-            raise ValueError(f"{failure}. Could not restore baseline {base_name!r}. "
-                             f"Check the original plugin and undo history. {rollback}") from failure
+            # Keep validation failures distinct from unconfirmed bridge writes.
+            error = ValueError if isinstance(failure, ValueError) else RuntimeError
+            raise error(f"{failure}. Could not restore baseline {base_name!r}. "
+                        f"Check the original plugin and undo history. {rollback}") from failure
         raise
 
     st = store if store is not None else get_takes_store()

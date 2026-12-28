@@ -118,8 +118,9 @@ if __name__ == "__main__":
     if args.readback:
         cases = ("test_bridge_handlers.py::test_restore_after_display_failure",
                  "test_bridge_handlers.py::test_optional_display_does_not_weaken_required_reads",
-                 "test_bridge_handlers.py::test_variation_display_recovery")
-        refs = [BASE, "ecef5bc", args.head]
+                 "test_bridge_handlers.py::test_variation_display_recovery",
+                 "test_r4_render_kit_var_fixes.py::test_plugin_variations_dry_run_is_pure_and_real_run_tags_baseline_and_restores")
+        refs = [BASE, "ecef5bc", "835c70c", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
