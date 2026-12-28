@@ -508,7 +508,35 @@ async def check_mix(pid, bridge, call):
             return {"ok": False, "rollback_error": outcome["error"], "error": outcome["error"]}
         return {"ok": True, "rolled_back_to_best": True}
 
+    def reject_changed_layout(**callbacks):
+        scratch(pid)
+        injected = []
+
+        def intercept(action, **p):
+            if action.startswith("plugins.set"):
+                probes.append(action)
+                raise AssertionError("Unexpected write to a changed Master slot")
+            result = direct(action, **p)
+            if action == "plugins.params" and p["index"] == 0 and p["slot"] == limiter["slot"]:
+                sibling = next(row for row in result["params"] if row["idx"] != limiter["param"])
+                sibling["name"] += " (changed)"
+                injected.append(sibling["idx"])
+            return result
+
+        with replace.object(bridge, "call", intercept):
+            try:
+                callbacks["apply_fn"]([{"kind": "limiter_ceiling_db", "after_db": -1.}])
+            except ValueError as exc:
+                assert "limiter changed" in str(exc) and injected
+                return {"ok": False, "error": str(exc)}
+        raise AssertionError("Accepted a changed Master layout")
+
     try:
+        probes = []
+        with replace.object(closed_loop_mix, "converge_multitrack_mix", reject_changed_layout):
+            failed = await call("mixer_converge_mix", mode="full", dry_run=False, failure=True)
+        assert not probes and "limiter changed" in failed["error"] and not mix_session.diff("BeforeCeiling")["changes"]
+        print("PASS simulated Master sibling rename, no real-unit probes or changes", flush=True)
         for miss in (False, True):
             restores.clear()
             injected = []

@@ -543,7 +543,9 @@ def test_design_dispatch(monkeypatch, tmp_path, rack, display, case):
 
 
 @pytest.mark.parametrize("peak", [.9, -1.5])
-@pytest.mark.parametrize("case", ["first", "preflight", "renamed-back", "tail", "stable", "stable-tail"])
+@pytest.mark.parametrize("case", [
+    "first", "preflight", "renamed-back", "tail", "invalid", "invalid-tail", "stable", "stable-tail",
+])
 def test_master_layout(monkeypatch, rack, peak, case):
     """A full mix must not probe a slot its own checkpoint would refuse to restore."""
     rack.track = 0
@@ -568,6 +570,8 @@ def test_master_layout(monkeypatch, rack, peak, case):
         measured.append(False)
         if case in ("first", "tail"):
             rack.labels[-1] = "Gain"
+        if case.startswith("invalid"):
+            rack.values[-1] = -1
         if case == "renamed-back":
             rack.labels[-1] = "Drive"
         return {"integrated_lufs": -9., "true_peak_dbtp": .5 if len(measured) == 1 else peak}

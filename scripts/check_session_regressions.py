@@ -207,7 +207,7 @@ if __name__ == "__main__":
         cases = (("test_mix_plugin_recovery.py::test_design_dispatch",
                   "test_sound_design.py::test_variations_only_reset_dispatched_batches")
                  if args.dispatch else ("test_mix_plugin_recovery.py::test_master_layout",))
-        refs = [BASE, "6433d8e", args.head]
+        refs = [BASE, "6433d8e", *(["62ca03e"] if args.master_layout else []), args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

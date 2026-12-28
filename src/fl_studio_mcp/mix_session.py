@@ -122,12 +122,25 @@ def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     return checkpoint
 
 
-def save(name, include_plugin_params=True, notes="", *, channel_indices=(), track_indices=None):
+def _contains_control(data, control):
+    track, slot, param = (control[k] for k in ("index", "slot", "param"))
+    fx = data["tracks"].get(str(track), {}).get("slots", {}).get(str(slot), {})
+    params = fx.get("params", {})
+    layout = control.get("layout")
+    return (data["include_plugin_params"] and fx.get("name") == control["expected_name"]
+            and len(params) == control["expected_count"]
+            and params.get(str(param), {}).get("name") == control["expected_label"]
+            and (layout is None or all(params.get(str(i), {}).get("name") == label for i, label in layout)))
+
+
+def save(name, include_plugin_params=True, notes="", *, channel_indices=(), track_indices=None, expected_control=None):
     path = _path(name)
     if path.exists():
         raise FileExistsError(f"Checkpoint {name!r} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
     data = capture(include_plugin_params, channel_indices, track_indices=track_indices)
+    if expected_control is not None and not _contains_control(data, expected_control):
+        raise ValueError("Plugin layout changed during checkpoint capture")
     total_tracks = data.get("mixer_track_count", len(data["tracks"]))
     for route in data.get("channel_routes", {}).values():
         track = route and route["target_fx_track"]
@@ -322,14 +335,9 @@ def restore(name, dry_run=False, *, exact_control=None):
         _validate_fx_controls(track)
     exact_param = None
     if exact_control is not None:
-        track, slot, param = (exact_control[k] for k in ("index", "slot", "param"))
-        fx = saved["tracks"].get(str(track), {}).get("slots", {}).get(str(slot), {})
-        params = fx.get("params", {})
-        if (not saved["include_plugin_params"] or fx.get("name") != exact_control["expected_name"]
-                or len(params) != exact_control["expected_count"]
-                or params.get(str(param), {}).get("name") != exact_control["expected_label"]):
+        if not _contains_control(saved, exact_control):
             return {"ok": False, "error": "Checkpoint does not contain the expected plugin control"}
-        exact_param = (track, slot, param)
+        exact_param = tuple(exact_control[k] for k in ("index", "slot", "param"))
     channel_indices = saved.get("channel_routes", ())
     scoped = saved.get("scoped_tracks")
 
