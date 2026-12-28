@@ -306,6 +306,119 @@ class TestPageFormats:
             assert "project.saveUndo" not in host.calls and not host.writes
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("mode", ["native", "rpc", "response", "direct"])
+def test_missing_count_method(api, tmp_path, monkeypatch, sparse, batch, mode):
+    """Run the same two operations through the dispatcher and the protocol 2 client."""
+    import json
+    from fl_studio_mcp.bridge_client import BridgeClient
+    from test_bridge_handlers import bridge
+
+    host = Host("forward")
+    host.rows[0]["name"] = "Fil Cutoff"
+    if not sparse:
+        for i, row in enumerate(host.rows):
+            row["idx"] = i
+    attempted = []
+
+    def handle(action, p):
+        reply = host.call(action, **p)
+        if action == "plugins.params":
+            if mode != "native":
+                reply["count"] = reply.pop("total")
+            if sparse:
+                for item in reply["params"]:
+                    item["index"] = item.pop("idx")
+        return reply
+
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.delitem(bridge._HANDLERS, "plugins.paramCount")
+    for action in ("plugins.params", "plugins.name", "plugins.setParam", "project.saveUndo"):
+        monkeypatch.setitem(bridge._HANDLERS, action, lambda p, a=action: handle(a, p))
+    client = BridgeClient(bridge_dir=tmp_path)
+    monkeypatch.setattr(client, "_require_heartbeat", lambda *_: {})
+
+    def respond(action, request_id, deadline, **kw):
+        cmd = json.loads(client.command_file.read_bytes())
+        assert cmd["id"] == request_id
+        if "batch" in cmd:
+            return {"ok": True, "results": [bridge._action_response(item) for item in cmd["batch"]]}
+        return bridge._action_response(cmd)
+
+    monkeypatch.setattr(client, "_wait_for_response", respond)
+
+    def call(action, **p):
+        if action == "plugins.paramCount":
+            attempted.append(action)
+            if mode == "direct":
+                return bridge._execute(action, p)
+            if mode == "response":
+                return bridge._action_response({"action": action, "params": p})
+        return client.call(action, **p)
+
+    adapter = SimpleNamespace(call=call)
+    if batch:
+        adapter.call_batch = client.call_batch
+    monkeypatch.setattr(plugins, "get_client", lambda: adapter)
+    idx = host.rows[0]["idx"]
+    assert api["plugin_semantic_map"](channel=0)["controls"]["cutoff"]["index"] == idx
+    assert api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})["ok"]
+    assert host.writes == [idx] and [r["value"] for r in host.rows] == [.86, .41]
+    if mode == "native":
+        assert not attempted
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("fault", ["timeout", "wrong_action", "wrong_method", "suffix", "absent",
+                                  "invalid", "short", "conflict", "device", "unrelated"])
+def test_count_rpc_failure(api, monkeypatch, after, fault):
+    from fl_studio_mcp.protocol import RPCError
+
+    host = Host("forward")
+    host.rows[0]["name"] = "Fil Cutoff"
+    send = host.call
+
+    def call(action, **p):
+        if after and not host.writes:
+            return send(action, **p)
+        if action == "plugins.paramCount":
+            error = "ValueError: unknown action: plugins.paramCount"
+            if fault == "timeout":
+                raise RPCError(action, "no response within 3s")
+            if fault == "wrong_action":
+                raise RPCError("plugins.params", error)
+            if fault == "wrong_method":
+                raise RPCError(action, "ValueError: unknown action: plugins.params")
+            if fault == "suffix":
+                raise RPCError(action, error + " during plugin load")
+            if fault == "device":
+                raise ValueError("device unavailable")
+            if fault == "unrelated":
+                raise ValueError("unknown action: plugins.params")
+            if fault == "conflict":
+                return {"ok": False, "error": error, "count": 3}
+            raise RPCError(action, error)
+        reply = send(action, **p)
+        if action == "plugins.params":
+            total = reply.pop("total")
+            if fault != "absent":
+                reply["count"] = False if fault == "invalid" else total
+            if fault == "short":
+                reply["params"].pop()
+        return reply
+
+    monkeypatch.setattr(host, "call", call)
+    monkeypatch.setattr(plugins, "get_client", lambda: host)
+    if after:
+        result = api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+        assert host.writes == [10] and not result["ok"] and not result["all_verified"]
+    else:
+        with pytest.raises((ValueError, RPCError)):
+            api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+        assert not host.writes and "project.saveUndo" not in host.calls
+
+
 class TestAdapterContracts:
     @pytest.fixture(params=["dense", "sparse"])
     def adapter(self, request, monkeypatch):
