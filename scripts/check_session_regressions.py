@@ -122,6 +122,8 @@ if __name__ == "__main__":
     group.add_argument("--getters", action="store_true", help="Separate label and value failures during reset")
     group.add_argument("--sparse", action="store_true", help="Preserve nonordinal plug-in addresses and siblings")
     group.add_argument("--eq-read", action="store_true", help="Bound EQ edits after incomplete physical readings")
+    group.add_argument("--adapters", action="store_true", help="Exercise nonordinal and single-call readers across tools")
+    group.add_argument("--fit-slots", action="store_true", help="Do not apply a fit to a slot missing from the plan")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -229,6 +231,12 @@ if __name__ == "__main__":
         cases = (("test_sound_design.py::test_sparse_plugin_backup",) if args.sparse
                  else ("test_ears_pro.py::test_eq2_incomplete_units",))
         refs = [BASE, "2ec9f5b", *(["32f9fa8"] if args.eq_read else []), args.head]
+    if args.adapters:
+        cases = ("test_inventory_adapters.py",)
+        refs = [BASE, "231ee69", args.head]
+    if args.fit_slots:
+        cases = ("test_ears_pro.py::test_eq2_slot_discovery",)
+        refs = [BASE, "231ee69", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

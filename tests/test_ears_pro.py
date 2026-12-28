@@ -1346,6 +1346,78 @@ def test_eq2_incomplete_units(tmp_path, monkeypatch, checkpoints, with_width, ba
         assert not any(a.startswith("plugins.set") or a == "project.saveUndo" for a, _ in chain.calls)
 
 
+@pytest.mark.parametrize("with_width", [False, True])
+@pytest.mark.parametrize("slot", [0, 1])
+@pytest.mark.parametrize("fault", ["name", "valid", "blank", "moved", "legacy", "apply", "ok"])
+def test_eq2_slot_discovery(tmp_path, monkeypatch, checkpoints, with_width, slot, fault):
+    """Losing an occupied slot for one read must not turn a bounded step into a jump."""
+    from test_bridge_handlers import bridge
+    from test_fl_windows import Registrar
+
+    from fl_studio_mcp.tools import mixer
+
+    np, sf = _audio()
+    audio = tmp_path / "tone.wav"
+    sf.write(audio, .2 * np.sin(2 * np.pi * 12500 * np.arange(44100) / 44100), 44100)
+    chain = _LiveEQChain([_EQ, _LIM])
+    names = [chain.PARAMS[plugin] for plugin in chain.slots]
+    key = (0, names[0].index("Band 7 level"))
+    chain.shown.update({key: "+6 dB", (0, key[1]+1): "12 kHz", (1, 0): "-9 dB", (1, 1): "0 dB"})
+    scans = []
+
+    def valid(track, i, *args):
+        if i == slot and fault == "valid" and len(scans) == 1:
+            raise RuntimeError("slot occupancy failed")
+        return True
+
+    def name(track, i, *args):
+        if i == slot and len(scans) == 1 + (fault == "apply"):
+            if fault in ("name", "apply", "legacy"):
+                raise RuntimeError("slot name failed")
+            if fault == "blank":
+                return " "
+        return chain.slots[i]
+
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda *_: 2, raising=False)
+    monkeypatch.setattr(bridge.mixer, "getTrackPluginId", lambda track, i: i + 1)
+    monkeypatch.setattr(bridge.mixer, "getPluginMixLevel", lambda *_: .8, raising=False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda *_: True, raising=False)
+    monkeypatch.setattr(bridge.device, "getLinkedValue", lambda *_: 1.)
+    monkeypatch.setattr(bridge.plugins, "isValid", valid)
+    monkeypatch.setattr(bridge.plugins, "getPluginName", name)
+    send = chain.call
+
+    def call(action, **p):
+        if action == "mixer.fxSlots":
+            scans.append(p)
+            result = bridge._execute(action, {"track": 0} if fault == "legacy" else p)
+            if fault == "moved" and len(scans) == 1:
+                result["slots"][slot]["valid"] = False
+                result["slots"][slot]["name"] = None
+            return result
+        return send(action, **p)
+
+    monkeypatch.setattr(chain, "call", call)
+    monkeypatch.setattr(mixer, "get_client", lambda: chain)
+    reg = Registrar()
+    mixer.register(reg)
+    fit = reg.tools["mixer_fit_eq2_master"]
+    args = dict(audio_path=str(audio), apply=True, target="house_club", apply_width=with_width, max_step_db=2.5)
+    if fault == "ok":
+        assert fit(**args)["ok"]
+        assert float(chain.shown[key].split()[0]) == pytest.approx(3.5)
+        assert float(chain.shown[1, 0].split()[0]) == pytest.approx(-6.5)
+        return
+    try:
+        result = fit(**args)
+    except ValueError as exc:
+        assert "slot" in str(exc).lower()
+    else:
+        assert not result["ok"] and not result["applied"]
+    assert not checkpoints and chain.shown[key] == "+6 dB" and chain.shown[1, 0] == "-9 dB"
+    assert not any(a.startswith("plugins.set") or a == "project.saveUndo" for a, _ in chain.calls)
+
+
 def test_apply_eq2_plan_live_writes_gain_freq_and_calibrated_width_with_clamping():
     chain = _LiveEQChain([_EQ, _LIM])
     plan = {
