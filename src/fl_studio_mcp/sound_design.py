@@ -602,6 +602,17 @@ def patch_progress(backup: str, acknowledged: int) -> str:
     return f"{count}Recovery snapshot {backup!r}. Check the original plugin and undo history before retrying."
 
 
+def _setter_not_run(row: Any) -> bool:
+    """Only trust explicit non-execution from the transport or the FL preflight."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("ok") is False:
+        return row.get("not_run") is True
+    result = row.get("result")
+    return (row.get("ok") is True and isinstance(result, dict)
+            and result.get("ok") is False and result.get("not_run") is True)
+
+
 def apply_param_changes(
     client: Any,
     *,
@@ -637,6 +648,7 @@ def apply_param_changes(
                 "slot": slot,
                 "location": location,
                 **(target.guard(int(c["param"])) if target else {}),
+                **({"report_rejection": True} if dispatched is not None else {}),
             })
             for c in chunk
         ]
@@ -652,10 +664,10 @@ def apply_param_changes(
                                f"{len(changes) - offset - unknown} not attempted. "
                                f"Inspect the original plugin before retrying. {exc}") from exc
         if dispatched is not None:
-            # The single-call adapter can prove non-execution per setter.
+            # A refusal does not erase an earlier edit to the same knob.
             for i, (_, params) in enumerate(batch):
                 row = rows[i] if isinstance(rows, (list, tuple)) and i < len(rows) else None
-                if not (isinstance(row, dict) and row.get("ok") is False and row.get("not_run") is True):
+                if not _setter_not_run(row):
                     dispatched.add(params["param"])
         for idx_c, c in enumerate(chunk):
             res = rows[idx_c] if idx_c < len(rows) else None

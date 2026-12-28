@@ -2370,12 +2370,20 @@ def _check_param_target(p, pid, idx, slot, ug, operation="writing"):
 
 
 def h_plugins_set_param(p):
-    target, error = _plugin_target(p)
-    if error:
-        return error
-    idx, slot, ug = target
-    pid = int(p["param"]); v = float(p["value"])
-    _check_param_target(p, pid, idx, slot, ug)
+    # Only the read-only preflight can certify that a compensating write
+    # would be the first edit. A setter can change FL and then raise.
+    report = p.get("report_rejection") is True
+    try:
+        target, error = _plugin_target(p)
+        if error:
+            return dict(error, not_run=True) if report else error
+        idx, slot, ug = target
+        pid = int(p["param"]); v = float(p["value"])
+        _check_param_target(p, pid, idx, slot, ug)
+    except Exception as exc:
+        if not report:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
     # setParamValue(value, paramIndex, index, slotIndex, pickupMode, useGlobalIndex)
     # — pickupMode comes BEFORE useGlobalIndex; keep pickup off (0).
     plugins.setParamValue(v, pid, idx, slot, 0, ug)
