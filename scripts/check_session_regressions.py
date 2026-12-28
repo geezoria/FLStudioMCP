@@ -214,7 +214,7 @@ if __name__ == "__main__":
         cases = (("test_mix_plugin_recovery.py::test_setter_publication",)
                  if args.publication else ("test_mix_plugin_recovery.py::test_variation_reset",
                                            "test_mix_plugin_recovery.py::test_reset_second_batch"))
-        refs = [BASE, "b3cc64a", args.head]
+        refs = [BASE, "b3cc64a", *(["c069988"] if args.variation_reset else []), args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

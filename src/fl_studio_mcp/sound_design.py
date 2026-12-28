@@ -681,7 +681,7 @@ def apply_param_changes(
 # Patch snapshots, seeded mutations, and smooth A/B morphing
 # ---------------------------------------------------------------------------
 
-def _supplemental_targets(client, loc, indices, layout=None):
+def _supplemental_targets(client, loc, indices, layout=None, *, resetting=None):
     """Some adapters expose sparse semantic IDs only on a direct parameter scan."""
     found = {}
     rows = []
@@ -698,7 +698,7 @@ def _supplemental_targets(client, loc, indices, layout=None):
         for item in items:
             i = item.get("idx")
             if i in indices:
-                validate_param(item, i)
+                validate_param(item, i, need_value=resetting is None or i in resetting)
                 found[i] = item
         offset += len(items)
         if len(items) < 128 or offset >= page.get("total", 16384):
@@ -821,13 +821,15 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
     """Check the target and optionally retain values from this same validated inventory."""
     loc = dict(index=index, slot=slot, location=location)
     expected = [s["layout_sha256"] for s in snapshots if "layout_sha256" in s]
+    if readback is not None:
+        resetting = None  # Verification must never read a partial inventory.
     rows = []
     if expected and hasattr(client, "call_batch"):
         # During automatic recovery an unrelated knob may only become
         # readable again after the reset. Require its address and label,
         # never consume its value. Full verification still reads everything.
         live_name, _, rows = next(inventories(
-            client, [loc], max_total=16384, value_indices=resetting if readback is None else None,
+            client, [loc], max_total=16384, value_indices=resetting,
         ))
         live_name = live_name.strip()
         layout = _layout(rows)
@@ -861,7 +863,7 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
     for snap in snapshots:
         if extra := snap.get("extra_labels"):
             extra_layout = snap.get("extra_layout")
-            live = _supplemental_targets(client, loc, {int(i) for i in extra}, extra_layout)
+            live = _supplemental_targets(client, loc, {int(i) for i in extra}, extra_layout, resetting=resetting)
             if extra_layout:
                 total = extra_layout["count"]
             if any(live[int(i)]["name"] != label for i, label in extra.items()):
@@ -871,7 +873,7 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
     if readback is not None:
         readback.update((p["idx"], p["value"]) for p in rows)
         readback.update((i, p["value"]) for i, p in supplemental.items())
-    return PluginTarget(live_name, total, labels)
+    return PluginTarget(live_name, total, labels, None if resetting is None else frozenset(resetting))
 
 
 def list_patch_snapshots(plugin: str | None = None) -> dict[str, Any]:

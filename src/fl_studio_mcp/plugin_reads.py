@@ -47,6 +47,7 @@ class PluginTarget:
     name: str
     total: int | None
     labels: dict[int, str]
+    resetting: frozenset[int] | None = None
 
     @classmethod
     def from_map(cls, mapped):
@@ -87,7 +88,9 @@ class PluginTarget:
                 if type(page.get("total")) is not int or page["total"] != self.total or len(rows) != b-a+1:
                     raise ValueError("Plugin layout changed or read was incomplete")
                 for i, row in enumerate(rows, a):
-                    validate_param(row, i)
+                    # A span can include untouched gaps. Apply the same
+                    # value requirements as the initial recovery scan.
+                    validate_param(row, i, need_value=self.resetting is None or i in self.resetting)
                     if i in self.labels and row["name"].strip() != self.labels[i]:
                         raise ValueError(f"Plugin layout changed at parameter {i}")
 

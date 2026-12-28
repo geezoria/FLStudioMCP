@@ -2071,7 +2071,9 @@ def generate_plugin_variations(
     def _restore_baseline() -> None:
         if not touched:
             return
-        target = sound_design.check_patch_target(client, baseline, **loc)
+        from .closed_loop_sound import verify_restoration
+
+        target = sound_design.check_patch_target(client, baseline, **loc, resetting=touched)
         reset = [{"param": p, "after": base_values[p]} for p in sorted(touched)]
         applied_reset = sound_design.apply_param_changes(
             client, **loc, changes=reset, target=target,
@@ -2079,6 +2081,11 @@ def generate_plugin_variations(
         receipt = sound_design.write_receipt(applied_reset, len(reset))
         if not receipt["ok"]:
             raise ValueError(receipt["error"])
+        # A linked parameter may move even if every reset was acknowledged.
+        # Verify the full patch, without granting permission to write siblings.
+        observed: dict[int, float] = {}
+        sound_design.check_patch_target(client, baseline, **loc, readback=observed)
+        verify_restoration({int(i): v for i, v in baseline["params"].items()}, observed)
 
     acknowledged = 0
     try:
@@ -2129,7 +2136,8 @@ def generate_plugin_variations(
         except Exception as rollback:
             raise error(f"{failure} {status} Could not restore baseline. {rollback}") from failure
         if touched:
-            raise error(f"{failure} {status} Baseline reset writes were acknowledged.") from failure
+            raise error(f"{failure} {status} Baseline reset writes were acknowledged "
+                        "and all saved values verified.") from failure
         raise
 
     # Registration can have succeeded when the Console response fails. Keep
