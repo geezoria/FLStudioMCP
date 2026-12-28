@@ -383,10 +383,12 @@ class FlpTransactionManager:
                     self._txs[tx_id] = tx = tx_m
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
 
-    def summary(self, tx_id: str) -> dict[str, Any]:
+    def summary(self, tx_id: str, *, validate_for_commit: Callable[[], None] | None = None) -> dict[str, Any]:
         with self._lock:
             self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
+            if validate_for_commit is not None:
+                validate_for_commit()
             counts, op_names = _pkg()._summarize_ops(tx.ops)
             path = tx.path
             out: dict[str, Any] = {
@@ -400,7 +402,15 @@ class FlpTransactionManager:
             if tx.needs_repreview:
                 out["needs_repreview"] = True
         with contextlib.suppress(Exception):
-            out["current_head"] = self.list_versions(path).get("head")
+            if validate_for_commit is None:
+                out["current_head"] = self.list_versions(path).get("head")
+            else:
+                # Show the same projected head, but leave interrupted writes
+                # pending on disk until the user actually approves the commit.
+                root = _pkg().store_dir(path)
+                manifest = self._load_manifest(root, path)
+                _persistence._reconcile_pending(root, manifest, path, preview=True)
+                out["current_head"] = manifest.get("head")
         return out
 
     def abort(self, tx_id: str) -> dict[str, Any]:

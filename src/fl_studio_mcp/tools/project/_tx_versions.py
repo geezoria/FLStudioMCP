@@ -279,9 +279,8 @@ def register(tools: Any) -> None:
         expected_op_ids = None
         if ctx is not None:
             with mgr._lock:
-                summary = mgr.summary(tx_id)
+                summary = mgr.summary(tx_id, validate_for_commit=lambda: pkg._guard_tx_paths(tx_id, mode="write"))
                 expected_op_ids = pkg.flp_transaction._tx_op_ids(mgr._get_tx(tx_id).ops)
-                pkg._guard_tx_paths(tx_id, mode="write")
         else:
             pkg._guard_tx_paths(tx_id, mode="write")
         tx_path: Any = None
@@ -313,6 +312,8 @@ def register(tools: Any) -> None:
                     tx_id=tx_id,
                     hint="The transaction is still open: call `fl_flp(action='tx_commit')` (`project_tx_commit`) again or `fl_flp(action='tx_abort')` (`project_tx_abort`).",
                 )
+            # Permissions may have narrowed while waiting for confirmation.
+            pkg._guard_tx_paths(tx_id, mode="write")
         res = mgr.commit(
             tx_id,
             expected_op_ids=expected_op_ids,

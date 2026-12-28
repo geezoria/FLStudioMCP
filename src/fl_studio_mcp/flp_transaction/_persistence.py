@@ -603,7 +603,7 @@ def _probe_disk_sha(path: Path) -> tuple[str, str | None]:
         return "io_error", None
 
 
-def _reconcile_pending(root: Path, manifest: dict[str, Any], project: Path) -> list[dict[str, Any]]:
+def _reconcile_pending(root: Path, manifest: dict[str, Any], project: Path, *, preview: bool = False) -> list[dict[str, Any]]:
     """Settle interrupted commits and rollbacks from disk; retain pending intent on transient I/O errors."""
     pkg = _pkg()
     settled: list[dict[str, Any]] = []
@@ -628,7 +628,8 @@ def _reconcile_pending(root: Path, manifest: dict[str, Any], project: Path) -> l
         event = {"type": outcome, "version_id": entry.get("id"), "tx_id": entry.get("tx_id"), "ts": pkg._now_iso(), "path": str(out)}
         manifest.setdefault("events", []).append(event)
         settled.append(event)
-        log.warning("Settled a pending commit %s left by an interrupted process: %s", entry.get("id"), outcome)
+        if not preview:
+            log.warning("Settled a pending commit %s left by an interrupted process: %s", entry.get("id"), outcome)
 
     pr = manifest.get("pending_rollback")
     if isinstance(pr, dict):
@@ -643,5 +644,6 @@ def _reconcile_pending(root: Path, manifest: dict[str, Any], project: Path) -> l
                      "archived_current": pr.get("archived_current"), "ts": pkg._now_iso(), "path": str(project)}
             manifest.setdefault("events", []).append(event)
             settled.append(event)
-            log.warning("Settled a pending rollback to %s left by an interrupted process: %s", pr.get("to"), outcome)
+            if not preview:
+                log.warning("Settled a pending rollback to %s left by an interrupted process: %s", pr.get("to"), outcome)
     return settled
