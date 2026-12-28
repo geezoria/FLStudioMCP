@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from . import state_store
+from .protocol import CommandNotRun
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +167,8 @@ class _CallableClient:
         for method, params in calls:
             try:
                 rows.append({"ok": True, "result": self._fn(method, **params)})
+            except CommandNotRun as exc:
+                rows.append({"ok": False, "error": str(exc), "not_run": True})
             except Exception as exc:  # noqa: BLE001 - mirror BridgeClient.call_batch rows
                 rows.append({"ok": False, "error": str(exc)})
         return rows

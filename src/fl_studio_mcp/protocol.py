@@ -31,3 +31,7 @@ class RPCError(RuntimeError):
 
     def __str__(self) -> str:
         return f"{self.action}: {self.message}"
+
+
+class CommandNotRun(RPCError):
+    """Local transport evidence that FL could not have executed this request."""

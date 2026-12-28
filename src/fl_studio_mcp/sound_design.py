@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from . import path_guard, paths
 from .plugin_reads import PluginTarget, inventories, require_normalized, validate_param
+from .protocol import CommandNotRun
 
 # ---------------------------------------------------------------------------
 # Canonical 24-control synth/FX ontology + prioritized matching rules
@@ -639,16 +640,23 @@ def apply_param_changes(
             })
             for c in chunk
         ]
-        # A lost reply can hide a completed write. Preflight and later
-        # batches that have not been sent cannot have modified the plugin.
-        if dispatched is not None:
-            dispatched.update(p["param"] for _, p in batch)
         try:
             rows = client.call_batch(batch)
         except Exception as exc:
-            raise RuntimeError(f"{offset} applied, {len(chunk)} unconfirmed, "
-                               f"{len(changes) - offset - len(chunk)} not attempted. "
+            # Only the transport knows if a failed batch never reached FL.
+            # An ambiguous failure can hide writes to the whole batch.
+            unknown = 0 if isinstance(exc, CommandNotRun) else len(chunk)
+            if dispatched is not None and unknown:
+                dispatched.update(p["param"] for _, p in batch)
+            raise RuntimeError(f"{offset} applied, {unknown} unconfirmed, "
+                               f"{len(changes) - offset - unknown} not attempted. "
                                f"Inspect the original plugin before retrying. {exc}") from exc
+        if dispatched is not None:
+            # The single-call adapter can prove non-execution per setter.
+            for i, (_, params) in enumerate(batch):
+                row = rows[i] if isinstance(rows, (list, tuple)) and i < len(rows) else None
+                if not (isinstance(row, dict) and row.get("ok") is False and row.get("not_run") is True):
+                    dispatched.add(params["param"])
         for idx_c, c in enumerate(chunk):
             res = rows[idx_c] if idx_c < len(rows) else None
             if not isinstance(res, dict) or type(res.get("ok")) is not bool:
