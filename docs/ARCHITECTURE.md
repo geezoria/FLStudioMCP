@@ -454,7 +454,9 @@ direct pages. No failed batch is replayed as individual writes.
 The inventory accepts integer IDs under `idx` or `index`. Without a
 page `total` the server asks `plugins.paramCount` and also checks a
 legacy page `count` if present. If the count method is explicitly
-unsupported, a valid inline count and complete page suffice. Timeouts,
+unsupported, a valid inline count and complete page suffice. This includes
+the dispatcher's unknown-action response for `plugins.paramCount`, whether
+received directly or wrapped by the protocol 2 client. Timeouts,
 other errors, contradictions and short pages fail. Normalized edits
 use the verified row's `value_string` or `display`. The checkpoint keeps
 the exact FX slot name, including whitespace, on both read paths.

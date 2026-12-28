@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 839 kontrol prošlo na výchozí verzi 142, po úpravách všech 839.
+Z celkem 875 kontrol prošlo na výchozí verzi 158, po úpravách všech 875.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -137,6 +137,13 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Limiter s nesouvislým číslováním kolem hranice 512 parametrů | 3/24 | 24/24 | 21 | `Test-Session --limiter-pages` |
 | Ověření výběru efektů při každém kroku ladění | 4/12 | 12/12 | 8 | `Test-Session --iterations` |
 | Počet parametrů přímo na stránce, zobrazená hodnota a přesný název efektu | 22/43 | 43/43 | 21 | `Test-Session --adapter-contracts` |
+| Odmítnutí nepodporované metody přes protokol 2 a zachování ostatních chyb | 16/36 | 36/36 | 20 | `Test-Session --count-rpc` |
+
+Na `ea8c09a` prošlo 24 z 36 nových kontrol. Když starší adaptér
+vrátil počet parametrů na stránce a přes protokol 2 odmítl samostatný
+dotaz, mapování i změna filtru selhaly. Oprava obnovila 12 dříve
+funkčních kombinací. Dalších 20 kontrol ověřuje, že jiné chyby
+zastaví plán nebo po zápisu zabrání falešnému potvrzení.
 
 Na `0d75b85` uspělo 17 ze 43 dalších zkoušek. Po opravě fungují
 i adaptéry, které uvádějí počet parametrů na stránce a výslovně
@@ -272,6 +279,14 @@ přesnost. U starších souborů nejde zpětně dopočítat ztracené číslice.
   z EQ 2 správných 3 557 Hz i při záměrně zastaralé odpovědi na zápis.
   Po ztrátě odpovědi obnovilo všech pět variant adaptéru osm změněných
   ovladačů. Všech 114 hodnot 3x Osc souhlasilo s nezávislým čtením.
+  Na `aba5410` prošla i šestá varianta se simulovanou odpovědí
+  nepodporované metody přes skutečného klienta protokolu 2.
+  V posledním opakování na nativním FL (`-rpc-count`) trvala záloha
+  čtyř stop 372 → 179 ms a celý postup u EQ 2 456 → 300 ms (13/13).
+  Samotná obnova trvala 137 → 201 ms. Všech sedm celkových časů
+  splnilo kritéria proti PR #44. Oproti `ea8c09a` byl celý postup u EQ 2
+  ve 12 ze 13 případů pomalejší, rozdíl mediánů 31 ms (+11,5 %)
+  zůstal pod hranicí. Nativní FL posílá počet rovnou s parametry.
 - Snímek EQ 2 zabírá 1 205 → 1 482 bajtů a přesně uchovává 17 → 36 hodnot
   z 36. U Limiteru jde o 1 229 → 1 339 bajtů a 16 → 18 z 18.
   [První měření 3x Osc](../benchmarks/osc-recall-initial.txt) odhalilo,
@@ -307,7 +322,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 5 232 případů. Všech pět testů
+testů najdou oba spouštěče stejných 5 268 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 
