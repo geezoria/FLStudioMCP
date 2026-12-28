@@ -1367,6 +1367,49 @@ def test_warm_map_bounds_actual_fl_reads(tmp_path, monkeypatch, initial, replace
         assert reads == [[min(128, replacement - i)] * 2 for i in range(0, replacement, 128)]
 
 
+@pytest.mark.parametrize("failure", ["count", "valid", "name", "blank", "id", "mix", "enabled", "rack"])
+def test_unreadable_slot_never_becomes_an_empty_checkpoint(tmp_path, monkeypatch, failure):
+    from fl_studio_mcp import mix_session
+
+    def getter(field, result):
+        def read(*args):
+            if field == failure:
+                raise RuntimeError(f"failed {field}")
+            if field == "name" and failure == "blank":
+                return " "
+            return result
+        return read
+
+    monkeypatch.setenv("FLMCP_CHECKPOINT_DIR", str(tmp_path))
+    monkeypatch.setattr(bridge, "_log", lambda *args: None)
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", getter("count", 1), raising=False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", getter("rack", True), raising=False)
+    monkeypatch.setattr(bridge.mixer, "getTrackPluginId", getter("id", 100))
+    monkeypatch.setattr(bridge.mixer, "getPluginMixLevel", getter("mix", .7), raising=False)
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 0x70001F00, raising=False)
+    monkeypatch.setattr(bridge.device, "getLinkedValue", getter("enabled", 1.))
+    monkeypatch.setattr(bridge.plugins, "isValid", getter("valid", True))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", getter("name", "EQ"))
+
+    class Client:
+        def call(self, action):
+            assert action == "project.metadata"
+            return {"mixer_tracks": 3}
+
+        def call_batch(self, actions):
+            assert all(a == "mixer.checkpointTrack" for a, _ in actions)
+            return [bridge._action_response({"action": a, "params": p}) for a, p in actions]
+
+    monkeypatch.setattr(mix_session, "get_client", Client)
+    with pytest.raises(ValueError, match="checkpointTrack"):
+        mix_session.save("Original", track_indices=[1], include_plugin_params=False)
+    assert not (tmp_path / "Original.json").exists()
+    failure = None
+    mix_session.save("Original", track_indices=[1], include_plugin_params=False)
+    assert mix_session._load("Original")["tracks"]["1"]["slots"]["0"]["name"] == "EQ"
+    assert mix_session.restore("Original")["changes"] == []
+
+
 # ---- project load, changed flag, browser, snap and step edit ------------------
 
 @pytest.mark.parametrize("action,params", [

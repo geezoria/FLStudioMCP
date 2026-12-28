@@ -417,7 +417,11 @@ See [`FL_API_2026.md`](FL_API_2026.md) for the API changes between FL 2025 and
 `mix_session.py` stores named mixer checkpoints in the user's cache,
 configurable with `FLMCP_CHECKPOINT_DIR`. Capture batches track reads and pages
 plugin parameters; organizer checkpoints also capture affected channel names and
-insert assignments. Restore verifies the resulting mixer and channel state.
+insert assignments. A checkpoint requires a reliable FX slot inventory.
+Unlike the display listing, a failed read of slot occupancy, identity, or an
+available slot control aborts the checkpoint. An empty slot has a specific
+meaning on restore, which may bypass an effect added since the checkpoint.
+Restore verifies the resulting mixer and channel state.
 Higher-level mixing engines (`mix_doctor.py`, `mix_balance.py`,
 `mix_converge.py`, `vocal_engine.py`, `ears_pro.py`) build checkpointed
 preview-then-apply workflows for diagnosis, role-based balancing, live stem

@@ -1602,7 +1602,7 @@ def h_mixer_route(p):
 MIXER_SLOT_COUNT = 10
 
 
-def _slot_count(tr):
+def _slot_count(tr, strict=False):
     """Current FX slot capacity of mixer track `tr` (10 when mixer.getSlotCount is absent).
 
     FL Studio 2026.2 adds dynamic per-track FX racks (up to 25 slots) and
@@ -1610,9 +1610,11 @@ def _slot_count(tr):
     """
     getter = getattr(mixer, "getSlotCount", None)
     if callable(getter):
-        count = _safe(getter, tr)
+        count = getter(tr) if strict else _safe(getter, tr)
         if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
             return count
+        if strict:
+            raise ValueError("Invalid FX slot count on track %d" % tr)
     return MIXER_SLOT_COUNT
 
 
@@ -1629,23 +1631,32 @@ def _slot_event(tr, slot, name):
     return mixer.getTrackPluginId(tr, slot) + offset
 
 
-def _slot_enabled(tr, slot):
+def _slot_enabled(tr, slot, strict=False):
     # The slot's "mute" control is really its on/off switch: 1 = on.
     ev = _slot_event(tr, slot, "REC_Plug_Mute")
     if ev is None or not hasattr(device, "getLinkedValue"):
         return None
+    if strict:
+        value = device.getLinkedValue(ev)
+        if not math.isfinite(value):
+            raise ValueError("invalid FX switch value")
+        return value >= 0.5
     value = _safe(device.getLinkedValue, ev)
     return None if value is None else value >= 0.5
 
 
-def _slot_mix(tr, slot):
+def _slot_mix(tr, slot, strict=False):
     if hasattr(mixer, "getPluginMixLevel"):  # API 37+
+        if strict:
+            return float(mixer.getPluginMixLevel(tr, slot))
         value = _safe(mixer.getPluginMixLevel, tr, slot)
         if value is not None:
             return float(value)
     ev = _slot_event(tr, slot, "REC_Plug_MixLevel")
     if ev is None or not hasattr(device, "getLinkedValue"):
         return None
+    if strict:
+        return float(device.getLinkedValue(ev))
     value = _safe(device.getLinkedValue, ev)
     return None if value is None else float(value)
 
@@ -1683,23 +1694,42 @@ def h_mixer_slot_count(p):
 
 
 def h_mixer_fx_slots(p):
-    tr = _mixer_track(p["track"])
-    count = _slot_count(tr)
+    return _fx_slots(_mixer_track(p["track"]))
+
+
+def _fx_slots(tr, strict=False):
+    # A display can tolerate unavailable rows. Restore treats an absent
+    # slot as permission to bypass an FX added after the checkpoint.
+    count = _slot_count(tr, strict)
     slots = []
     for s in range(count):
         try:
             pid = mixer.getTrackPluginId(tr, s)
-            valid = _plugin_is_valid(tr, s, False)
+            valid = plugins.isValid(tr, s, False) if strict else _plugin_is_valid(tr, s, False)
+            if strict and valid not in (0, 1):
+                raise ValueError("unknown occupancy")
             slot = {"slot": s, "plugin_id": pid, "valid": valid,
                     "name": plugins.getPluginName(tr, s, 0, False) if valid else None}
             if valid:
-                slot["enabled"] = _slot_enabled(tr, s)
-                slot["mix"] = _slot_mix(tr, s)
+                if strict and (not isinstance(slot["name"], str) or not slot["name"].strip()):
+                    raise ValueError("missing plugin name")
+                slot["enabled"] = _slot_enabled(tr, s, strict)
+                slot["mix"] = _slot_mix(tr, s, strict)
+                if strict and slot["mix"] is not None and not math.isfinite(slot["mix"]):
+                    raise ValueError("invalid FX mix")
             slots.append(slot)
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise ValueError("Cannot checkpoint track %d slot %d: %s" % (tr, s, exc)) from exc
             slots.append({"slot": s, "plugin_id": -1, "valid": False, "name": None})
-    return {"slot_count": count, "slots": slots,
-            "slots_enabled": _is_track_slots_enabled(tr)}
+    if strict and callable(getattr(mixer, "isTrackSlotsEnabled", None)):
+        enabled = mixer.isTrackSlotsEnabled(tr)
+        if enabled not in (0, 1):
+            raise ValueError("Unknown FX rack state on track %d" % tr)
+        enabled = bool(enabled)
+    else:
+        enabled = _is_track_slots_enabled(tr)
+    return {"slot_count": count, "slots": slots, "slots_enabled": enabled}
 
 
 def h_mixer_set_slot(p):
@@ -1935,7 +1965,7 @@ def h_mixer_checkpoint_track(p):
     state = _mx_info(tr)
     if state["volume_db"] is not None and not math.isfinite(state["volume_db"]):
         state["volume_db"] = None
-    fx = h_mixer_fx_slots({"track": tr})
+    fx = _fx_slots(tr, strict=True)
     state["slots_enabled"] = fx["slots_enabled"]
     state["slots"] = {str(s["slot"]): {"name": s["name"], "enabled": s["enabled"], "mix": s["mix"]}
                       for s in fx["slots"] if s["valid"]}

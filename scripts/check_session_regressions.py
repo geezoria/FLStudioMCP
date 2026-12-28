@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,11 +37,21 @@ BOUNDS = (
     "test_sound_design.py::test_blank_plugin_cannot_publish_patch",
     "test_sound_design.py::test_patch_requires_identity_before_any_undo_or_write",
 )
+SLOTS = ("test_bridge_handlers.py::test_unreadable_slot_never_becomes_an_empty_checkpoint",)
 
 
 def run(ref, folder, cases):
     tests = Path(__file__).resolve().parents[1] / "tests"
     source = snapshot(ref, folder / "tree")
+    if source.parent == folder / "tree":
+        # Bridge tests load the script relative to their own file. Run the
+        # same tests beside each archived bridge, not the current checkout.
+        local = source.parent / "tests"
+        local.mkdir()
+        for name in {"conftest.py", *(case.split("::")[0] for case in cases)}:
+            shutil.copyfile(tests / name, local / name)
+        shutil.copyfile(tests.parent / "conftest.py", local.parent / "conftest.py")
+        tests = local
     report = folder / "result.xml"
     env = dict(os.environ, PYTHONPATH=str(source), PYTHONUTF8="1",
                FLMCP_STATE_DIR=str(folder / "state"), FLMCP_BRIDGE_DIR=str(folder / "bridge"),
@@ -67,12 +78,16 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--followup", action="store_true", help="Include the second review and its intermediate commits")
     group.add_argument("--bounds", action="store_true", help="Check callback work and blank plugin identity")
+    group.add_argument("--slots", action="store_true", help="Reject incomplete FX racks in the actual bridge")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
     if args.bounds:
         cases = BOUNDS
         refs = [BASE, "8c1fd97", args.head]
+    if args.slots:
+        cases = SLOTS
+        refs = [BASE, "6af2de7", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

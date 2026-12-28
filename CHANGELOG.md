@@ -7,6 +7,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- The updated FL bridge refuses to save a mixer checkpoint when it cannot read the FX rack reliably. A temporary slot read failure can no longer make an existing effect look like a new one to bypass on restore.
+
 - Bridge installation keeps the file-copy receipt and reports incomplete MIDI setup with recovery steps when a port or controller assignment fails.
 
 - Patch snapshots read values and control labels together. Cached mappings check live labels in pages of 128 and incomplete reads fail instead of substituting zero. Restore and morph require a plugin name and check the live parameter order against new snapshots. Existing named snapshots remain readable.
