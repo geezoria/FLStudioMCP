@@ -1861,6 +1861,10 @@ def converge_sound_design(
         if improved:
             best_vec = list(cand_vec)
             best_readback = actual
+            # Earlier writes are part of this snapshot. Only subsequent
+            # attempts can authorize a reset to it. The tool separately
+            # tracks the whole run for recovery to the original backup.
+            attempted_keys.clear()
             best_r = list(cand_r)
             best_dist = cand_dist
             best_features = dict(cand_features)
