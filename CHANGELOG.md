@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Plugin snapshots and rollback keep working when a control's numeric value is readable but its display text fails. If a failed variation cannot be rolled back, the error identifies the saved baseline and both failures.
 - A normalized parameter write now keeps its acknowledgement if the plugin fails to format the display text. Patch restores report a warning and continue. Actual write or identity failures still stop later batches.
 - Patch writes count only confirmed changes. Failed batches distinguish rejected, unconfirmed and unsent controls.
 - Failed or interrupted variation recording cleans up its own temporary WAVs while preserving registered takes and explicit output destinations.

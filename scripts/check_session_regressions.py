@@ -95,6 +95,7 @@ if __name__ == "__main__":
     group.add_argument("--writes", action="store_true", help="Exercise mid-restore and final audition changes")
     group.add_argument("--recovery", action="store_true", help="Exercise unavailable controls and partial operations")
     group.add_argument("--display", action="store_true", help="Distinguish accepted writes from display failures")
+    group.add_argument("--readback", action="store_true", help="Restore after display and variation failures")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -114,6 +115,11 @@ if __name__ == "__main__":
         cases = ("test_bridge_handlers.py::test_post_set_display_failure",
                  "test_bridge_handlers.py::test_normalized_set_keeps_value_on_display_failure")
         refs = [BASE, "f2b4ca0", args.head]
+    if args.readback:
+        cases = ("test_bridge_handlers.py::test_restore_after_display_failure",
+                 "test_bridge_handlers.py::test_optional_display_does_not_weaken_required_reads",
+                 "test_bridge_handlers.py::test_variation_display_recovery")
+        refs = [BASE, "ecef5bc", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

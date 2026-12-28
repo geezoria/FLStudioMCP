@@ -2285,6 +2285,19 @@ def h_plugins_param_count(p):
     return {"count": plugins.getParamCount(idx, slot, ug)}
 
 
+def _normalized_param(value, pid, idx, slot, ug, written=False):
+    # A plugin may expose a working control but throw while formatting one
+    # particular position. Its numeric value is still needed for rollback.
+    result = {"value": value}
+    try:
+        result["value_string"] = _param_value_string(pid, idx, slot, ug)
+    except Exception as exc:
+        result["value_string"] = None
+        result["warning"] = "Parameter %d %s, display unavailable (%s: %s)" % (
+            pid, "set" if written else "read", type(exc).__name__, exc)
+    return result
+
+
 def h_plugins_params(p):
     target, error = _plugin_target(p)
     if error:
@@ -2296,14 +2309,12 @@ def h_plugins_params(p):
     out = []
     for i in range(offset, min(offset + limit, n)):
         try:
-            out.append({
-                "idx": i,
-                "name": plugins.getParamName(i, idx, slot, ug),
-                "value": plugins.getParamValue(i, idx, slot, ug),
-                "value_string": _param_value_string(i, idx, slot, ug),
-            })
+            name = plugins.getParamName(i, idx, slot, ug)
+            value = plugins.getParamValue(i, idx, slot, ug)
         except Exception as e:
             out.append({"idx": i, "error": "%s: %s" % (type(e).__name__, e)})
+        else:
+            out.append({"idx": i, "name": name, **_normalized_param(value, i, idx, slot, ug)})
     return {"total": n, "params": out}
 
 
@@ -2313,16 +2324,16 @@ def h_plugins_get_param(p):
         return error
     idx, slot, ug = target
     pid = int(p["param"])
-    result = {
-        "value": plugins.getParamValue(pid, idx, slot, ug),
-        "value_string": _param_value_string(pid, idx, slot, ug),
-    }
-    if p.get("target") is not None:
-        target = _parse_amount(p["target"])
-        if target is None:
-            raise ValueError("Expected a numeric parameter target with optional units")
-        reading = _param_amount(result["value_string"], target[1], _param_display_unit(pid, idx, slot, ug))
-        result["verified"] = _close_enough(reading, *target)
+    value = plugins.getParamValue(pid, idx, slot, ug)
+    if p.get("target") is None:
+        return _normalized_param(value, pid, idx, slot, ug)
+    # Verification in real units requires the display, unlike a numeric read.
+    result = {"value": value, "value_string": _param_value_string(pid, idx, slot, ug)}
+    target = _parse_amount(p["target"])
+    if target is None:
+        raise ValueError("Expected a numeric parameter target with optional units")
+    reading = _param_amount(result["value_string"], target[1], _param_display_unit(pid, idx, slot, ug))
+    result["verified"] = _close_enough(reading, *target)
     return result
 
 
@@ -2346,13 +2357,7 @@ def h_plugins_set_param(p):
     plugins.setParamValue(v, pid, idx, slot, 0, ug)
     # Mixer effects report the old getParamValue until the next callback, while
     # the value string is already current (FL 26.1.7), so echo the value set.
-    # An optional display failure after the setter must not invite a retry.
-    try:
-        display = _param_value_string(pid, idx, slot, ug)
-    except Exception as exc:
-        return {"value": v, "value_string": None,
-                "warning": "Parameter %d set, display unavailable (%s: %s)" % (pid, type(exc).__name__, exc)}
-    return {"value": v, "value_string": display}
+    return _normalized_param(v, pid, idx, slot, ug, written=True)
 
 
 def h_plugins_set_param_value(p):

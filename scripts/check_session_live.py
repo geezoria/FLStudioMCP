@@ -150,8 +150,30 @@ async def check(pid, synth=None):
         assert completed["applied_count"] == len(written) == patch["param_count"]
         assert sorted(written) == list(range(patch["param_count"]))
         print("PASS real writes after simulated display warning", len(written), flush=True)
+
+        def missing_text(actions):
+            replies = send(actions)
+            for (action, _), reply in zip(actions, replies, strict=True):
+                if action == "plugins.params":
+                    for row in reply["result"]["params"]:
+                        if row["idx"] == 0:
+                            row.update(value_string=None, warning="simulated read warning")
+            return replies
+
+        read = await call("plugin_get_param", **loc, param=0)
+        assert round(read["value"], 5) == patch["params"]["0"]
+        await call("plugin_set_param", **loc, param=0, value=.345)
+        try:
+            with replace.object(bridge, "call_batch", missing_text):
+                changed = await call(patch_tool, action="snapshot", name="EQ2-missing", **loc)
+                assert changed["warnings"] == ["simulated read warning"]
+                assert sound_design.load_patch_snapshot("EQ2-missing")["params"]["0"] != patch["params"]["0"]
+        finally:
+            with replace.object(bridge, "call_batch", missing_text):
+                assert (await call(patch_tool, dry_run=False, **restore))["applied_count"] == patch["param_count"]
         await call(patch_tool, action="snapshot", name="EQ2-after", **loc)
         assert sound_design.load_patch_snapshot("EQ2-after")["params"] == patch["params"]
+        print("PASS snapshot and restore after simulated display read failure", flush=True)
         print("PASS live layout and identity rejection, restore and parameter readback", flush=True)
 
         if synth is not None:

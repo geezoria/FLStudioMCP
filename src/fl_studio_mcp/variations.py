@@ -2006,7 +2006,7 @@ def generate_plugin_variations(
         return sound_design._sanitize_patch_name(f"{clean_plugin[:max_prefix]}{suffix}")
 
     out_dir = Path(output_dir).expanduser() if output_dir is not None else None
-    warnings: list[str] = []
+    warnings: list[str] = list(mapped.get("warnings", []))
     touched: set[int] = set()
     takes: list[dict[str, Any]] = []
 
@@ -2059,14 +2059,15 @@ def generate_plugin_variations(
 
     base_name = _tagged_snap_name(f"_{tag}_base")
     loc = dict(index=index, slot=slot, location=location)
-    sound_design.save_patch_snapshot(client, base_name, **loc, expected_map=mapped)
+    saved = sound_design.save_patch_snapshot(client, base_name, **loc, expected_map=mapped)
+    warnings.extend(saved.get("warnings", []))
     baseline = sound_design.load_patch_snapshot(base_name)
     base_values = {i: float(baseline["params"][str(i)]) for i in base_values}
     client.call("project.saveUndo", name=f"fLMCP variations {plugin}")
 
-    def _restore_baseline() -> int:
+    def _restore_baseline() -> None:
         if not touched:
-            return 0
+            return
         target = sound_design.check_patch_target(client, baseline, **loc)
         reset = [{"param": p, "after": base_values[p]} for p in sorted(touched)]
         applied_reset = sound_design.apply_param_changes(
@@ -2074,10 +2075,7 @@ def generate_plugin_variations(
         )
         receipt = sound_design.write_receipt(applied_reset, len(reset))
         if not receipt["ok"]:
-            msg = f"Restoring baseline failed. {receipt['error']}"
-            warnings.append(msg)
-            log.warning("%s", msg)
-        return receipt["applied_count"]
+            raise ValueError(receipt["error"])
 
     try:
         for i in range(1, count + 1):
@@ -2097,7 +2095,9 @@ def generate_plugin_variations(
                 raise ValueError(f"v{i}: {len(failed)} parameter writes failed. "
                                  f"Check baseline {base_name!r}. {failed[0].get('error')}")
             snap_name = _tagged_snap_name(f"_{tag}_v{i}")
-            sound_design.save_patch_snapshot(client, snap_name, **loc, expected_patch=baseline)
+            warnings.extend(r["warning"] for r in applied if r.get("warning"))
+            saved = sound_design.save_patch_snapshot(client, snap_name, **loc, expected_patch=baseline)
+            warnings.extend(saved.get("warnings", []))
             top = sorted(changes, key=lambda c: abs(c["delta"]), reverse=True)[:6]
             take = {
                 "label": f"{plugin} v{i}",
@@ -2117,11 +2117,12 @@ def generate_plugin_variations(
             if i == count and capture_fn is not None:
                 sound_design.check_patch_target(client, baseline, **loc)
             takes.append(take)
-    except Exception:
+    except Exception as failure:
         try:
             _restore_baseline()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Restoring the baseline after a failed variation run failed: %s", exc)
+        except Exception as rollback:
+            raise ValueError(f"{failure}. Could not restore baseline {base_name!r}. "
+                             f"Check the original plugin and undo history. {rollback}") from failure
         raise
 
     st = store if store is not None else get_takes_store()
@@ -2145,7 +2146,7 @@ def generate_plugin_variations(
         "takes": batch["takes"],
         "console_takes": st.console_takes_payload(),
         "console": _console_meta(),
-        "warnings": warnings,
+        "warnings": list(dict.fromkeys(warnings)),
         "next_steps": [
             "Keep a take with keep_take(take_id) to restore its snapshot onto the plugin, "
             f"or restore '{base_name}' to go back to where you started."

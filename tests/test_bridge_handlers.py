@@ -1464,6 +1464,103 @@ def test_post_set_display_failure(tmp_path, monkeypatch, operation, failure):
     _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure)
 
 
+@pytest.mark.parametrize("operation", ["restore", "morph", "take", "console"])
+def test_restore_after_display_failure(tmp_path, monkeypatch, operation):
+    _exercise_patch_receipt(tmp_path, monkeypatch, operation, "display_recovery")
+
+
+@pytest.mark.parametrize("fault", ["display", "label", "value", "target"])
+def test_optional_display_does_not_weaken_required_reads(monkeypatch, fault):
+    def broken(*args):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((3, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", broken if fault == "label" else lambda *_: "Gain")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", broken if fault == "value" else lambda *_: .8)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", broken)
+    if fault == "target":
+        with pytest.raises(RuntimeError, match="unavailable"):
+            bridge._execute("plugins.getParam", {"param": 0, "target": "1 dB"})
+        return
+    row, = bridge._execute("plugins.params", {})["params"]
+    if fault != "display":
+        assert row == {"idx": 0, "error": "RuntimeError: unavailable"}
+        return
+    assert row["name"] == "Gain" and row["idx"] == 0
+    for read in (row, bridge._execute("plugins.getParam", {"param": 0})):
+        assert read["value"] == .8 and read["value_string"] is None
+        assert "unavailable" in read["warning"]
+
+
+@pytest.mark.parametrize("fault", ["none", "save", "rollback_label", "rollback_write"])
+def test_variation_display_recovery(tmp_path, monkeypatch, fault):
+    from fl_studio_mcp import sound_design, variations
+
+    values = [.2, .2]
+    writes = []
+    interrupted = False
+
+    def label(i, *_):
+        if interrupted and fault == "rollback_label":
+            raise RuntimeError("lost label")
+        return ("Filter 1 Cutoff", "Filter 1 Resonance")[i]
+
+    def display(i, *_):
+        if values[i] != .2:
+            raise RuntimeError("no text for this value")
+        return "20%"
+
+    def write(value, i, *_):
+        if interrupted and fault == "rollback_write":
+            raise RuntimeError("rollback refused")
+        values[i] = value
+        writes.append((i, value))
+
+    def save(client, name, **kwargs):
+        nonlocal interrupted
+        if fault != "none" and name.endswith("_v2"):
+            interrupted = True
+            raise RuntimeError("disk full")
+        return snapshot(client, name, **kwargs)
+
+    class Host:
+        def call(self, action, **params):
+            return {"ok": True} if action == "project.saveUndo" else bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [bridge._action_response(dict(action=a, params=p), include_traceback=False) for a, p in actions]
+
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: len(values))
+    monkeypatch.setattr(bridge.plugins, "getParamName", label)
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: values[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+    snapshot = sound_design.save_patch_snapshot
+    monkeypatch.setattr(sound_design, "save_patch_snapshot", save)
+    args = dict(call_bridge=Host(), index=0, count=2, store=variations.TakesStore())
+    if fault == "none":
+        result = variations.generate_plugin_variations(**args)
+        assert result["ok"] and any("no text" in w for w in result["warnings"])
+        last = sound_design.load_patch_snapshot(result["takes"][-1]["snapshot_name"])
+        assert last["params"] == {str(i): round(v, 5) for i, v in enumerate(values)}
+        assert values != [.2, .2]
+    elif fault == "save":
+        with pytest.raises(RuntimeError, match="disk full"):
+            variations.generate_plugin_variations(**args)
+        assert interrupted and any(v != .2 for _, v in writes) and values == [.2, .2]
+    else:
+        detail = "lost label" if fault == "rollback_label" else "rollback refused"
+        with pytest.raises(ValueError, match=f"disk full.*_base.*{detail}"):
+            variations.generate_plugin_variations(**args)
+        assert interrupted and values != [.2, .2] and len(writes) == 4
+
+
 def test_normalized_set_keeps_value_on_display_failure(monkeypatch):
     writes = []
     monkeypatch.setattr(bridge, "_log", lambda *_: None)
@@ -1495,7 +1592,8 @@ def _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure):
     values = [.8] * count
 
     def display(index, *args):
-        if failure.startswith("display") and index == 7 and index in written:
+        if (failure.startswith("display") and index == 7 and index in written
+                and (failure != "display_recovery" or values[index] == .8)):
             raise RuntimeError("no display text")
         return str(values[index])
 
@@ -1533,6 +1631,8 @@ def _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure):
     monkeypatch.setattr(bridge_client, "get_client", lambda: host)
     sound_design.save_patch_snapshot(host, "Saved", index=0)
     values[:] = [.2] * count
+    if failure == "display_recovery":
+        sound_design.save_patch_snapshot(host, "Original", index=0)
     args = (dict(action="restore", name="Saved") if operation == "restore"
             else dict(action="morph", snapshot_a="Saved", snapshot_b="Saved"))
     args.update(index=0, dry_run=False)
@@ -1551,6 +1651,12 @@ def _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure):
         receipt = console.dispatch("plugin_patch_morph", args)
     else:
         receipt = run(exercise)
+    if failure == "display_recovery":
+        assert sorted(written) == list(range(count)) and values == [.8] * count
+        restored = variations.restore_snapshot(host, "Original", index=0)
+        assert restored["ok"] and values == [.2] * count
+        assert sorted(written[count:]) == list(range(count))
+        return
     if failure.startswith("display"):
         expected_indices = list(range(count)) if failure == "display" else [i for i in range(32) if i != reject_at]
         assert sorted(written) == expected_indices, (receipt["applied_count"], values)

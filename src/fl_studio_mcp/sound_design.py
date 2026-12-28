@@ -408,7 +408,8 @@ def _inventory(client, loc, limit=None):
     name, total, rows = next(inventories(client, [loc], limit=limit, max_total=16384 if limit is None else None))
     return name.strip(), total, [
         {"idx": p["idx"], "name": p["name"].strip(), "value": float(p["value"]),
-         "value_string": str(p.get("value_string") or "")}
+         "value_string": str(p.get("value_string") or ""),
+         **({"warning": p["warning"]} if p.get("warning") else {})}
         for p in rows
     ]
 
@@ -443,8 +444,10 @@ def _control_map(loc, name, total, rows, cached=None):
             "value": round(float(live["value"]), 4),
             "value_string": str(live.get("value_string") or ""),
         }
+    warnings = [row["warning"] for row in rows if row.get("warning")]
     return {
         "ok": True, "plugin": name, **loc, "param_count": total,
+        **({"warnings": warnings} if warnings else {}),
         "from_cache": cached is not None, "mapped_count": len(enriched),
         "controls": enriched, "available_intents": sorted(SOUND_INTENTS),
     }
@@ -742,6 +745,7 @@ def save_patch_snapshot(
         "plugin": plugin_name,
         "param_count": len(params),
         "mapped_controls": len(mapped["controls"]),
+        **({"warnings": mapped["warnings"]} if mapped.get("warnings") else {}),
         "path": str(path),
     }
 
