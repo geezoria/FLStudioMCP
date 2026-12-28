@@ -100,6 +100,7 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --slots
 .venv/Scripts/python.exe scripts/check_session_regressions.py --writes
 .venv/Scripts/python.exe scripts/check_session_regressions.py --recovery
+.venv/Scripts/python.exe scripts/check_session_regressions.py --display
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -139,6 +140,8 @@ Measure-Session checkpoint --previous 18d2c03
 Measure-Session checkpoint --held --previous 18d2c03
 Measure-Session roundtrip --scratch-pid $owned.Id --previous 18d2c03 --pairs 13
 Measure-Session roundtrip --scratch-pid $owned.Id --previous 18d2c03 --held --pairs 3
+Measure-Session roundtrip --scratch-pid $owned.Id --previous f2b4ca0 --pairs 13
+Measure-Session roundtrip --scratch-pid $owned.Id --previous f2b4ca0 --held --pairs 3
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
 ```
 
@@ -167,7 +170,7 @@ the last decimal place.
 |Same with the house fixture|1,039 / 1,337 / 1,548|300 / 312 / 365|−76.7%|Second arrangement and project size|
 |Four-insert checkpoint, eight FX|684 / 721 / 1,122|322 / 357 / 383|−50.5%|10 → 4 bridge exchanges, same ordered data|
 |Two-insert checkpoint|352 / 368 / 393|186 / 194 / 202|−47.4%|6 → 3 exchanges|
-|Save EQ 2, reapply, read back and verify|722 / 754 / 795|416 / 451 / 507|−40.2%|13 → 7 exchanges, 36 values in both versions|
+|Save EQ 2, reapply, read back and verify|486 / 507 / 551|282 / 301 / 315|−40.6%|13 → 7 exchanges, 36 values in both versions|
 |Map EQ 2 controls, first and repeated call together|338 / 370 / 387|108 / 116 / 120|−68.7%|8 → 2 exchanges, 36 parameters|
 |Map 3x Osc controls, first and repeated call together|374 / 399 / 418|143 / 158 / 175|−60.3%|8 → 2 exchanges, 114 parameters|
 |Save EQ 2 patch|307 / 330 / 336|63 / 68 / 77|−79.5%|8 → 1 exchanges including labels, values and a layout checksum|
@@ -201,10 +204,10 @@ reading every label and display value can be slower than #44's sparse lookup.
 The EQ round trip saves the current patch and reapplies it without an intervening
 edit. Timing includes the separate live read and comparison at snapshot precision
 (five decimal places), excluding the test harness PID check. The **restore alone**
-took 228 [220–267] → 288 [272–321] ms. Checking addresses after the first 32
-controls costs an extra exchange. The complete task at 18d2c03 took 442 [432–481]
-ms. The new failure reporting made no measurable difference to a successful
-round trip. Median worker peak was 36.7 MiB
+took 149 [144–168] → 194 [184–205] ms. Checking addresses after the first 32
+controls costs an extra exchange. The complete task at f2b4ca0 took 293 [286–318]
+ms. The display fix made no measurable difference to a successful
+round trip. Median worker peak was 36.6 MiB
 on all three. The separate direct test actually changes an EQ parameter and a
 slot switch and requires the verified mixer restore to reverse both.
 
@@ -213,8 +216,8 @@ had no name. The diagnostic replay records coverage separately, checks each
 saved value against FL, requires a complete candidate and compares the entire
 live readback. In each of three repetitions #44 reapplied 104/114, 6af2de7
 and 77d2a64 both 114/114. Total exchanges were 15 → 8 → 11. The three
-extra reads guard batches two through four. The repeat at 40254b2 matched
-18d2c03 on all 114 controls and 11 exchanges. No speed comparison for different
+extra reads guard batches two through four. The repeats at 40254b2 and
+0702aa0 matched 18d2c03 on all 114 controls and 11 exchanges. No speed comparison for different
 work. The unchanged values of omitted controls do not prove they were restored.
 
 ### Safety and recovery
@@ -287,6 +290,20 @@ work. The unchanged values of omitted controls do not prove they were restored.
   removed files the take records still referenced. The cleanup in 7f8f852
   checks the store directly. On live FL a simulated response failure left
   both newly registered WAVs intact. These were silent process captures.
+* The separate `--display` test passed 0/9 on #44 and f2b4ca0 and 9/9 on
+  0702aa0. Using stub FL APIs under the actual bridge, parameter 7 accepted
+  a normalized value and then failed to format its display. On #44 all
+  33 writes ran but the operation reported a failure. On f2b4ca0 only
+  32 were set and 31 counted. The refreshed bridge returns the accepted
+  value, a null display and a warning. Restore, morph, take recall and
+  Console morph now apply all 33 exactly once. With an additional setter
+  rejection on parameter 14 they report 31 accepted, one rejected and one
+  unsent. Real-unit searches still require display text. With an older
+  bridge the server cannot distinguish a failed setter from a failed
+  display read. Check the original plugin before retrying.
+  The live test simulated the warning in one successful response from
+  FL. All 36 EQ setters ran once and the independent readback matched.
+  The stock plugin did not itself throw a display error.
 * In three real wake-only trials per version, resolving the channel after idle
   succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
   of the default insert also improved 0 → 3. Only the channel is the first idle
@@ -468,6 +485,7 @@ source revisions for replay with `--head` in place of HEAD in the helper.
 |`eq-map`, `osc-map`, `*-identity`|265b983, with 8c1fd97 as the middle version|
 |`cp-strict*`, `roundtrip`, `osc-coverage`|77d2a64, middle version 6af2de7. All three servers use the same updated bridge on one disposable project after the direct checks.|
 |`cp-sentinel*`, `eq-receipt`, `osc-receipt`|40254b2, middle version 18d2c03. Same protocol with a fresh project and the 01eaffd bridge for all three servers.|
+|`eq-display`, `osc-display`|0702aa0, middle version f2b4ca0. All three use the updated 0702aa0 bridge.|
 
 An initial independent review of the entire product diff at 076ba60 **blocked**
 on seven findings. The reviewer also reproduced the saved edit improvement in
@@ -522,6 +540,16 @@ these findings. A separate evaluator verified the seal, rescored the original
 agent trial and independently reproduced the 50 searches and 18-call replay
 on 18d2c03. This adds verification, not new blind subjects.
 
+A sixth full review at f2b4ca0 confirmed all 96 earlier regression cases,
+467 selected tests and matching outputs on 60 additional audio fixtures.
+Its seven-pair medians were 758 → 201 ms for editing and 2,742 → 2,259 ms
+for sketching. It blocked on the post-set display exception fixed by
+0702aa0. A separate evaluator confirmed both blind digests and all 18 calls
+against the original freeze and reproduced the published context results
+against #44. Twelve eligible prompts shared target tools with development
+cases. The wording was unseen. The executable replay checks abstention,
+while the recorded clarification wording requires manual evaluation.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -545,8 +573,10 @@ on 18d2c03. This adds verification, not new blind subjects.
   488 → 221 → 248 and 292 → 176 → 166 ms. The EQ round trip took 634 → 317 →
   387 ms. Guarding later batches cost 70 ms. Restore alone took 201 → 243 ms.
   After the fifth review, the corresponding triples took 721 → 371 → 357,
-  368 → 190 → 194 and 754 → 442 → 451 ms. The EQ and checkpoint digests
-  match within each comparison and differ across fixture runs. These compare server
+  368 → 190 → 194 and 754 → 442 → 451 ms. Restore alone took 228 → 288 ms.
+  The EQ repeat after the sixth review took 507 → 293 → 301 ms. EQ and
+  3x Osc digests matched the fifth review repeats. Earlier fixture runs
+  differed across projects and matched within each comparison. These compare server
   versions on one bridge. They do not measure changing the bridge itself.
   None of the incremental differences passes the timing rule.
 * To profile again set `$env:FLMCP_BENCH_PROFILE='1'` only for
@@ -577,13 +607,19 @@ FLP. Local Q1 / median / Q3 in milliseconds were 1,352 / 1,447 / 1,602 →
 rule. Worker peak fell from 360.5 to 141 MiB. The archive retains all pairs,
 including the initial seven with a 3% slower session median.
 
+On [macOS 3.12 at f2b4ca0](https://github.com/geezoria/FLStudioMCP/actions/runs/52206976546/job/161441639190)
+one of six sample searches took 26.44 ms against a 25 ms limit. The search
+implementation, test and synthetic corpus generator are unchanged from #44.
+The same test passed on Windows. The log does not establish a cause. No
+threshold or test was changed in response.
+
 With the dev environment active and FL closed, the final local split was
-4,457 passed and five skipped, then 24 timing tests passed with the original
-budgets. The unpacked source distribution collected 4,486 tests and passed
+4,466 passed and five skipped, then 24 timing tests passed with the original
+budgets. The unpacked source distribution collected 4,495 tests and passed
 its five measurement tests. Both Windows shard filters and timing splits
-combined produced the same 4,486 distinct, case-sensitive test IDs once each.
+combined produced the same 4,495 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 62 new regressions were added. The first run with
+cases moved and 71 new regressions were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.

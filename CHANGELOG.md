@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- A normalized parameter write now keeps its acknowledgement if the plugin fails to format the display text. Patch restores report a warning and continue. Actual write or identity failures still stop later batches.
 - Patch writes count only confirmed changes. Failed batches distinguish rejected, unconfirmed and unsent controls.
 - Failed or interrupted variation recording cleans up its own temporary WAVs while preserving registered takes and explicit output destinations.
 - Mixer checkpoints reject unlinked FX controls before they can be stored as a bypass or zero gain. Restore rejects out-of-range values in older snapshots.
