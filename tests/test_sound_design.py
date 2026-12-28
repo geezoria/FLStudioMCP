@@ -48,6 +48,7 @@ class FakeSynthClient:
         self.plugin_name = plugin_name
         self.params = [dict(p) for p in _serum_inventory()]
         self.param_scans = 0
+        self.rows_read = 0
 
     def call(self, action, **p):
         if action == "plugins.name":
@@ -55,13 +56,16 @@ class FakeSynthClient:
         if action == "plugins.paramCount":
             return {"count": len(self.params)}
         if action == "plugins.findParam":
+            self.rows_read += len(self.params)
             return {"matches": [dict(p) for p in self.params if p.get("name") is not None]}
         if action == "plugins.params":
-            self.param_scans += int(p.get("limit", 128) > 1)
+            self.param_scans += 1
             off = p.get("offset", 0)
             lim = p.get("limit", 128)
+            self.rows_read += len(self.params[off : off + lim])
             return {"total": len(self.params), "params": self.params[off : off + lim]}
         if action == "plugins.getParam":
+            self.rows_read += 1
             row = self.params[p["param"]]
             return {"value": row["value"], "value_string": row["value_string"]}
         return {"ok": True}
@@ -69,11 +73,8 @@ class FakeSynthClient:
     def call_batch(self, actions):
         out = []
         for act, p in actions:
-            if act in ("plugins.params", "plugins.name", "plugins.paramCount", "plugins.findParam"):
+            if act in ("plugins.params", "plugins.name", "plugins.paramCount", "plugins.findParam", "plugins.getParam"):
                 out.append({"ok": True, "result": self.call(act, **p)})
-            elif act == "plugins.getParam":
-                row = self.params[p["param"]]
-                out.append({"ok": True, "result": {"value": row["value"], "value_string": row["value_string"]}})
             elif act == "plugins.setParam":
                 self.params[p["param"]]["value"] = float(p["value"])
                 out.append({"ok": True, "result": {}})
@@ -103,15 +104,19 @@ def test_map_cache_shape_mutate_and_morph_roundtrip(tmp_path, monkeypatch):
 
     client_stub = FakeSynthClient("Serum")
     monkeypatch.setattr(plugin_tools, "get_client", lambda: client_stub)
+    classify = Mock(wraps=sound_design.classify_parameters)
+    monkeypatch.setattr(sound_design, "classify_parameters", classify)
 
     async def exercise():
         async with Client(build_app()) as mcp:
-            # First scan builds cache; second call hits cache without re-scanning all params!
+            # Classify once. Check every live label and value exactly once per call.
             m1 = (await mcp.call_tool("fl_plugins", {"action": "map_controls", "args": {"index": 0}})).structured_content
             assert m1["ok"] and not m1["from_cache"] and m1["mapped_count"] >= 18
+            assert client_stub.param_scans == 1 and client_stub.rows_read == len(client_stub.params)
             m2 = (await mcp.call_tool("fl_plugins", {"action": "map_controls", "args": {"index": 0}})).structured_content
             assert m2["ok"] and m2["from_cache"] is True
-            assert client_stub.param_scans == 1
+            classify.assert_called_once()
+            assert client_stub.param_scans == 2 and client_stub.rows_read == 2 * len(client_stub.params)
 
             # Save Snapshot A ("init").
             s_a = (await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": {"action": "snapshot", "name": "init_pad", "index": 0}})).structured_content
@@ -352,6 +357,48 @@ def test_changed_layout_cannot_retarget_a_saved_patch(tmp_path, monkeypatch, act
     else:
         run(exercise)
     assert client.params[-1]["value"] == .12
+    assert all(c.args[0] != "project.saveUndo" for c in client.call.call_args_list)
+    assert all(a != "plugins.setParam" for c in client.call_batch.call_args_list for a, _ in c.args[0])
+
+
+def test_blank_plugin_cannot_publish_patch(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient(" \t ")
+    with pytest.raises(ValueError, match="(?i)no plugin"):
+        sound_design.save_patch_snapshot(client, "Lead", index=0)
+    assert not (tmp_path / "patches" / "Lead.json").exists()
+    assert not (tmp_path / "cache.json").exists()
+
+
+@pytest.mark.parametrize("action", ["restore", "morph"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_patch_requires_identity_before_any_undo_or_write(tmp_path, monkeypatch, action, legacy):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    path = Path(sound_design.save_patch_snapshot(client, "lost", index=0)["path"])
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["plugin"] = ""
+    if legacy:
+        data.pop("layout_sha256", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    client.plugin_name = "Different"
+    client.params[7]["value"] = .01
+    client.call = Mock(wraps=client.call)
+    client.call_batch = Mock(wraps=client.call_batch)
+
+    async def exercise():
+        args = (dict(action="morph", snapshot_a="lost", snapshot_b="lost")
+                if action == "morph" else dict(action="restore", name="lost"))
+        async with Client(build_app(toolsets="compact")) as mcp:
+            reply = await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": {
+                "index": 0, "dry_run": False, **args}})
+            assert reply.is_error and "plugin" in reply.content[0].text.lower()
+
+    run(exercise)
+    assert client.params[7]["value"] == .01
     assert all(c.args[0] != "project.saveUndo" for c in client.call.call_args_list)
     assert all(a != "plugins.setParam" for c in client.call_batch.call_args_list for a, _ in c.args[0])
 

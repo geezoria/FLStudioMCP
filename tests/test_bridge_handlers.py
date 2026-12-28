@@ -1315,6 +1315,58 @@ def test_fx_intent_resolve_target_end_to_end_with_bridge_slot_capacity(monkeypat
         fx_intents.resolve_target(BridgeClient(), 2, "high_pass", values, slot=12, auto_load=False)
 
 
+@pytest.mark.parametrize("initial,replacement", [(23, 23), (512, 512), (23, 2049), (23, 16385)])
+def test_warm_map_bounds_actual_fl_reads(tmp_path, monkeypatch, initial, replacement):
+    """Replace the plugin immediately before reading rows, even after a count probe."""
+    from fl_studio_mcp import sound_design
+
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    count = initial
+    reads = []
+    warm = False
+
+    def label(i, *args):
+        reads[-1][0] += 1
+        return "Cutoff" if i == 0 else f"Macro {i}"
+
+    def value(i, *args):
+        reads[-1][1] += 1
+        return .25 if not warm else .75
+
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *args: "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *args: count)
+    monkeypatch.setattr(bridge.plugins, "getParamName", label)
+    monkeypatch.setattr(bridge.plugins, "getParamValue", value)
+    monkeypatch.setattr(bridge, "_param_value_string", lambda *args: "")
+
+    class Client:
+        def call(self, action, **params):
+            return self.call_batch([(action, params)])[0]["result"]
+
+        def call_batch(self, actions):
+            nonlocal count
+            reads.append([0, 0])
+            if warm and any(a in ("plugins.params", "plugins.findParam", "plugins.getParam") for a, _ in actions):
+                count = replacement
+            return [{"ok": True, "result": bridge._HANDLERS[a](p)} for a, p in actions]
+
+    client = Client()
+    first = sound_design.map_plugin_controls(client, index=0)
+    assert first["controls"]["filter_cutoff"]["value"] == .25
+    warm = True
+    reads.clear()
+    if replacement > 16384:
+        with pytest.raises(ValueError, match="16385"):
+            sound_design.map_plugin_controls(client, index=0)
+        assert reads == [[128, 128]]
+    else:
+        result = sound_design.map_plugin_controls(client, index=0)
+        assert result["controls"]["filter_cutoff"]["value"] == .75
+        assert result["from_cache"] == (initial == replacement)
+        assert reads == [[min(128, replacement - i)] * 2 for i in range(0, replacement, 128)]
+
+
 # ---- project load, changed flag, browser, snap and step edit ------------------
 
 @pytest.mark.parametrize("action,params", [

@@ -31,6 +31,11 @@ FOLLOWUP = (
     "test_sound_design.py::test_design_checks_layout_after_audition_even_on_rollback",
     "test_sound_design.py::test_failed_backup_cleans_only_its_own_audition",
 )
+BOUNDS = (
+    "test_bridge_handlers.py::test_warm_map_bounds_actual_fl_reads",
+    "test_sound_design.py::test_blank_plugin_cannot_publish_patch",
+    "test_sound_design.py::test_patch_requires_identity_before_any_undo_or_write",
+)
 
 
 def run(ref, folder, cases):
@@ -59,10 +64,15 @@ def run(ref, folder, cases):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--followup", action="store_true", help="Include the second review and its intermediate commits")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--followup", action="store_true", help="Include the second review and its intermediate commits")
+    group.add_argument("--bounds", action="store_true", help="Check callback work and blank plugin identity")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
+    if args.bounds:
+        cases = BOUNDS
+        refs = [BASE, "8c1fd97", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

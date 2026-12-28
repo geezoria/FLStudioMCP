@@ -47,7 +47,7 @@ def inventories(client, locations, *, limit=None, max_total=None):
                 name = results[2 * pos].get("name")
                 page = results[2 * pos + 1]
                 total = page.get("total")
-                if not name or type(total) is not int or total < 0:
+                if not isinstance(name, str) or not name.strip() or type(total) is not int or total < 0:
                     raise ValueError(f"No plugin or missing parameter count at {group[i]}")
                 if max_total is not None and total > max_total:
                     raise ValueError(f"Cannot capture all {total} plugin parameters (limit {max_total})")

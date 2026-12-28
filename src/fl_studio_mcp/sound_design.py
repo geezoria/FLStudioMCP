@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import path_guard, paths
-from .plugin_reads import checked_batch, inventories, validate_param
+from .plugin_reads import inventories, validate_param
 
 # ---------------------------------------------------------------------------
 # Canonical 24-control synth/FX ontology + prioritized matching rules
@@ -460,35 +460,20 @@ def map_plugin_controls(
 ) -> dict[str, Any]:
     """Reuse classification only if all labels, including previously unmapped ones, still match."""
     loc = dict(index=index, slot=slot, location=location)
-    cache = {} if refresh else _load_cache()
-    if cache:
-        identity, count = checked_batch(client, [("plugins.name", loc), ("plugins.paramCount", loc)])
-        name = str(identity.get("name") or "").strip()
-        total = count.get("count")
-        entry = cache.get(f"{_ONTOLOGY_VERSION}::{name}::{total}") or {}
-        mapped = entry.get("controls")
-        if mapped and type(total) is int and 0 < total <= 512 and len(mapped) <= 30:
-            # findParam returns all labels without formatting all display strings.
-            # Bound this fast path. For large plugins use regular 128-row pages.
-            actions = [("plugins.name", loc), ("plugins.findParam", dict(loc, name_contains=""))]
-            actions.extend(("plugins.params", dict(loc, offset=p["idx"], limit=1)) for p in mapped.values())
-            identity, labels, *pages = checked_batch(client, actions)
-            matches = labels.get("matches") or []
-            if (identity.get("name", "").strip() == name and len(matches) == total
-                    and all(p.get("idx") == i and isinstance(p.get("name"), str) for i, p in enumerate(matches))
-                    and _layout(matches) == entry.get("layout")):
-                rows = []
-                for info, page in zip(mapped.values(), pages, strict=True):
-                    if page.get("total") != total or len(page.get("params", [])) != 1:
-                        raise ValueError("Incomplete or changed plugin parameter list")
-                    item = page["params"][0]
-                    validate_param(item, info["idx"])
-                    if item["name"].strip() != info["name"]:
-                        break
-                    rows.append(item)
-                else:
-                    return _control_map(loc, name, total, rows, mapped)
-    return _control_map(loc, *_inventory(client, loc))
+    # A previous count cannot bound another callback. Read labels and live
+    # values together in 128-row pages, including on classification hits.
+    name, total, rows = _inventory(client, loc)
+    if not refresh and rows:
+        entry = _load_cache().get(f"{_ONTOLOGY_VERSION}::{name}::{total}")
+        if isinstance(entry, dict) and entry.get("layout") == _layout(rows):
+            mapped = entry.get("controls")
+            if isinstance(mapped, dict) and all(
+                isinstance(info, dict) and type(i := info.get("idx")) is int
+                and 0 <= i < total and rows[i]["name"] == info.get("name")
+                for info in mapped.values()
+            ):
+                return _control_map(loc, name, total, rows, mapped)
+    return _control_map(loc, name, total, rows)
 
 
 def plan_shape_sound(
@@ -734,7 +719,10 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
             raise ValueError(error or f"No plugin loaded at {location} index={index} slot={slot}")
         layout = None
     for snap in snapshots:
-        if snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
+        saved = snap.get("plugin")
+        if not isinstance(saved, str) or not saved.strip():
+            raise ValueError("Missing plugin name in patch. Capture a named plugin before applying it.")
+        if live_name.casefold() != saved.strip().casefold():
             raise ValueError(
                 f"Target plugin mismatch: snapshot {snap.get('name')!r} is for {snap['plugin']!r}, "
                 f"but {location} index={index} slot={slot} hosts {live_name!r}."

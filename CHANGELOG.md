@@ -9,7 +9,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 - Bridge installation keeps the file-copy receipt and reports incomplete MIDI setup with recovery steps when a port or controller assignment fails.
 
-- Patch snapshots read values and control labels together. Cached mappings check live labels before use and incomplete reads fail instead of substituting zero. Restore and morph check the live parameter order against new snapshots. Existing snapshots remain readable.
+- Patch snapshots read values and control labels together. Cached mappings check live labels in pages of 128 and incomplete reads fail instead of substituting zero. Restore and morph require a plugin name and check the live parameter order against new snapshots. Existing named snapshots remain readable.
 - Sound design and variations recheck control positions across auditions and before rollback. Failed sound shaping cleans its temporary recordings. A failed design backup now stops the edit.
 
 - Compact named targets wake idle FL sessions and include inserts whose names start with "Insert ". Two names in one call share a single lookup.

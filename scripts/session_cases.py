@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-SESSION_CASES = ("edit", "sketch", "sketch-fallback", "checkpoint", "patch", "requests", "guard", "revisions", "idle", "catalog", "trace")
+SESSION_CASES = ("edit", "sketch", "sketch-fallback", "checkpoint", "patch", "map", "requests", "guard",
+                 "revisions", "idle", "catalog", "trace")
 
 
 def count_tokens(metrics):
@@ -128,6 +129,19 @@ def _live(case, held):
         client.ping()
         with patch.object(client, "_exchange", wraps=client._exchange) as rpc:
             now = time.perf_counter()
+            if case == "map":
+                target = dict(index=4) if held else dict(index=1, slot=0, location="mixer")
+                first = sound_design.map_plugin_controls(client, **target)
+                ready = time.perf_counter()
+                cold_calls = rpc.call_count
+                again = sound_design.map_plugin_controls(client, **target)
+                end = time.perf_counter()
+                assert first["controls"] and not first["from_cache"]
+                assert again == dict(first, from_cache=True)
+                assert first["plugin"].lower() == ("3x osc" if held else "fruity parametric eq 2")
+                return {"session_ms": (end - now) * 1000, "cold_ms": (ready - now) * 1000,
+                        "warm_ms": (end - ready) * 1000, "exchanges": rpc.call_count,
+                        "warm_exchanges": rpc.call_count - cold_calls}, _digest([first, again])
             if case == "checkpoint":
                 tracks = [1, 2] if held else [1, 2, 3, 4]
                 data = mix_session.capture(track_indices=tracks)
@@ -340,7 +354,7 @@ def session_case(case, held, folder):
         return _sketch_fallback(folder)
     if case in {"edit", "sketch"}:
         return _project(case, held, folder)
-    if case in {"checkpoint", "patch"}:
+    if case in {"checkpoint", "patch", "map"}:
         return _live(case, held)
     if case == "idle":
         return asyncio.run(_idle())

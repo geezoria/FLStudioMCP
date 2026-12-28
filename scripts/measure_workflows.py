@@ -24,6 +24,7 @@ else:
 
 BASE = "b5b31c7a7e622130e8ed2efbbec019845a03f7f9"
 CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live", *SESSION_CASES)
+LIVE_CASES = {"live", "checkpoint", "patch", "idle", "map"}
 # Ambiguous operations with an explicit target, plus requests where a generic list
 # or color rule would get in the way. Each line is a separate producer request.
 TUNE = """
@@ -471,7 +472,7 @@ def worker(case, held, folder):
 
     if not os.environ.get("FLMCP_BENCH_ROOT") or Path(os.environ["FLMCP_BENCH_ROOT"]) != folder:
         raise RuntimeError("Run the driver without --worker to create a disposable workspace")
-    if case not in {"live", "checkpoint", "patch", "idle"} and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
+    if case not in LIVE_CASES and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
         raise RuntimeError("Expected an isolated user data folder")
     assert (
         Path(fl_studio_mcp.__file__).resolve().parents[1]
@@ -525,7 +526,7 @@ def run(case, held, source, folder):
     )
     env.update(FLMCP_PLUGIN_MAP_CACHE=str(folder / "map.json"), FLMCP_PATCH_STORE_DIR=str(folder / "patches"),
                FLMCP_CHECKPOINT_DIR=str(folder / "checkpoints"))
-    if case not in {"live", "checkpoint", "patch", "idle"}:
+    if case not in LIVE_CASES:
         env.update(
             FLMCP_USER_DATA_DIR=str(folder.resolve()),
             FLMCP_BRIDGE_DIR=str(folder / "bridge"),

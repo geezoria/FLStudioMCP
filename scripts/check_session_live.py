@@ -86,12 +86,19 @@ async def check(pid, synth=None):
         path.write_text(json.dumps(other), encoding="utf-8")
         await call(patch_tool, dry_run=False, failure=True, **args)
         await call(patch_tool, action="restore", name="EQ2-copy", dry_run=False, failure=True, **loc)
+        other["layout_sha256"] = patch["layout_sha256"]
+        other["plugin"] = ""
+        path.write_text(json.dumps(other), encoding="utf-8")
+        await call(patch_tool, dry_run=False, failure=True, **args)
+        await call(patch_tool, action="restore", name="EQ2-copy", dry_run=False, failure=True, **loc)
+        await call(patch_tool, action="snapshot", name="EQ2-before", **loc)
+        assert sound_design.load_patch_snapshot("EQ2-before")["params"] == patch["params"]
         restore = dict(action="restore", name="EQ2", **loc)
         assert (await call(patch_tool, **restore))["dry_run"]
         assert (await call(patch_tool, dry_run=False, **restore))["applied_count"] == patch["param_count"]
         await call(patch_tool, action="snapshot", name="EQ2-after", **loc)
         assert sound_design.load_patch_snapshot("EQ2-after")["params"] == patch["params"]
-        print("PASS live layout rejection, restore and parameter readback", flush=True)
+        print("PASS live layout and identity rejection, restore and parameter readback", flush=True)
 
         if synth is not None:
             target = dict(index=synth)
