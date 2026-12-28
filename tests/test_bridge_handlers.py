@@ -1016,6 +1016,31 @@ def test_eq_real_units_readback_and_normalized_compatibility(monkeypatch):
     assert r["ok"] is False and state == before
 
 
+@pytest.mark.parametrize(("version", "api"), [
+    ("Producer Edition v26.2.0 [build 5858]", 45),
+    ("Producer Edition v26.2.3 [build 5893]", 46),
+    (None, 46),
+])
+@pytest.mark.parametrize(("hz", "refresh"), [(50, 2), (880, 3), (620, 4)])
+def test_eq_frequency_with_partial_readback(monkeypatch, version, api, hz, refresh):
+    """A MIDI callback can straddle a refresh of the audio engine."""
+    m = bridge.mixer
+    written = []
+    monkeypatch.setattr(bridge.ui, "getVersion", lambda: version)
+    monkeypatch.setattr(bridge.general, "getVersion", lambda: api)
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(m, "setEqFrequency", lambda t, b, x: written.append(x), raising=False)
+
+    def read(t, b, mode=0):
+        x = written[refresh - 1] if len(written) >= refresh else written[1] if len(written) >= 2 else .2
+        return 10 + 159.9 * (101 ** x - 1) if mode else x
+
+    monkeypatch.setattr(m, "getEqFrequency", read)
+    bridge._execute("mixer.setEQBand", {"track": 1, "band": 0, "freq_hz": hz})
+    assert 10 + 159.9 * (101 ** written[-1] - 1) == pytest.approx(hz)
+    assert len(written) == 1
+
+
 def test_set_eq_band_handles_fl262_lagged_readback(monkeypatch):
     """FL Studio 26.2 [build 5858] lags mixer.getEq* getters until the callback ends."""
     m = bridge.mixer

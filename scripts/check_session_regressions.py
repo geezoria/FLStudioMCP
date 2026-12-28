@@ -102,6 +102,7 @@ if __name__ == "__main__":
     group.add_argument("--units", action="store_true", help="Check EQ step limits through real read handlers")
     group.add_argument("--semantic", action="store_true", help="Verify actual normalized values after a shape edit")
     group.add_argument("--capture", action="store_true", help="Exercise locked and lost recordings during capture")
+    group.add_argument("--builtin-eq", action="store_true", help="Exercise partially lagging mixer EQ readbacks")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -146,6 +147,9 @@ if __name__ == "__main__":
         cases = ("test_sound_design.py::test_locked_audition_does_not_replace_failure",
                  "test_sound_design.py::test_audition_lost_at_note_off")
         refs = [BASE, "37ed74a", args.head]
+    if args.builtin_eq:
+        cases = ("test_bridge_handlers.py::test_eq_frequency_with_partial_readback",)
+        refs = [BASE, "43edcc5", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

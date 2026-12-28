@@ -2020,6 +2020,16 @@ def _eq_freq_position(hz):
     return math.log(1.0 + (hz - 10.0) / 159.9) / math.log(101.0)
 
 
+def _lagged_eq_frequency():
+    # 26.2.0 still reports API 45, like 26.1.7 with synchronous readback.
+    api = _safe(lambda: general.getVersion())
+    if isinstance(api, int) and api >= 46:
+        return True
+    version = _safe(lambda: ui.getVersion())
+    match = re.search(r"(?<!\d)26\.(\d+)", version) if isinstance(version, str) else None
+    return bool(match and int(match.group(1)) >= 2)
+
+
 def h_mixer_set_eq_band(p):
     tr = _mixer_track(p["track"])
     band = int(p["band"])
@@ -2043,7 +2053,17 @@ def h_mixer_set_eq_band(p):
                           ("bandwidth", "setEqBandwidth")):
         if p.get(field) is not None and not hasattr(mixer, setter):
             return _unsupported("Writing mixer EQ", "mixer." + setter)
-    if p.get("freq_hz") is not None:
+    if p.get("freq_hz") is not None and _lagged_eq_frequency():
+        # A partial refresh during bisection can leave FL at 10 or 16000 Hz.
+        # The server reads the applied result on the next callback.
+        try:
+            hz = mixer.getEqFrequency(tr, band, 1)
+        except TypeError:
+            hz = None
+        if hz is None:
+            return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
+        mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
+    elif p.get("freq_hz") is not None:
         original_freq = mixer.getEqFrequency(tr, band)
 
         def frequency_at(value):
@@ -2065,8 +2085,7 @@ def h_mixer_set_eq_band(p):
                 return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
             mixer.setEqFrequency(tr, band, found[0])
         else:
-            # FL Studio 26.2+ lags mixer.getEqFrequency until after the callback ends,
-            # so probing 0.0 and 1.0 returns the same pre-edit Hz. Use FL's exact law.
+            # Keep the fallback for a host without a recognizable version.
             mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
     elif p.get("frequency") is not None:
         mixer.setEqFrequency(tr, band, float(p["frequency"]))
