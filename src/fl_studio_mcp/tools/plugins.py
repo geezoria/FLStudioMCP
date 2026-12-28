@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
+from contextlib import ExitStack
 import logging
 import math
 import os
@@ -1491,46 +1491,42 @@ def register(tools: ToolRegistrar) -> None:
             or getattr(aud_fn, "__name__", None) != "audition_channel_sound"
             or hasattr(aud_fn, "__wrapped__")
         )
-        aud_dir = Path(tempfile.gettempdir()) / "fLMCP_auditions"
-
-        before_audio = None
-        if audition and eff_location == "channel":
-            if aud_patched:
-                before_audio = aud_fn(client, channel=eff_index, note=audition_note)
-            else:
-                before_audio = _audition_channel_with_wav(
-                    client,
-                    channel=eff_index,
-                    note=audition_note,
-                    output_path=aud_dir / f"shape_{intent}_{run_tag}_before.wav",
+        with ExitStack() as cleanup:
+            def capture(stage):
+                if not audition or eff_location != "channel":
+                    return None
+                if aud_patched:
+                    return aud_fn(client, channel=eff_index, note=audition_note)
+                directory = Path(tempfile.gettempdir()) / "fLMCP_auditions"
+                directory.mkdir(parents=True, exist_ok=True)
+                output = directory / f"shape_{intent}_{run_tag}_{stage}.wav"
+                if output.exists():
+                    raise FileExistsError(output)
+                # Own only the generated destination. A capture backend can
+                # return a path to an unrelated recording.
+                cleanup.callback(output.unlink, missing_ok=True)
+                return _audition_channel_with_wav(
+                    client, channel=eff_index, note=audition_note, output_path=output,
                 )
 
-        # Audition can take seconds. Check the planned labels and values against
-        # the backup immediately before creating undo and dispatching any edits.
-        backup = sound_design.save_patch_snapshot(
-            client,
-            f"pre-shape-{intent}-{run_tag}",
-            index=eff_index,
-            slot=eff_slot,
-            location=eff_location,
-            mapped_only=True,
-            expected_map=mapped,
-        )
-        client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
-        applied_legacy = sound_design.apply_param_changes(
-            client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"]
-        )
-        after_audio = None
-        if audition and eff_location == "channel":
-            if aud_patched:
-                after_audio = aud_fn(client, channel=eff_index, note=audition_note)
-            else:
-                after_audio = _audition_channel_with_wav(
-                    client,
-                    channel=eff_index,
-                    note=audition_note,
-                    output_path=aud_dir / f"shape_{intent}_{run_tag}_after.wav",
-                )
+            before_audio = capture("before")
+            # Audition can take seconds. Check the planned labels and values against
+            # the backup immediately before creating undo and dispatching any edits.
+            backup = sound_design.save_patch_snapshot(
+                client,
+                f"pre-shape-{intent}-{run_tag}",
+                index=eff_index,
+                slot=eff_slot,
+                location=eff_location,
+                mapped_only=True,
+                expected_map=mapped,
+            )
+            client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
+            applied_legacy = sound_design.apply_param_changes(
+                client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"]
+            )
+            after_audio = capture("after")
+            cleanup.pop_all()  # Successful calls return the media paths.
 
         result: dict[str, Any] = {
             **plan,
@@ -2152,47 +2148,24 @@ def register(tools: ToolRegistrar) -> None:
             return _live_audition()
 
         backup_name: str | None = None
-        baseline_restore = [
-            {"param": int(spec["idx"]), "after": float(spec["value"])}
-            for spec in controls.values()
-        ]
+        baseline_patch = None
+        loc = dict(index=eff_index, slot=eff_slot, location=eff_location)
+        baseline = {int(spec["idx"]): float(spec["value"]) for spec in controls.values()}
         if not dry_run:
             import secrets
 
             run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
-            try:
-                snap_kwargs: dict[str, Any] = {
-                    "index": eff_index,
-                    "slot": eff_slot,
-                    "location": eff_location,
-                    "mapped_only": False,
-                }
-                extra_ctrl_params = {
-                    int(spec["idx"]): float(spec["value"])
-                    for spec in controls.values()
-                }
-                try:
-                    sig = inspect.signature(sound_design.save_patch_snapshot)
-                    has_extra = "extra_params" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    has_extra = False
-                if has_extra:
-                    snap_kwargs["extra_params"] = extra_ctrl_params
-                snap = sound_design.save_patch_snapshot(
-                    client,
-                    f"pre-design-{run_tag}",
-                    **snap_kwargs,
-                )
-                backup_name = str(snap.get("name") or f"pre-design-{run_tag}")
-            except Exception as exc:
-                log.debug("Could not persist pre-design snapshot file: %s", exc)
-                backup_name = f"in-memory-{run_tag}"
-            try:
-                client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
-            except Exception:
-                log.debug("project.saveUndo skipped before closed-loop design", exc_info=True)
+            snap = sound_design.save_patch_snapshot(
+                client, f"pre-design-{run_tag}", **loc, extra_params=baseline,
+                expected_targets=(plugin_name, controls),
+            )
+            backup_name = snap["name"]
+            if snap.get("path"):
+                baseline_patch = sound_design.load_patch_snapshot(backup_name)
+                baseline = {i: float(baseline_patch["params"][str(i)]) for i in baseline}
+                for spec in controls.values():
+                    spec["value"] = baseline[int(spec["idx"])]
+            client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
 
         # Support both `sound_design` canonical group names and raw `plugin_semantics` group names in `lock_groups`.
         eff_lock_groups = list(lock_groups) if lock_groups else None
@@ -2215,9 +2188,11 @@ def register(tools: ToolRegistrar) -> None:
                         eff_lock_groups.append(ctrl_key)
 
         def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
-            applied = sound_design.apply_param_changes(
-                client, index=eff_index, slot=eff_slot, location=eff_location, changes=changes,
-            )
+            # Auditions may take seconds. Never use an old control index on
+            # a different layout, even to roll back a failed iteration.
+            if baseline_patch is not None:
+                sound_design.check_patch_target(client, baseline_patch, **loc)
+            applied = sound_design.apply_param_changes(client, **loc, changes=changes)
             return {"ok": all(r.get("ok", True) for r in applied), "applied": applied}
 
         try:
@@ -2232,16 +2207,9 @@ def register(tools: ToolRegistrar) -> None:
             )
         except Exception as exc:
             rollback_ok = False
-            if not dry_run and baseline_restore:
+            if not dry_run and baseline:
                 try:
-                    rb = sound_design.apply_param_changes(
-                        client,
-                        index=eff_index,
-                        slot=eff_slot,
-                        location=eff_location,
-                        changes=baseline_restore,
-                    )
-                    rollback_ok = all(r.get("ok", True) for r in rb)
+                    rollback_ok = _apply_fn([{"param": i, "after": v} for i, v in baseline.items()])["ok"]
                 except Exception:
                     log.debug("Baseline restore after closed-loop failure failed", exc_info=True)
             return {

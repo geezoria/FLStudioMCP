@@ -2049,12 +2049,16 @@ def generate_plugin_variations(
         }
 
     base_name = _tagged_snap_name(f"_{tag}_base")
-    sound_design.save_patch_snapshot(client, base_name, index=index, slot=slot, location=location, expected_map=mapped)
+    loc = dict(index=index, slot=slot, location=location)
+    sound_design.save_patch_snapshot(client, base_name, **loc, expected_map=mapped)
+    baseline = sound_design.load_patch_snapshot(base_name)
+    base_values = {i: float(baseline["params"][str(i)]) for i in base_values}
     client.call("project.saveUndo", name=f"fLMCP variations {plugin}")
 
     def _restore_baseline() -> int:
         if not touched:
             return 0
+        sound_design.check_patch_target(client, baseline, **loc)
         reset = [{"param": p, "after": base_values[p]} for p in sorted(touched)]
         applied_reset = sound_design.apply_param_changes(
             client, index=index, slot=slot, location=location, changes=reset,
@@ -2068,6 +2072,8 @@ def generate_plugin_variations(
 
     try:
         for i in range(1, count + 1):
+            if i > 1:
+                sound_design.check_patch_target(client, baseline, **loc)
             seed = int(seed_base) + i
             plan = sound_design.plan_mutate_patch(mapped, amount=float(amount), seed=seed, lock_groups=lock_groups)
             changes = plan["changes"]

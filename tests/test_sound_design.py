@@ -367,3 +367,94 @@ def test_legacy_patch_without_layout_still_restores(tmp_path, monkeypatch):
     client.params[7]["value"] = .01
     assert variations.restore_snapshot(client, "lead", index=0)["ok"]
     assert client.params[7]["value"] == .5
+
+
+def _late_cutoff(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    client.params = [{"idx": i, "value": .5, "name": ""} for i in range(2049)]
+    client.params[0].update(name="Master Vol", value=.12)
+    client.params[-1].update(name="Filter 1 Cutoff", value=.25)
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+
+    def swap():
+        client.params[0].update(name="Filter 1 Cutoff", value=.25)
+        client.params[-1].update(name="Master Vol", value=.12)
+
+    return client, swap
+
+
+@pytest.mark.parametrize("when", ["baseline", "capture"])
+def test_variations_reject_reassigned_controls(tmp_path, monkeypatch, when):
+    client, swap = _late_cutoff(tmp_path, monkeypatch)
+    original = sound_design.save_patch_snapshot
+
+    def save(client, name, **kwargs):
+        if when == "baseline" and name.endswith("_base"):
+            swap()
+        return original(client, name, **kwargs)
+
+    monkeypatch.setattr(sound_design, "save_patch_snapshot", save)
+    with pytest.raises(ValueError, match="layout|changed after planning"):
+        variations.generate_plugin_variations(
+            call_bridge=client, index=0, count=2, store=variations.TakesStore(),
+            capture_fn=lambda *args, **kwargs: swap() if when == "capture" else None,
+        )
+    assert client.params[-1]["value"] == .12
+
+
+@pytest.mark.parametrize("swap_at", [1, 2, "shorter"])
+def test_design_checks_layout_after_audition_even_on_rollback(tmp_path, monkeypatch, swap_at):
+    client, swap = _late_cutoff(tmp_path, monkeypatch)
+    calls = []
+
+    def audition(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == swap_at:
+            swap()
+        if swap_at == "shorter":
+            client.params = client.params[:1]
+        return {"ok": True, "silent": len(calls) > 1, "centroid_hz": 500., "attack_ms": 90.,
+                "sub_ratio": .35, "high_ratio": .12, "crest_db": 7., "stereo_width": .2}
+
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            result = await mcp.call_tool("fl_plugins", {"action": "design_to_target", "args": {
+                "channel": 0, "intent": "bright_lead", "max_iterations": 2, "dry_run": False}})
+            assert len(calls) == (1 if swap_at == "shorter" else swap_at)
+            assert client.params[-1]["value"] == .12
+            assert result.is_error or not result.structured_content["ok"]
+            assert "layout" in str(result.content).lower()
+            assert not (result.structured_content or {}).get("rolled_back_to_best")
+
+    run(exercise)
+
+
+def test_failed_backup_cleans_only_its_own_audition(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    client = FakeSynthClient()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    monkeypatch.setattr(plugin_tools.tempfile, "gettempdir", lambda: str(tmp_path))
+    other = tmp_path / "fLMCP_auditions" / "other.wav"
+    other.parent.mkdir()
+    other.write_bytes(b"keep")
+
+    def audition(*args, output_path, **kwargs):
+        output_path.write_bytes(b"scratch")
+        return {"path": str(other)}
+
+    monkeypatch.setattr(plugin_tools, "_audition_channel_with_wav", audition)
+    monkeypatch.setattr(sound_design, "save_patch_snapshot", Mock(side_effect=PermissionError("read-only")))
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            reply = await mcp.call_tool("fl_plugins", {"action": "shape_sound", "args": {
+                "index": 0, "intent": "brighter", "dry_run": False, "audition": True}})
+            assert reply.is_error and "read-only" in reply.content[0].text
+
+    run(exercise)
+    assert other.read_bytes() == b"keep"
+    assert list(other.parent.rglob("*.wav")) == [other]

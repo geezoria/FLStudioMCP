@@ -26,9 +26,14 @@ CASES = (
     "test_sound_design.py::test_shape_rejects_layout_change_between_plan_and_backup",
     "test_sound_design.py::test_changed_layout_cannot_retarget_a_saved_patch",
 )
+FOLLOWUP = (
+    "test_sound_design.py::test_variations_reject_reassigned_controls",
+    "test_sound_design.py::test_design_checks_layout_after_audition_even_on_rollback",
+    "test_sound_design.py::test_failed_backup_cleans_only_its_own_audition",
+)
 
 
-def run(ref, folder):
+def run(ref, folder, cases):
     tests = Path(__file__).resolve().parents[1] / "tests"
     source = snapshot(ref, folder / "tree")
     report = folder / "result.xml"
@@ -43,7 +48,7 @@ def run(ref, folder):
                     "assert pathlib.Path(m.__file__).resolve().parents[1] == pathlib.Path(sys.argv[1])",
                     str(source)], cwd=folder, env=env, check=True)
     proc = subprocess.run([sys.executable, "-m", "pytest", "-qo", "pythonpath=", "--tb=short",
-                           f"--junitxml={report}", *(str(tests / case) for case in CASES)], cwd=folder, env=env)
+                           f"--junitxml={report}", *(str(tests / case) for case in cases)], cwd=folder, env=env)
     if proc.returncode not in (0, 1):
         proc.check_returncode()
     rows = ET.parse(report).findall(".//testcase")
@@ -54,11 +59,17 @@ def run(ref, folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--followup", action="store_true", help="Include the second review and its intermediate commits")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
-        before = run(BASE, Path(old))
-        after = run(args.head, Path(new))
-    assert before.keys() == after.keys()
-    for name in before:
-        print(name, before[name], "->", after[name])
-    assert all(after.values())
+    cases = CASES + FOLLOWUP if args.followup else CASES
+    refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
+    results = []
+    for ref in refs:
+        with tempfile.TemporaryDirectory() as folder:
+            results.append(run(ref, Path(folder), cases))
+    assert all(r.keys() == results[0].keys() for r in results)
+    for name in results[0]:
+        print(name, " -> ".join(str(r[name]) for r in results))
+    for ref, row in zip(refs, results):
+        print(ref, sum(row.values()), "/", len(row))
+    assert all(results[-1].values())

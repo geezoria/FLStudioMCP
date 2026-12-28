@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from unittest.mock import patch as replace
 
 
 def scratch(pid):
@@ -21,17 +22,20 @@ def scratch(pid):
         raise RuntimeError("Expected the supplied scratch PID with PassTwoBench.flp open")
 
 
-async def check(pid):
+async def check(pid, synth=None):
     from mcp.client import Client
     from fl_studio_mcp import bridge_client, mix_session, sound_design
     from fl_studio_mcp.server import build_app
 
     scratch(pid)
     async with Client(build_app(toolsets="all")) as client:
-        async def call(name, /, *, failure=False, **args):
+        async def call(name, /, *, failure=False, allow_silent=False, **args):
             scratch(pid)
             result = await client.call_tool(name, args)
             data = result.structured_content or {}
+            if (allow_silent and data.get("ok") is False and data.get("iterations_used") == 0
+                    and "Baseline audition captured silence" in str(data.get("error"))):
+                return data
             failed = bool(result.is_error or data.get("ok") is False or data.get("error"))
             if failed != failure:
                 raise RuntimeError(f"{name}: {str(result.content)[:350]}")
@@ -89,6 +93,40 @@ async def check(pid):
         assert sound_design.load_patch_snapshot("EQ2-after")["params"] == patch["params"]
         print("PASS live layout rejection, restore and parameter readback", flush=True)
 
+        if synth is not None:
+            target = dict(index=synth)
+            saved = await call(patch_tool, action="snapshot", name="Osc", **target)
+            assert saved["plugin"].lower() == "3x osc"
+            baseline = sound_design.load_patch_snapshot("Osc")
+            for operation, kwargs in (
+                ("plugin_shape_sound", dict(index=synth, intent="brighter", audition=True)),
+                ("plugin_variations", dict(index=synth, count=2)),
+                ("plugin_design_to_target", dict(channel=synth, intent="bright_lead",
+                                                 backend="wasapi_process", device=str(pid), max_iterations=2)),
+            ):
+                try:
+                    result = await call(operation, dry_run=False, allow_silent=operation == "plugin_design_to_target",
+                                        **kwargs)
+                    if result.get("ok") is False:
+                        print("BLOCKED actual design audition", result["error"], flush=True)
+                        await call(patch_tool, action="snapshot", name="Silent", **target)
+                        assert sound_design.load_patch_snapshot("Silent")["params"] == baseline["params"]
+                        # Exercise the live read, write and rollback even on ASIO systems
+                        # with no process loopback. Keep this separate from capture proof.
+                        features = dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                                        sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+                        with replace.object(sound_design, "audition_channel_sound", return_value=features):
+                            result = await call(operation, dry_run=False, **kwargs)
+                        assert result["iterations_used"] and result["rolled_back_to_best"]
+                        operation += " (synthetic features, real controls)"
+                    assert result.get("backup_snapshot") or result.get("baseline_snapshot")
+                    print("PASS", operation, result.get("iterations_used", result.get("count", "")), flush=True)
+                finally:
+                    await call(patch_tool, action="restore", name="Osc", dry_run=False, **target)
+                await call(patch_tool, action="snapshot", name="Osc-after", **target)
+                assert sound_design.load_patch_snapshot("Osc-after")["params"] == baseline["params"]
+            print("PASS 3x Osc readbacks", baseline["param_count"], flush=True)
+
         original = (await call("pattern_current"))["index"]
         index = (await call("pattern_create", name="PassTwo restore"))["index"]
         target = dict(channel=0, pattern=index)
@@ -117,11 +155,13 @@ async def check(pid):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch-pid", type=int, required=True)
+    parser.add_argument("--synth", type=int, help="3x Osc index to exercise with FL-only capture")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Use normal Python mode to keep all assertions")
     with tempfile.TemporaryDirectory() as folder:
+        tempfile.tempdir = folder
         for key in ("STATE_DIR", "CHECKPOINT_DIR", "PATCH_STORE_DIR", "PLUGIN_MAP_CACHE"):
             os.environ["FLMCP_" + key] = str(Path(folder) / key)
         os.environ["FLMCP_JOURNAL_PERSIST"] = "0"
-        asyncio.run(check(args.scratch_pid))
+        asyncio.run(check(args.scratch_pid, args.synth))

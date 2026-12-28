@@ -607,6 +607,28 @@ def apply_param_changes(
 # Patch snapshots, seeded mutations, and smooth A/B morphing
 # ---------------------------------------------------------------------------
 
+def _supplemental_targets(client, loc, indices):
+    """Some adapters expose sparse semantic IDs only on a direct parameter scan."""
+    found = {}
+    offset = 0
+    while indices - found.keys() and offset < 16384:
+        page = client.call("plugins.params", **loc, offset=offset, limit=128)
+        if page.get("ok") is False:
+            raise ValueError(f"Cannot confirm plugin layout: {page.get('error')}")
+        items = page.get("params") or []
+        for item in items:
+            i = item.get("idx")
+            if i in indices:
+                validate_param(item, i)
+                found[i] = item
+        offset += len(items)
+        if len(items) < 128 or offset >= page.get("total", 16384):
+            break
+    if indices != found.keys():
+        raise ValueError("Plugin layout changed. Some controls are no longer available.")
+    return found
+
+
 def save_patch_snapshot(
     client: Any,
     name: str,
@@ -617,6 +639,7 @@ def save_patch_snapshot(
     mapped_only: bool = False,
     extra_params: dict[int | str, float] | None = None,
     expected_map: dict[str, Any] | None = None,
+    expected_targets: tuple[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe, path = _resolve_confined_patch_path(name, mode="write")
@@ -627,6 +650,22 @@ def save_patch_snapshot(
         mapped[key] != expected_map[key] for key in ("plugin", "param_count", "controls")
     ):
         raise ValueError("Plugin controls changed after planning. No edits applied. Preview the sound again.")
+    supplemental = {}
+    if expected_targets is not None:
+        expected_name, targets = expected_targets
+        by_id = {int(spec["idx"]): spec for spec in targets.values()}
+        missing = {i for i in by_id if not 0 <= i < total}
+        if missing:
+            supplemental = _supplemental_targets(client, loc, missing)
+        # Design blends two ontologies. Check actual controls, not the
+        # classifiers' keys or their different rounding conventions.
+        if expected_name != plugin_name:
+            raise ValueError("Plugin changed during audition. Preview again.")
+        for i, spec in by_id.items():
+            row = supplemental[i] if i in missing else inventory[i]
+            if (row["name"].strip() != spec["name"].strip()
+                    or spec["value"] not in (round(row["value"], 4), round(row["value"], 6))):
+                raise ValueError("Plugin layout or control values changed during audition. Preview again.")
     if mapped_only:
         params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
     else:
@@ -644,6 +683,8 @@ def save_patch_snapshot(
             if math.isfinite(val_f) and key_str not in params:
                 params[key_str] = round(val_f, 5)
 
+    if supplemental:
+        params.update({str(i): round(row["value"], 5) for i, row in supplemental.items()})
     payload = {
         "name": safe,
         "plugin": plugin_name,
@@ -656,6 +697,8 @@ def save_patch_snapshot(
         "controls": mapped["controls"],
         "params": params,
     }
+    if supplemental:
+        payload["extra_labels"] = {str(i): row["name"] for i, row in supplemental.items()}
     _atomic_write_json(path, payload)
     return {
         "ok": True,
@@ -699,6 +742,11 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
     if expected and (not layout or any(value != layout for value in expected)):
         raise ValueError("Plugin parameter layout differs from the saved patch. "
                          "No edits applied. Select the original plugin layout or capture a new snapshot.")
+    for snap in snapshots:
+        if extra := snap.get("extra_labels"):
+            live = _supplemental_targets(client, loc, {int(i) for i in extra})
+            if any(live[int(i)]["name"] != label for i, label in extra.items()):
+                raise ValueError("Supplemental plugin control layout changed. No edits applied.")
 
 
 def list_patch_snapshots(plugin: str | None = None) -> dict[str, Any]:
