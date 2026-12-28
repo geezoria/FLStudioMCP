@@ -101,6 +101,7 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --writes
 .venv/Scripts/python.exe scripts/check_session_regressions.py --recovery
 .venv/Scripts/python.exe scripts/check_session_regressions.py --display
+.venv/Scripts/python.exe scripts/check_session_regressions.py --readback
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -142,6 +143,14 @@ Measure-Session roundtrip --scratch-pid $owned.Id --previous 18d2c03 --pairs 13
 Measure-Session roundtrip --scratch-pid $owned.Id --previous 18d2c03 --held --pairs 3
 Measure-Session roundtrip --scratch-pid $owned.Id --previous f2b4ca0 --pairs 13
 Measure-Session roundtrip --scratch-pid $owned.Id --previous f2b4ca0 --held --pairs 3
+Measure-Session checkpoint --previous ecef5bc
+Measure-Session checkpoint --held --previous ecef5bc
+Measure-Session roundtrip --scratch-pid $owned.Id --previous ecef5bc --pairs 13
+Measure-Session roundtrip --scratch-pid $owned.Id --previous ecef5bc --held --pairs 3
+Measure-Session patch --previous ecef5bc
+Measure-Session patch --held --previous ecef5bc
+Measure-Session map --pairs 13 --previous ecef5bc
+Measure-Session map --held --pairs 13 --previous ecef5bc
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
 ```
 
@@ -168,13 +177,13 @@ the last decimal place.
 |---|---:|---:|---:|---|
 |Inspect, stage four changes, preview, commit, inspect and undo|824 / 863 / 929|235 / 260 / 301|−69.9%|Preview and rollback preserve original bytes, archive equals installed bytes|
 |Same with the house fixture|1,039 / 1,337 / 1,548|300 / 312 / 365|−76.7%|Second arrangement and project size|
-|Four-insert checkpoint, eight FX|684 / 721 / 1,122|322 / 357 / 383|−50.5%|10 → 4 bridge exchanges, same ordered data|
-|Two-insert checkpoint|352 / 368 / 393|186 / 194 / 202|−47.4%|6 → 3 exchanges|
-|Save EQ 2, reapply, read back and verify|486 / 507 / 551|282 / 301 / 315|−40.6%|13 → 7 exchanges, 36 values in both versions|
-|Map EQ 2 controls, first and repeated call together|338 / 370 / 387|108 / 116 / 120|−68.7%|8 → 2 exchanges, 36 parameters|
-|Map 3x Osc controls, first and repeated call together|374 / 399 / 418|143 / 158 / 175|−60.3%|8 → 2 exchanges, 114 parameters|
-|Save EQ 2 patch|307 / 330 / 336|63 / 68 / 77|−79.5%|8 → 1 exchanges including labels, values and a layout checksum|
-|Save Limiter patch|291 / 303 / 330|55 / 61 / 64|−80.0%|8 → 1 exchanges, different plugin|
+|Four-insert checkpoint, eight FX|400 / 417 / 455|193 / 204 / 216|−51.0%|10 → 4 bridge exchanges, same ordered data|
+|Two-insert checkpoint|251 / 264 / 274|122 / 131 / 147|−50.6%|6 → 3 exchanges|
+|Save EQ 2, reapply, read back and verify|504 / 542 / 558|312 / 325 / 337|−40.0%|13 → 7 exchanges, 36 values in both versions|
+|Map EQ 2 controls, first and repeated call together|306 / 318 / 333|109 / 112 / 116|−64.9%|8 → 2 exchanges, 36 parameters|
+|Map 3x Osc controls, first and repeated call together|350 / 369 / 441|143 / 158 / 169|−57.1%|8 → 2 exchanges, 114 parameters|
+|Save EQ 2 patch|354 / 368 / 398|65 / 73 / 77|−80.3%|8 → 1 exchanges including labels, values and a layout checksum|
+|Save Limiter patch|313 / 330 / 347|62 / 62 / 65|−81.1%|8 → 1 exchanges, different plugin|
 |8 bars, dark trap, first WAV and two more auditions|3,257 / 3,338 / 3,579|2,562 / 2,630 / 2,681|−21.2%|Same complete WAVs, reports and levels|
 |8 bars, house, same workflow|3,626 / 3,735 / 3,857|2,390 / 2,421 / 2,526|−35.2%|Same checks at both rates|
 |Optional Jam, five changes, six auditions and project build, jump up|5,097 / 5,402 / 5,574|3,711 / 3,852 / 4,161|−28.7%|13 pairs. Six distinct loop hashes, section reports, final spec and parsed project match. One earlier seven-pair repeat missed, see below|
@@ -193,22 +202,23 @@ and 187 ms after removing needless indexing. If a keyword search intervenes, tha
 index still has to be built. There is no accepted speed claim for that longer path.
 
 The map tests start after a ping with an empty classification cache. The first
-EQ map took 231 → 57 ms and the second 130 → 56 ms. With 3x Osc those were
-264 → 91 and 135 → 71 ms. The two responses match across all three versions,
-including the cache hit flag and live values. Versus 8c1fd97 the final change
+EQ map took 205 → 61 ms and the second 110 → 53 ms. With 3x Osc those were
+244 → 84 and 131 → 71 ms. The two responses match across all three versions,
+including the cache hit flag and live values. In an earlier comparison with 8c1fd97 the change
 saves a further exchange, 3 → 2 in total, but the paired session medians
 151 → 116 and 175 → 158 ms miss the 50 ms threshold. The gains in the table
-are for the whole PR. Both plugins fit in one page each. For large plugins,
+are for the whole PR. In the latest repeat the middle version ecef5bc took
+105 and 168 ms. Both plugins fit in one page each. For large plugins,
 reading every label and display value can be slower than #44's sparse lookup.
 
 The EQ round trip saves the current patch and reapplies it without an intervening
 edit. Timing includes the separate live read and comparison at snapshot precision
 (five decimal places), excluding the test harness PID check. The **restore alone**
-took 149 [144–168] → 194 [184–205] ms. Checking addresses after the first 32
-controls costs an extra exchange. The complete task at f2b4ca0 took 293 [286–318]
-ms. The display fix made no measurable difference to a successful
-round trip. Median worker peak was 36.6 MiB
-on all three. The separate direct test actually changes an EQ parameter and a
+took 161 [158–173] → 214 [195–222] ms, slower in all 13 pairs. Checking
+addresses after the first 32 controls costs an extra exchange. The complete
+task at ecef5bc took 318 [309–380] ms. The display fix made no measurable
+difference to a successful round trip. Median worker peak was 36.6 → 36.5 MiB
+and CPU time was 141 → 156 ms. The separate direct test actually changes an EQ parameter and a
 slot switch and requires the verified mixer restore to reverse both.
 
 The 3x Osc run failed the original full-coverage assertion on #44. Ten controls
@@ -216,11 +226,22 @@ had no name. The diagnostic replay records coverage separately, checks each
 saved value against FL, requires a complete candidate and compares the entire
 live readback. In each of three repetitions #44 reapplied 104/114, 6af2de7
 and 77d2a64 both 114/114. Total exchanges were 15 → 8 → 11. The three
-extra reads guard batches two through four. The repeats at 40254b2 and
-0702aa0 matched 18d2c03 on all 114 controls and 11 exchanges. No speed comparison for different
+extra reads guard batches two through four. Repeats through 835c70c
+matched 18d2c03 on all 114 controls and 11 exchanges. No speed comparison for different
 work. The unchanged values of omitted controls do not prove they were restored.
 
 ### Safety and recovery
+
+To repeat the targeted regressions in one PowerShell command, run
+
+```powershell
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+```
+
+These seven modes pass 14/118 on #44 and 118/118 on d09d7e5. The default 29 are already part of
+`--followup`. Cases deliberately include failure conditions discovered
+during review, multiple paths through shared code and positive controls.
+Use them to verify behavior, not to predict real-world failure rates.
 
 * Five distinct misspelled or unsupported top-level arguments to flat tools caused
   five unintended dispatches. All five now return a correction before dispatch.
@@ -304,6 +325,20 @@ work. The unchanged values of omitted controls do not prove they were restored.
   The live test simulated the warning in one successful response from
   FL. All 36 EQ setters ran once and the independent readback matched.
   The stock plugin did not itself throw a display error.
+* `--readback` passed 9/13 on #44, 4/13 on ecef5bc, 10/13 on 835c70c
+  and 13/13 on d09d7e5 after preserving runtime errors on a failed rollback.
+  At ecef5bc a display failure at 0.8 blocked the required layout read for
+  restoring a 0.2 patch. All four entry paths now allow a second restore
+  of all 33 controls, as on #44. The numeric value and label remain mandatory.
+  A simulated failure saving variation two now resets both controls. If the
+  label disappears or the reset is rejected, the client sees both errors
+  and the recovery snapshot name. These faults used actual handlers with
+  stubbed FL APIs. Separately, a real EQ edit, snapshot and restore with
+  display text removed from the live replies preserved all 36 values.
+  In a second live check, a simulated storage failure on take two was
+  followed by a real rejection of the reset by FL (intentionally wrong
+  plugin expectation). The exception retained both errors and the saved
+  baseline name. Explicit restore recovered all 114 synth controls.
 * In three real wake-only trials per version, resolving the channel after idle
   succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
   of the default insert also improved 0 → 3. Only the channel is the first idle
@@ -392,8 +427,8 @@ producer replies, transport framing and actual FL execution.
   It can cost a wake or a larger list. Ambiguity still fails. Ordered reads
   cover at most four 128-value pages per batch. Plugin identity and totals
   must agree across pages. Checkpoint and patch writes remain sequential.
-  Four-track worker peak stayed at 33.9 MiB and median CPU at 94 ms. Two-track
-  CPU rose from 63 to 94 ms in the latest run. Earlier runs varied in direction.
+  Four-track worker peak stayed at 33.9 MiB and median CPU went from 78 to
+  63 ms. Two-track CPU stayed at 63 ms. Earlier runs varied in direction.
   No CPU or peak figures here cover FL.
   A multi-callback read is not atomic against manual edits. A final manual
   change after the backup can still race a write. No retry of uncertain edits.
@@ -486,6 +521,7 @@ source revisions for replay with `--head` in place of HEAD in the helper.
 |`cp-strict*`, `roundtrip`, `osc-coverage`|77d2a64, middle version 6af2de7. All three servers use the same updated bridge on one disposable project after the direct checks.|
 |`cp-sentinel*`, `eq-receipt`, `osc-receipt`|40254b2, middle version 18d2c03. Same protocol with a fresh project and the 01eaffd bridge for all three servers.|
 |`eq-display`, `osc-display`|0702aa0, middle version f2b4ca0. All three use the updated 0702aa0 bridge.|
+|Series containing `-readback`|835c70c, middle version ecef5bc. All three use the updated 835c70c bridge.|
 
 An initial independent review of the entire product diff at 076ba60 **blocked**
 on seven findings. The reviewer also reproduced the saved edit improvement in
@@ -550,6 +586,21 @@ against #44. Twelve eligible prompts shared target tools with development
 cases. The wording was unseen. The executable replay checks abstention,
 while the recorded clarification wording requires manual evaluation.
 
+A seventh full review at ecef5bc confirmed all 105 earlier regression cases,
+452 selected tests, 45 extra exact audio comparisons and 74 identical
+structured search responses. It reproduced the saved edit at 801 → 194 ms
+(7/7), but **did not reproduce** the sketch speedup. In 13 pairs including
+the initial seven, 3,123 → 2,802 ms (−10.3%, 10/13) had overlapping IQRs.
+The output digests matched. Treat sketch speed as load-sensitive. These are
+independent reviewer observations, separate from the archived series. The
+review blocked on the failed second restore fixed in 835c70c. An independent
+evaluator also confirmed the sealed requests, all 300 suggestions in order,
+18 calls and the original 6/10 outcomes at ecef5bc.
+The first full local run on 835c70c had one failure in an existing test.
+A failed rollback surfaced a runtime error as a validation error. d09d7e5
+preserves the distinction. The expanded replay includes the original
+mid-apply test and checks the exception type on both new double failures.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -565,7 +616,7 @@ while the recorded clarification wording requires manual evaluation.
   do that read. Other than timestamps and the new checksum, every field must
   match. The first triples with that checksum took 400 → 82 → 79 and
   382 → 64 → 65 ms. The next reruns took 459 → 95 → 97 and 380 → 75 → 77 ms.
-  The table reports the final runs after identity validation, 330 → 69 → 68
+  After identity validation the two patch comparisons took 330 → 69 → 68
   and 303 → 62 → 61 ms. The four- and two-track checkpoints first took
   485 → 226 and 273 → 174 ms. With the original bridge the next triples took
   402 → 219 → 184 and 256 → 128 → 131 ms. Their digests match the earlier trials.
@@ -574,7 +625,10 @@ while the recorded clarification wording requires manual evaluation.
   387 ms. Guarding later batches cost 70 ms. Restore alone took 201 → 243 ms.
   After the fifth review, the corresponding triples took 721 → 371 → 357,
   368 → 190 → 194 and 754 → 442 → 451 ms. Restore alone took 228 → 288 ms.
-  The EQ repeat after the sixth review took 507 → 293 → 301 ms. EQ and
+  The EQ repeat after the sixth review took 507 → 293 → 301 ms, with
+  restore alone at 149 → 194 ms. After the seventh review checkpoints took
+  417 → 185 → 204 and 264 → 142 → 131 ms, patch saves 368 → 81 → 73 and
+  330 → 66 → 62 ms and the EQ round trip 542 → 318 → 325 ms. EQ and
   3x Osc digests matched the fifth review repeats. Earlier fixture runs
   differed across projects and matched within each comparison. These compare server
   versions on one bridge. They do not measure changing the bridge itself.
@@ -614,12 +668,12 @@ The same test passed on Windows. The log does not establish a cause. No
 threshold or test was changed in response.
 
 With the dev environment active and FL closed, the final local split was
-4,466 passed and five skipped, then 24 timing tests passed with the original
-budgets. The unpacked source distribution collected 4,495 tests and passed
+4,478 passed and five skipped, then 24 timing tests passed with the original
+budgets. The unpacked source distribution collected 4,507 tests and passed
 its five measurement tests. Both Windows shard filters and timing splits
-combined produced the same 4,495 distinct, case-sensitive test IDs once each.
+combined produced the same 4,507 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 71 new regressions were added. The first run with
+cases moved and 83 new regressions were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
