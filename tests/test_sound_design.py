@@ -824,6 +824,79 @@ def test_optional_display_during_planning(tmp_path, monkeypatch, action, change)
         assert "display temporarily unavailable" in reply.structured_content["warnings"]
 
 
+@pytest.mark.parametrize("stage", ["before", "after", "both"])
+def test_locked_audition_does_not_replace_failure(tmp_path, monkeypatch, caplog, stage):
+    from fl_studio_mcp import live_audio
+
+    client, _ = _session_synth(tmp_path, monkeypatch)
+    paths = []
+    locked = set()
+    unlink = Path.unlink
+
+    def remove(path, **kwargs):
+        if path in locked:
+            raise PermissionError("recording locked")
+        return unlink(path, **kwargs)
+
+    def listen(seconds, *, output_path, **kwargs):
+        paths.append(output_path)
+        output_path.write_bytes(b"unfinished")
+        if stage == "both" or stage == ("after" if client.writes else "before"):
+            locked.add(output_path)
+        if client.writes or stage == "before":
+            raise RuntimeError("interrupted during capture")
+        return {"ok": True, "path": str(output_path)}
+
+    monkeypatch.setattr(Path, "unlink", remove)
+    monkeypatch.setattr(live_audio, "capture_live", listen)
+    reply = _session_action("shape_sound", audition=True)
+    text = reply.content[0].text
+    assert reply.is_error and "interrupted during capture" in text, text
+    if stage == "before":
+        assert not client.writes
+    else:
+        backup, = (tmp_path / "patches").glob("pre-shape-*.json")
+        assert len(client.writes) == 2 and "2 acknowledged" in text and backup.stem in text
+    assert {p for p in paths if p.exists()} == locked
+    assert all(p.name in caplog.text for p in locked)
+
+
+@pytest.mark.parametrize("stage", ["before", "after", "both"])
+def test_audition_lost_at_note_off(tmp_path, monkeypatch, stage):
+    import wave
+    from fl_studio_mcp import live_audio
+
+    client, _ = _session_synth(tmp_path, monkeypatch)
+    trigger = client.call
+    paths = []
+    missing = []
+
+    def listen(seconds, *, output_path, **kwargs):
+        with wave.open(str(output_path), "wb") as stream:
+            stream.setparams((1, 2, 44100, 0, "NONE", ""))
+            stream.writeframes(bytes(2048))
+        paths.append(output_path)
+        return {"ok": True, "path": str(output_path)}
+
+    def call(action, **p):
+        if action == "channels.triggerNote" and p["velocity"] == 0:
+            if stage == "both" or stage == ("after" if client.writes else "before"):
+                paths[-1].unlink()
+                missing.append(paths[-1])
+        return trigger(action, **p)
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(live_audio, "capture_live", listen)
+    reply = _session_action("shape_sound", audition=True)
+    assert not reply.is_error and len(client.writes) == len(paths) == 2
+    data = reply.structured_content
+    assert data["ok"] and len(data["warnings"]) == len(missing) > 0
+    for key, path in zip(("audition_before", "audition_after"), paths, strict=True):
+        assert data[key]["ok"] == path.exists()
+        if path in missing:
+            assert data[key]["path"] is None and any(path.name in msg for msg in data["warnings"])
+
+
 def test_missing_shape_media_is_reported(tmp_path, monkeypatch):
     client, _ = _session_synth(tmp_path, monkeypatch)
     paths = [tmp_path / "before.wav", tmp_path / "after.wav"]

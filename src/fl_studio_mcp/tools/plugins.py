@@ -115,6 +115,15 @@ def _pick_metric(source: Any, *keys: str) -> float | None:
     return None
 
 
+def _remove_unused_recording(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        # A capture device may still hold the file. Preserve the actual error,
+        # including the receipt and recovery snapshot after a partial edit.
+        log.warning("Could not remove unused recording %s", path, exc_info=True)
+
+
 def _audition_channel_with_wav(
     client: Any,
     *,
@@ -155,12 +164,18 @@ def _audition_channel_with_wav(
         except Exception:
             log.debug("Could not send audition note-off on channel %s", channel, exc_info=True)
     wav = Path(cap.get("path") or output_path)
-    if wav.is_file():
-        _ensure_pcm_wav(wav)
+    try:
+        if cap.get("ok") is False:
+            raise OSError(cap.get("error") or "Capture failed")
+        if not wav.stat().st_size:
+            raise OSError("Empty recording")
+    except OSError as exc:
+        return {"ok": False, "path": None, "silent": None, "error": f"Could not read recording {wav}. {exc}"}
+    _ensure_pcm_wav(wav)
     out: dict[str, Any] = {
         "ok": True,
         "silent": bool(cap.get("silent_capture")),
-        "path": str(wav) if wav.is_file() else None,
+        "path": str(wav),
     }
     if isinstance(cap.get("capture_provenance"), dict):
         out["capture_provenance"] = cap["capture_provenance"]
@@ -818,7 +833,7 @@ def _audition_mixer_fx_sound(
         }
     finally:
         if cap and cap.get("temporary"):
-            wav.unlink(missing_ok=True)
+            _remove_unused_recording(wav)
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -1549,6 +1564,12 @@ def register(tools: ToolRegistrar) -> None:
             or hasattr(aud_fn, "__wrapped__")
         )
         with ExitStack() as cleanup:
+            keep = set()
+
+            def discard(output):
+                if output not in keep:
+                    _remove_unused_recording(output)
+
             def capture(stage):
                 if not audition or eff_location != "channel":
                     return None
@@ -1556,12 +1577,11 @@ def register(tools: ToolRegistrar) -> None:
                     return aud_fn(client, channel=eff_index, note=audition_note)
                 directory = Path(tempfile.gettempdir()) / "fLMCP_auditions"
                 directory.mkdir(parents=True, exist_ok=True)
-                output = directory / f"shape_{intent}_{run_tag}_{stage}.wav"
-                if output.exists():
-                    raise FileExistsError(output)
+                output = directory.resolve() / f"shape_{intent}_{run_tag}_{stage}.wav"
+                output.touch(exist_ok=False)
                 # Own only the generated destination. A capture backend can
                 # return a path to an unrelated recording.
-                cleanup.callback(output.unlink, missing_ok=True)
+                cleanup.callback(discard, output)
                 return _audition_channel_with_wav(
                     client, channel=eff_index, note=audition_note, output_path=output,
                 )
@@ -1597,7 +1617,9 @@ def register(tools: ToolRegistrar) -> None:
                 detail = f" {receipt['error']}" if "error" in receipt else ""
                 error = ValueError if isinstance(exc, ValueError) else RuntimeError
                 raise error(f"{exc} {status}{detail}") from exc
-            cleanup.pop_all()  # Successful calls return the media paths.
+            before_wav = _extract_wav_path(before_audio)
+            after_wav = _extract_wav_path(after_audio)
+            keep.update((before_wav, after_wav))
 
         result: dict[str, Any] = {
             **plan,
@@ -1608,9 +1630,10 @@ def register(tools: ToolRegistrar) -> None:
             "audition_before": before_audio,
             "audition_after": after_audio,
         }
-        before_wav = _extract_wav_path(before_audio)
-        after_wav = _extract_wav_path(after_audio)
         warnings = [w for source in (mapped, backup, receipt) for w in source.get("warnings", [])]
+        for stage, clip in (("before", before_audio), ("after", after_audio)):
+            if isinstance(clip, dict) and clip.get("error"):
+                warnings.append(f"Could not capture the {stage} audition. {clip['error']}")
         media: list[dict[str, Any]] = []
         if before_wav is not None or after_wav is not None:
             from .. import mcp_ux
@@ -2026,10 +2049,7 @@ def register(tools: ToolRegistrar) -> None:
             if pending_wavs and recording_store is not None:
                 pending_wavs.difference_update(recording_store.registered_audio_paths())
             for path in pending_wavs:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    log.warning("Could not remove unused variation recording %s", path, exc_info=True)
+                _remove_unused_recording(path)
         if take_provenance:
             for take in result.get("takes") or []:
                 if isinstance(take, dict):
