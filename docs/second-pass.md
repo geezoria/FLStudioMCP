@@ -98,6 +98,7 @@ Measure-Session trace --pairs 3
 Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py
 .venv/Scripts/python.exe scripts/check_session_regressions.py --followup
+.venv/Scripts/python.exe scripts/check_session_regressions.py --tx-history
 .venv/Scripts/python.exe scripts/check_session_regressions.py --bounds
 .venv/Scripts/python.exe scripts/check_session_regressions.py --slots
 .venv/Scripts/python.exe scripts/check_session_regressions.py --writes
@@ -349,10 +350,11 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc','mix-scope','best-scope','eq-refusal','unrelated-fx','track-refusal') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','tx-history','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc','mix-scope','best-scope','eq-refusal','unrelated-fx','track-refusal') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 44 modes pass 179/986 on #44 and 986/986 on the candidate. The default 29 are already part of
+Across 45 modes, #44 passes 189/1,000 and the candidate passes 1,000/1,000
+after counting the two peer-append controls just once. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -860,6 +862,29 @@ Use them to verify behavior, not to predict real-world failure rates.
   pan or stereo setter. A partial write or failed readback remains in
   scope. Both groups use the real file client and dispatcher with
   simulated FL APIs. These checks do not estimate fault prevalence.
+
+* `--tx-history` passed 10/16 on #44, 6/16 on 4c12c28 and 16/16 on
+  a1aec8e. In review, preparing a rejected commit advanced a pending
+  manifest from v0002 to v0003 even though the FLP was unchanged.
+  Confirmation now validates the synchronized project, samples and patches
+  before reading history, projects recovery in memory, then checks permissions
+  again after approval. Rejection, a declined prompt and newly restricted
+  paths leave both files byte-identical. An accepted edit inherits v0003.
+  Each case ran with an existing and a rehydrated manager. Two additional
+  peer-append checks also run in `--followup`.
+
+On FL 26.2.3, run the following before loading instruments or making any
+edits in the disposable project. Set `$scratch` to the folder containing
+that copy of the Basic template and verify the PID as described above.
+
+```powershell
+.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --tx "$scratch/PassTwoBench.flp"
+```
+
+The MCP test on 6267d1e injected a failed final manifest save and simulated
+confirmation decisions on a second private copy. Refusal and decline preserved
+both files. Approval recovered v0002, changed 131 to 142 BPM and rollback
+restored the exact prior bytes. The real FL changed flag stayed clear.
 
 On FL 26.2.3 with 9a08156, `--mix` obtained three explicit refusals on
 track 999. It then moved the actual Master fader and limiter ceiling,
@@ -2002,6 +2027,48 @@ requests held
 728/566 707/553 720/537 681/526 712/663 965/483 662/519
 ```
 
+### Review of 4c12c28
+
+The independent reviewer confirmed both mix fixes in 18 additional
+combinations with simulated FL controls. Eighty DSP and meter comparisons
+and seven catalogs matched. The rejected commit finding above prompted
+the new history tests. Reproduce the timing checks with the setup above.
+
+```powershell
+function Measure-Review { .venv/Scripts/python.exe scripts/measure_workflows.py --base $base --head 4c12c2895f6ce0c617e8876bc2bbc53639b88010 @args }
+Measure-Review edit --held
+Measure-Review preview --held --pairs 13
+Measure-Review requests --held
+Measure-Review guard --pairs 3
+```
+
+Inclusive quartiles and medians are in milliseconds.
+
+| Held-out workflow | Base Q1 / median / Q3 | 4c12c28 Q1 / median / Q3 | Wins | Result |
+|---|---:|---:|---:|---|
+| Saved-project edit | 1918 / 2064 / 2184 | 415 / 440 / 557 | 7/7 | −78.7%, pass |
+| Preview | 2986 / 3224 / 3735 | 2281 / 2424 / 2635 | 13/13 | −24.8%, pass |
+| First loop | 1084 / 1118 / 1311 | 858 / 904 / 1059 | 13/13 | −19.2%, pass |
+| Cached loop | 24 / 33 / 41 | 27 / 31 / 57 | 7/13 | **Miss** |
+| Request search | 1196 / 1204 / 1277 | 944 / 960 / 985 | 7/7 | −20.2%, pass |
+
+Edit and preview output hashes matched. Search retained 9/46 first choices and 18/46 top-three choices. Text bytes fell 25.89%, wire bytes fell 15.12%, below the 20% wire threshold. Unknown-argument safety improved from 0/5 to 5/5 in all three pairs, with the corrected operation retained.
+
+Raw paired observations, base/head in milliseconds, rounded to the nearest millisecond:
+
+```text
+Edit     2788/575 2284/601 2064/538 1930/405 1871/381 1906/425 2085/440
+Preview  14939/7522 2921/2348 3219/2348 4156/2635 3633/2761 3735/2424
+         3224/2860 4051/2568 3334/2281 3048/2511 2986/2164 2900/2231 2957/2105
+First    8265/7440 1094/930 1043/780 1311/981 1435/1059 1302/1084
+         1089/858 1504/1126 1174/842 1084/894 1069/795 1007/867 1118/904
+Cached   19/27 24/71 36/34 43/57 119/85 62/31 20/31 28/79 41/38
+         33/27 18/21 41/11 32/14
+Search   1293/1012 1204/1009 1194/921 1192/949 1198/960 1262/961 1543/939
+```
+
+The reviewer reported a busy host and a change of worker scheduling priority from below normal to normal during the initial runs. Retain the extreme first preview pair. Treat these observations as a sensitivity check only.
+
 ### Results that did not generalize
 
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
@@ -2195,6 +2262,13 @@ convergence. The two Windows shard filters and timing splits at c61dfa4
 cover exactly the 5,382 distinct IDs collected from the source distribution
 (2,971 + 9 and 2,387 + 15). The five measurement tests in that distribution
 also passed. See the pull request for the final full-suite and CI results.
+
+The 14 history cases bring the source distribution to 5,396 unique tests
+on 6267d1e. Both Windows halves together collected the same set once each
+(2,971 + 9 and 2,401 + 15). The focused transaction and path checks
+passed 311 tests with two skips. The live write suite passed 177 checks
+on the Basic template and 186 with 3x Osc and the effects loaded. Neither
+run had the audible roles required for the balance check.
 
 Run `.venv/Scripts/python.exe scripts/check_sdist_tests.py` with the uv build
 dependencies cached. The unpacked #44 source distribution collected 4,324

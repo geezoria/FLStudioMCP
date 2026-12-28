@@ -44,6 +44,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 - Compact named targets wake idle FL sessions and include inserts whose names start with "Insert ". Two names in one call share a single lookup.
 
 - FLP commits refuse edits another client added during confirmation. A rollback to `head` uses the version shown in the confirmation.
+- Declining an FLP commit or restricting its allowed folders leaves interrupted version history untouched. The confirmation shows the version that recovery would produce.
 - Piano Roll replacements prepare the whole score before clearing and restore native notes if insertion fails.
 - Direct MCP calls reject unknown argument names before running. A typo such as `filter` instead of `filters` can no longer broaden a Piano Roll edit to the entire score.
 

@@ -92,7 +92,9 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 986 kontrol prošlo na výchozí verzi 179, po úpravách všech 986.
+Z celkem 1 000 kontrol prošlo na výchozí verzi 189, po úpravách všech 1 000.
+Dvě kontroly souběžných změn se spouštějí v obou prvních řádcích a v součtu
+jsou započtené jen jednou.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -100,6 +102,7 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Ochrana | Před | Po | Navíc | Příkaz |
 |---|---:|---:|---:|---|
 | Noty, schválené operace, zálohy, nastavení a obnova | 2/35 | 35/35 | 33 | `Test-Session --followup` |
+| Odmítnutí zápisu po přerušeném ukládání a zachování historie | 10/16 | 16/16 | 6 | `Test-Session --tx-history` |
 | Rozsah čtení a chybějící jméno pluginu | 1/9 | 9/9 | 8 | `Test-Session --bounds` |
 | Nečitelný efekt v mixu | 0/8 | 8/8 | 8 | `Test-Session --slots` |
 | Záměna pluginu mezi dávkami zápisů | 0/13 | 13/13 | 13 | `Test-Session --writes` |
@@ -364,6 +367,10 @@ nenačetlo pět testů měření. Po přidání kořenového souboru s konfigura
 testů našly oba spouštěče na `4ddc1f2` stejných 5 350 případů. Všech pět testů
 měření prošlo oběma způsoby. Po přidání 32 testů obnovy odpovídá všech
 5 382 případů v balíčku sjednocení obou částí Windows CI bez duplicit.
+Po doplnění 14 případů pro historii obě části opět pokryly přesně všech
+5 396 testů. Při živé zkoušce na FL 26.2.3 po přerušeném ukládání zůstaly
+po obou odmítnutích projekt i historie beze změny. Schválený zápis převzal
+správnou verzi a návrat obnovil původní bajty.
 Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 
