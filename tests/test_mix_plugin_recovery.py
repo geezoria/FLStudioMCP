@@ -273,12 +273,7 @@ def test_exact_patch_replay(rack, monkeypatch, tmp_path, kind, action):
     assert [v for _, i, v in rack.writes if i == param] == [expected]
 
 
-@pytest.mark.parametrize("display", [True, False])
-@pytest.mark.parametrize("case", [
-    "stepped", "continuous", "better", "interrupted", "ignored", "invalid", "replaced", "crash", "crash-ignored",
-])
-def test_design_rollback(monkeypatch, tmp_path, rack, display, case):
-    """Compare the live control before cleanup, including FL's truncating 1/256 grid."""
+def run_design(monkeypatch, tmp_path, rack, write, audition, iterations):
     from anyio import run
     from mcp.client import Client
 
@@ -290,6 +285,26 @@ def test_design_rollback(monkeypatch, tmp_path, rack, display, case):
     monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "map.json"))
     monkeypatch.setattr(plugins, "get_client", lambda: rack)
     monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+
+    async def design():
+        async with Client(build_app(toolsets="compact")) as client:
+            return await client.call_tool("fl_plugins", {
+                "action": "design_to_target", "args": {
+                    "channel": 0, "intent": "bright_lead", "max_iterations": iterations, "dry_run": False,
+                },
+            })
+
+    return run(design).structured_content
+
+
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("case", [
+    "stepped", "continuous", "better", "interrupted", "ignored", "invalid", "replaced", "crash", "crash-ignored",
+])
+def test_design_rollback(monkeypatch, tmp_path, rack, display, case):
+    """Compare the live control before cleanup, including FL's truncating 1/256 grid."""
     rack.name, rack.display = "Serum", display
     rack.labels = ["Filter 1 Cutoff", "Macro X"]
     rack.values = [.300781257 if case == "continuous" else 77 / 256, .41]
@@ -316,8 +331,6 @@ def test_design_rollback(monkeypatch, tmp_path, rack, display, case):
         return dict(ok=True, silent=False, centroid_hz=1500. if better else 500., attack_ms=90.,
                     sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
 
-    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
-    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
     if case.startswith("crash"):
         from fl_studio_mcp import closed_loop_sound
 
@@ -327,15 +340,7 @@ def test_design_rollback(monkeypatch, tmp_path, rack, display, case):
 
         monkeypatch.setattr(closed_loop_sound, "converge_sound_design", crash)
 
-    async def design():
-        async with Client(build_app(toolsets="compact")) as client:
-            return await client.call_tool("fl_plugins", {
-                "action": "design_to_target", "args": {
-                    "channel": 0, "intent": "bright_lead", "max_iterations": iterations, "dry_run": False,
-                },
-            })
-
-    result = run(design).structured_content
+    result = run_design(monkeypatch, tmp_path, rack, write, audition, iterations)
     if case.startswith("crash"):
         assert not result["ok"] and "interrupted optimizer" in result["error"]
         assert result["rolled_back_to_best"] == (case == "crash")
@@ -353,3 +358,100 @@ def test_design_rollback(monkeypatch, tmp_path, rack, display, case):
     assert result["ok"] == (case != "interrupted")
     assert rack.values[0] == rack.writes[-1][1] == heard[best]
     assert heard[best] in result["final_params"].values()
+
+
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("case", ["coupled", "ignored", "reverse", "outside", "intermediate"])
+def test_coupled_design(monkeypatch, tmp_path, rack, display, case):
+    rack.name, rack.display = "Serum", display
+    rack.labels = ["Filter 1 Cutoff", "Filter 1 Resonance", "Macro X"]
+    rack.values = [.25, .5, .41]
+    heard = []
+    iterations = 2 if case == "intermediate" else 1
+
+    def write(v, i, *args):
+        rack.writes.append((i, v))
+        restoring = len(heard) > iterations
+        if i == 0:
+            rack.values[0] = v
+            rack.values[1] = round((1 - v) * 4) / 4
+            if restoring and case == "outside":
+                rack.values[2] = .42
+        elif i == 1 and not (restoring and case == "ignored"):
+            rack.values[1] = round(v * 4) / 4
+            if restoring and case == "reverse":
+                rack.values[0] = .125
+
+    def audition(*args, **kwargs):
+        heard.append(rack.values.copy())
+        better = case == "intermediate" and len(heard) == 2
+        return dict(ok=True, silent=False, centroid_hz=1500. if better else 500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    result = run_design(monkeypatch, tmp_path, rack, write, audition, iterations)
+    assert len(heard) == iterations + 1 and heard[0] != heard[1], result
+    assert [i for i, _ in rack.writes[:2]] == [0, 1]
+    assert all(i != 2 for i, _ in rack.writes)
+    best = int(case == "intermediate")
+    if case in ("coupled", "intermediate"):
+        assert rack.values == heard[best], (rack.writes, heard, result)
+        assert result["ok"] and result["rolled_back_to_best"] and result["best_iteration"] == best
+    else:
+        assert rack.values != heard[best]
+        assert not result["ok"] and not result["rolled_back_to_best"], (rack.values, result)
+        assert result["rollback_error"] and result["backup_snapshot"] in result["error"]
+        assert len(rack.writes) == 4  # one attempt per control, no speculative second reset
+
+
+@pytest.mark.parametrize("route", ["engine", "safety", "exception"])
+@pytest.mark.parametrize("case", ["near", "miss", "exact", "precision"])
+def test_exact_ceiling(monkeypatch, rack, case, route):
+    rack.track = 0
+    initial = .500000123 if case == "precision" else .5
+    rack.values = [initial]
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *_: f"{rack.values[0]*10-5:.3f} dB")
+    resets = []
+    measured = []
+    original = rack.call
+
+    def call(action, **p):
+        if action == "plugins.setParam":
+            resets.append(p["value"])
+            if case == "miss" and len(resets) == 1:
+                # The acknowledged setter lands less than 1e-6 from its target.
+                p["value"] = initial - 2**-21
+        return original(action, **p)
+
+    def before_restore():
+        assert rack.values[0] < .45
+        if case == "near":
+            rack.values[0] = initial + 2**-21
+
+    def report(*args):
+        measured.append(True)
+        if len(measured) == 2:
+            before_restore()
+        return {"integrated_lufs": -9., "true_peak_dbtp": .5 if len(measured) == 1 else .9}
+
+    def drive(**callbacks):
+        assert callbacks["apply_fn"]([{"kind": "limiter_ceiling_db", "after_db": -1.}])["ok"]
+        before_restore()
+        if route == "exception":
+            raise RuntimeError("interrupted")
+        return {"ok": True, "final_score": 40., "baseline_score": 80.}
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(loudness, "report", report)
+    if route != "engine":
+        monkeypatch.setattr(closed_loop_mix, "converge_multitrack_mix", drive)
+    result = rack.tools["mixer_converge_mix"](mode="full", max_iterations=1, dry_run=False)
+    if route == "engine":
+        assert len(measured) == 2, result
+    if case == "miss":
+        assert not result["ok"] and not result["rolled_back_to_best"], (rack.values, resets, result)
+        assert result["checkpoint"] in result["rollback_error"]
+        assert rack.values == [initial - 2**-21]
+    else:
+        assert rack.values == [initial], (resets, result)
+        assert result["rolled_back_to_best"] and result["ok"] == (route != "exception"), result
+    assert resets == [initial]

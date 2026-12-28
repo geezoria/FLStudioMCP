@@ -112,6 +112,8 @@ if __name__ == "__main__":
     group.add_argument("--speed", action="store_true", help="Check Pitcher readings against its observed steps")
     group.add_argument("--exact", action="store_true", help="Replay patch values at the original FL precision")
     group.add_argument("--design-rollback", action="store_true", help="Verify automatic rollback before cleanup")
+    group.add_argument("--coupled", action="store_true", help="Check all controls after a coupled plugin rollback")
+    group.add_argument("--ceiling", action="store_true", help="Require exact Master ceiling rollback")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -193,6 +195,12 @@ if __name__ == "__main__":
     if args.design_rollback:
         cases = ("test_mix_plugin_recovery.py::test_design_rollback",)
         refs = [BASE, "2ca3f1a", args.head]
+    if args.coupled:
+        cases = ("test_mix_plugin_recovery.py::test_coupled_design",)
+        refs = [BASE, "77b125f", args.head]
+    if args.ceiling:
+        cases = ("test_mix_plugin_recovery.py::test_exact_ceiling",)
+        refs = [BASE, "77b125f", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
