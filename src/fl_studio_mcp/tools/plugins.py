@@ -291,6 +291,7 @@ def _fetch_live_plugin_params(
     index: int,
     slot: int,
     max_params: int = 2048,
+    guard: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Fetch live plugin display name and paginated parameter inventory via the FL bridge."""
     name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
@@ -317,6 +318,10 @@ def _fetch_live_plugin_params(
             err = resp.get("error") if isinstance(resp, dict) else None
             raise ValueError(err or f"Failed to read parameters for {live_name!r}")
         if resp.get("total") is not None:
+            if guard is not None and type(resp["total"]) is int:
+                # The inventory can be capped or sparse. Use FL's actual count.
+                if guard.setdefault("expected_count", resp["total"]) != resp["total"]:
+                    raise ValueError("Plugin parameter count changed during mapping. Preview again.")
             try:
                 total_cap = min(max_params, max(0, int(resp["total"])))
             except (TypeError, ValueError):
@@ -1390,8 +1395,9 @@ def register(tools: ToolRegistrar) -> None:
 
             eff_dry_run = False if dry_run is None else bool(dry_run)
             client = get_client()
+            guard = {}
             live_name, raw_params = _fetch_live_plugin_params(
-                client, location=eff_location, index=eff_index, slot=eff_slot,
+                client, location=eff_location, index=eff_index, slot=eff_slot, guard=guard,
             )
             semantic_map = plugin_semantics.map_plugin_parameters(live_name, raw_params)
             plan = plugin_semantics.plan_sound_shape(
@@ -1419,36 +1425,31 @@ def register(tools: ToolRegistrar) -> None:
             result_changes: list[dict[str, Any]] = []
             errors: list[dict[str, Any]] = []
             warnings = []
+            loc = dict(location=eff_location, index=eff_index, slot=eff_slot)
+            stopped = False
             for change in plan["changes"]:
                 change_out = dict(change)
                 rpc_exc: Exception | None = None
                 resp: Any = None
                 try:
+                    if stopped:
+                        raise ValueError("Not attempted after a target or recovery failure. Check the plugin.")
+                    target = dict(**loc, **guard, param=change["index"], expected_name=live_name,
+                                  expected_label=change["name"].strip())
                     if change["mode"] == "display":
-                        resp = client.call(
-                            "plugins.setParamValue",
-                            index=eff_index,
-                            param=change["index"],
-                            target=str(change["target"]),
-                            slot=eff_slot,
-                            location=eff_location,
-                        )
+                        resp = client.call("plugins.setParamValue", **target, target=str(change["target"]))
                     else:
-                        resp = client.call(
-                            "plugins.setParam",
-                            index=eff_index,
-                            param=change["index"],
-                            value=float(change["target"]),
-                            expected_name=live_name,
-                            expected_label=change["name"].strip(),
-                            slot=eff_slot,
-                            location=eff_location,
-                        )
+                        resp = client.call("plugins.setParam", **target, value=float(change["target"]))
                 except Exception as exc:  # noqa: BLE001 - report per-control RPC failures without aborting mid-batch
                     rpc_exc = exc
 
                 if rpc_exc is not None:
                     err_msg = str(rpc_exc) or type(rpc_exc).__name__
+                    # The bridge transports exceptions as text. A rejected
+                    # value is local to one knob, a stale address invalidates
+                    # the rest of the plan.
+                    if "before writing parameter" in err_msg or "restore failed" in err_msg:
+                        stopped = True
                     entry = {
                         "control": change["control"],
                         "index": change["index"],
@@ -1519,6 +1520,8 @@ def register(tools: ToolRegistrar) -> None:
                     change_out["range"] = resp_dict["range"]
                 if not rpc_ok:
                     err_msg = str(resp_dict.get("error") or "Parameter update failed")
+                    if "no plugin at" in err_msg:
+                        stopped = True
                     entry["error"] = err_msg
                     change_out["error"] = err_msg
                     if resp_dict.get("hint"):
@@ -1532,7 +1535,6 @@ def register(tools: ToolRegistrar) -> None:
                 applied.append(entry)
                 result_changes.append(change_out)
 
-            loc = dict(location=eff_location, index=eff_index, slot=eff_slot)
             _verify_normalized_changes(client, loc, live_name, applied, result_changes, errors, warnings)
             all_verified = all(item.get("verified", item["ok"]) is True for item in applied)
             return {

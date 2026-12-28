@@ -1654,6 +1654,178 @@ def test_semantic_control_checks_real_value_after_acknowledgement(monkeypatch, f
         assert any("no text" in msg for msg in result["warnings"])
 
 
+@pytest.mark.parametrize("fault", [
+    "swap", "relabel", "count", "mixed", "mixed_relabel", "mid_probe", "upper", "recovery", "valid",
+])
+def test_semantic_probe_identity_and_recovery(monkeypatch, fault):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins
+
+    labels = ["Fil Cutoff", "Fil Reso"]
+    values = [.3, .2]
+    writes, sent = [], []
+    name = "Serum"
+    first = True
+
+    def display(i, *_):
+        nonlocal first, name
+        if i == 1 and first:
+            first = False
+            raise RuntimeError("initial display unavailable")
+        if writes and fault == "mid_probe":
+            name = "Other"
+        if values[i] == 1 and fault in ("upper", "recovery"):
+            raise RuntimeError("lost upper reading")
+        return f"{100 * values[i]:g} %"
+
+    def setter(v, i, *_):
+        writes.append((name, i, v))
+        if v == .2 and fault == "recovery":
+            raise RuntimeError("reset refused")
+        values[i] = v
+
+    class Host:
+        def call(self, action, **params):
+            nonlocal name
+            if action == "project.saveUndo":
+                if fault in ("swap", "mixed"):
+                    name = "Other"
+                if fault == "relabel":
+                    labels[1] = "Master Volume"
+                if fault == "mixed_relabel":
+                    labels[0] = "Master Volume"
+                if fault == "count":
+                    labels.append("Other")
+                return {"ok": True}
+            if action.startswith("plugins.set"):
+                sent.append(action)
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: name)
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: len(labels))
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: labels[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: values[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", setter)
+    controls = {"cutoff": .7} if fault.startswith("mixed") else {}
+    controls["resonance"] = "50 %"
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            result = await mcp.call_tool("fl_plugins", {"action": "shape_sound", "args": {
+                "channel": 0, "controls": controls}})
+            assert not result.is_error, result.content
+            return result.structured_content
+
+    data = run(exercise)
+    if fault == "valid":
+        assert data["ok"] and data["all_verified"] and values == pytest.approx([.3, .5], abs=1e-6)
+        return
+    assert not data["ok"] and not data["all_verified"], (len(writes), values)
+    message = str(data["errors"])
+    if fault in ("upper", "recovery"):
+        assert "lost upper reading" in message and writes[-1] == ("Serum", 1, .2)
+        if fault == "upper":
+            assert values == [.3, .2]
+        else:
+            assert "reset refused" in message and "restore failed" in message.lower()
+    elif fault == "mid_probe":
+        assert writes == [("Serum", 1, 0.)] and "changed" in message
+    else:
+        assert "changed" in message and writes == [] and values == [.3, .2]
+        assert len(sent) == 1
+        if fault.startswith("mixed"):
+            assert "not attempted" in data["changes"][1]["error"].lower()
+
+
+@pytest.mark.parametrize("fault", ["low", "upper", "mid", "setter", "final", "none", "rollback", "bad_start"])
+def test_display_probe_restores_original_on_failure(monkeypatch, fault):
+    writes = []
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    state = _fake_param(monkeypatch, lambda v: f"{v * 100:g}%")
+    args = {"param": 1, "index": 0, "target": "45%"}
+
+    def setter(v, *_):
+        writes.append(v)
+        if fault == "rollback" and v == .2:
+            raise ValueError("reset refused")
+        state["v"] = v
+        if fault == "setter" and len(writes) == 2:
+            raise ValueError("setter interrupted")
+
+    monkeypatch.setattr(bridge.plugins, "setParamValue", setter)
+    if fault == "final":
+        bridge._execute("plugins.setParamValue", args)
+    final = len(writes)
+    writes.clear()
+    state["v"] = float("nan") if fault == "bad_start" else .2
+
+    def read(*_):
+        if fault == "none" and len(writes) == 3:
+            return None
+        if len(writes) == {"low": 1, "upper": 2, "mid": 3, "rollback": 2, "final": final}.get(fault, -1):
+            raise RuntimeError("display interrupted")
+        return f"{state['v'] * 100:g}%"
+
+    monkeypatch.setattr(bridge, "_param_value_string", read)
+    response = bridge._action_response(dict(action="plugins.setParamValue", params=args))
+    result = response.get("result", response)
+    assert result.get("ok") is False
+    if fault == "bad_start":
+        assert not writes
+    elif fault == "rollback":
+        assert "reset refused" in result["error"] and "display interrupted" in result["error"]
+        assert writes == [0., 1., .2]
+    else:
+        assert writes[-1] == state["v"] == .2
+        if fault != "none":
+            assert "interrupted" in result["error"]
+
+
+@pytest.mark.parametrize("fault", ["name", "count", "label", "during_reset", "last_read"])
+def test_direct_probe_cannot_write_a_replacement(monkeypatch, fault):
+    writes = []
+    replaced = False
+
+    def display(value):
+        nonlocal replaced
+        if writes and (fault != "last_read" or len(writes) == last):
+            replaced = True
+            if fault == "during_reset":
+                raise RuntimeError("interrupted display")
+        return f"{100 * value:g}%"
+
+    state = _fake_param(monkeypatch, display)
+    state["v"] = .2
+
+    def write(v, *_):
+        writes.append((replaced, v))
+        state["v"] = v
+
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Other" if replaced and fault != "count"
+                        and fault != "label" else "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "Volume" if replaced and fault == "label" else "Mix")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 3 if replaced and fault == "count" else 2)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+    args = {"param": 1, "index": 0, "target": "45%"}
+    last = -1
+    if fault == "last_read":
+        bridge._execute("plugins.setParamValue", args)
+        last = len(writes)
+        writes.clear()
+        state["v"] = .2
+    with pytest.raises(ValueError, match="changed"):
+        bridge._execute("plugins.setParamValue", args)
+    assert replaced and not any(late for late, _ in writes)
+
+
 def test_normalized_set_keeps_value_on_display_failure(monkeypatch):
     writes = []
     monkeypatch.setattr(bridge, "_log", lambda *_: None)

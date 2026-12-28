@@ -2356,14 +2356,9 @@ def h_plugins_get_param(p):
     return result
 
 
-def h_plugins_set_param(p):
-    target, error = _plugin_target(p)
-    if error:
-        return error
-    idx, slot, ug = target
-    pid = int(p["param"]); v = float(p["value"])
-    # Optional action arguments for checked restores. Recheck on FL's MIDI
-    # callback, since the UI can replace an effect after the last server read.
+def _check_param_target(p, pid, idx, slot, ug):
+    # FL's UI can replace an effect after the last server read, even during
+    # a real-unit search. Never restore a probe onto a different control.
     if "expected_name" in p:
         if plugins.getPluginName(idx, slot, 0, ug).strip() != p["expected_name"].strip():
             raise ValueError("Plugin changed before writing parameter %d" % pid)
@@ -2371,6 +2366,15 @@ def h_plugins_set_param(p):
             raise ValueError("Plugin parameter count changed before writing parameter %d" % pid)
         if "expected_label" in p and plugins.getParamName(pid, idx, slot, ug).strip() != p["expected_label"].strip():
             raise ValueError("Plugin layout changed before writing parameter %d" % pid)
+
+
+def h_plugins_set_param(p):
+    target, error = _plugin_target(p)
+    if error:
+        return error
+    idx, slot, ug = target
+    pid = int(p["param"]); v = float(p["value"])
+    _check_param_target(p, pid, idx, slot, ug)
     # setParamValue(value, paramIndex, index, slotIndex, pickupMode, useGlobalIndex)
     # — pickupMode comes BEFORE useGlobalIndex; keep pickup off (0).
     plugins.setParamValue(v, pid, idx, slot, 0, ug)
@@ -2397,7 +2401,17 @@ def h_plugins_set_param_value(p):
     if want is None or want[0] in (float("inf"), float("-inf")):
         raise ValueError("target must be a number with an optional unit, e.g. '-6 dB', '2.5 kHz', "
                          "'120 ms' or '30%%' (got %r)" % (p.get("target"),))
+    if "expected_name" not in p:
+        # Direct real-unit calls have no earlier mapping. Pin the address
+        # observed here for the lifetime of the search and any recovery.
+        p = dict(p, expected_name=plugins.getPluginName(idx, slot, 0, ug),
+                 expected_count=plugins.getParamCount(idx, slot, ug),
+                 expected_label=plugins.getParamName(pid, idx, slot, ug))
+    else:
+        _check_param_target(p, pid, idx, slot, ug)
     original = plugins.getParamValue(pid, idx, slot, ug)
+    if type(original) not in (int, float) or not 0 <= original <= 1:
+        raise ValueError("Cannot safely restore the original value of parameter %d" % pid)
     display_unit = _param_display_unit(pid, idx, slot, ug)
     current_display = _param_value_string(pid, idx, slot, ug)
     current_amount = _parse_amount(current_display)
@@ -2407,24 +2421,51 @@ def h_plugins_set_param_value(p):
                 "hint": "Use a parameter with a recognized unit or set a normalized value with plugin_set_param."}
     shown = {}
 
-    def read(v):
+    attempted = False
+
+    def write(v):
+        nonlocal attempted
+        _check_param_target(p, pid, idx, slot, ug)
+        attempted = True
         plugins.setParamValue(v, pid, idx, slot, 0, ug)
+
+    def read(v):
+        write(v)
         text = _param_value_string(pid, idx, slot, ug)
         shown[v] = text
-        return _param_amount(text, want[1], display_unit)
+        reading = _param_amount(text, want[1], display_unit)
+        if reading is None and v not in (0., 1.):
+            raise ValueError("Unreadable parameter display during search: %r" % text)
+        return reading
 
-    found = _bisect_control(read, want[0])
-    if found is None or (shown.get(0.0) == shown.get(1.0) and not _close_enough(found[1], *want)):
-        plugins.setParamValue(original, pid, idx, slot, 0, ug)
-        return {"ok": False, "error": "parameter shows %r and %r at its ends, not a number in %r"
-                % (shown.get(0.0), shown.get(1.0), want[1] or "any unit"),
-                "hint": "Read it with plugin_get_param and set a normalized value with plugin_set_param."}
-    value, reading, clamped = found
-    plugins.setParamValue(value, pid, idx, slot, 0, ug)
-    return {"value": value, "value_string": _param_value_string(pid, idx, slot, ug),
-            "target": p.get("target"), "clamped": clamped,
-            "verified": _close_enough(reading, *want),
-            "range": [shown.get(0.0), shown.get(1.0)]}
+    def restore(reason):
+        try:
+            write(original)
+        except Exception as rollback:
+            raise ValueError("%s. Parameter %d restore failed (%s). Check the plugin and undo if needed."
+                             % (reason, pid, rollback)) from rollback
+
+    try:
+        found = _bisect_control(read, want[0])
+        if found is not None and (shown[0.] != shown[1.] or _close_enough(found[1], *want)):
+            value, _, clamped = found
+            reading = read(value)
+            _check_param_target(p, pid, idx, slot, ug)
+            if reading is None:
+                raise ValueError("Unreadable final parameter display")
+            return {"value": value, "value_string": shown[value],
+                    "target": p.get("target"), "clamped": clamped,
+                    "verified": _close_enough(reading, *want),
+                    "range": [shown[0.], shown[1.]]}
+    except Exception as exc:
+        if attempted:
+            restore(exc)
+        raise
+    reason = "parameter shows %r and %r at its ends, not a number in %r" % (
+        shown.get(0.0), shown.get(1.0), want[1] or "any unit")
+    restore(reason)
+    return {"ok": False, "error": reason,
+            "hint": "Read it with plugin_get_param and set a normalized value with plugin_set_param."}
 
 
 def h_plugins_find_param(p):

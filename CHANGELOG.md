@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Display-unit edits check plugin identity and control labels before probing or restoring. A failed search attempts to restore the previous normalized value. If that fails, the error identifies both failures. Refresh the bridge for these safeguards.
 - On FL 26.2, setting a built-in mixer EQ band in Hz no longer probes the frequency extremes. A delayed read could leave a band at 10 or 16,000 Hz. Refresh the bridge to pick up the fix.
 - A locked audition file no longer masks an interrupted edit or its recovery snapshot. Missing recordings at note-off produce a warning for each failed capture.
 - Semantic sound shaping reads back normalized controls after FL acknowledges a write. It reports quantization and display warnings separately and never retries a setter after an uncertain read.

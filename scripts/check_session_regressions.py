@@ -103,6 +103,7 @@ if __name__ == "__main__":
     group.add_argument("--semantic", action="store_true", help="Verify actual normalized values after a shape edit")
     group.add_argument("--capture", action="store_true", help="Exercise locked and lost recordings during capture")
     group.add_argument("--builtin-eq", action="store_true", help="Exercise partially lagging mixer EQ readbacks")
+    group.add_argument("--probes", action="store_true", help="Check real-unit target identity and failed probes")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -150,6 +151,11 @@ if __name__ == "__main__":
     if args.builtin_eq:
         cases = ("test_bridge_handlers.py::test_eq_frequency_with_partial_readback",)
         refs = [BASE, "43edcc5", args.head]
+    if args.probes:
+        cases = ("test_bridge_handlers.py::test_semantic_probe_identity_and_recovery",
+                 "test_bridge_handlers.py::test_display_probe_restores_original_on_failure",
+                 "test_bridge_handlers.py::test_direct_probe_cannot_write_a_replacement")
+        refs = [BASE, "cf6d47f", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
