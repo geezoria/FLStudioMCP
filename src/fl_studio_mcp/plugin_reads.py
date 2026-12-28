@@ -56,6 +56,7 @@ class PluginTarget:
     total: int | None
     labels: dict[int, str]
     resetting: frozenset[int] | None = None
+    positions: dict[int, int] | None = None
 
     @classmethod
     def from_map(cls, mapped):
@@ -78,6 +79,19 @@ class PluginTarget:
                 raise ValueError("Plugin changed during restore")
             return
         indices = sorted({int(c["param"]) for c in chunk})
+        if self.positions is not None:
+            # Direct adapters page by ordinal position, not parameter ID.
+            # Verify only the pages that contain the upcoming writes.
+            for offset in sorted({self.positions[i] // 128 * 128 for i in indices}):
+                name, total, page = _direct_page(client, loc, offset, 128)
+                if name != self.name or total != self.total:
+                    raise ValueError("Plugin changed during restore")
+                for pos, item in enumerate(page, offset):
+                    i = item.get("idx")
+                    validate_param(item, i, need_value=self.resetting is None or i in self.resetting)
+                    if self.positions.get(i) != pos or self.labels[i] != item["name"].strip():
+                        raise ValueError(f"Plugin layout changed at parameter {i}")
+            return
         spans = []
         for i in indices:
             if not spans or i - spans[-1][0] >= 128:
@@ -103,7 +117,7 @@ class PluginTarget:
                         raise ValueError(f"Plugin layout changed at parameter {i}")
 
 
-def inventories(client, locations, *, limit=None, max_total=None, value_indices=None):
+def inventories(client, locations, *, limit=None, max_total=None, value_indices=None, _patch=False):
     """Yield (plugin name, total, parameters) in location order. At most 512 controls per wake."""
     for start in range(0, len(locations), 4):
         group = locations[start:start + 4]
@@ -137,6 +151,8 @@ def inventories(client, locations, *, limit=None, max_total=None, value_indices=
                     raise ValueError("Incomplete plugin parameter list during capture")
                 for item in items:
                     index = len(params[i])
+                    if _patch and type(item.get("idx")) is int and item["idx"] >= 0:
+                        index = item["idx"]
                     need_value = value_indices is None or index in value_indices
                     validate_param(item, index, need_value=need_value)
                     if not need_value:
@@ -146,3 +162,55 @@ def inventories(client, locations, *, limit=None, max_total=None, value_indices=
                     more.append(i)
             pending = more
         yield from zip(names, totals, params)
+
+
+def _direct_page(client, loc, offset, limit):
+    identity = client.call("plugins.name", **loc)
+    page = client.call("plugins.params", **loc, offset=offset, limit=limit)
+    for result in (identity, page):
+        if result.get("ok") is False:
+            raise ValueError(f"Cannot confirm plugin layout: {result.get('error')}")
+    name, total, rows = identity.get("name"), page.get("total"), page.get("params")
+    if (not isinstance(name, str) or not name.strip() or type(total) is not int or total < 0
+            or not isinstance(rows, list) or len(rows) != min(total - offset, limit)):
+        raise ValueError("Incomplete direct plugin layout")
+    return name.strip(), total, rows
+
+
+def patch_inventory(client, loc, *, limit=None, resetting=None, direct=False):
+    """Confirm nonordinal batch IDs against direct pages before using them as addresses."""
+    if not direct:
+        name, total, rows = next(inventories(
+            client, [loc], limit=limit, max_total=16384 if limit is None else None,
+            value_indices=resetting, _patch=True,
+        ))
+        if total and all(p["idx"] == i for i, p in enumerate(rows)):
+            return name.strip(), total, rows, False
+        # Some adapters only implement direct reads. Others forward the
+        # sparse IDs through both paths. Never reinterpret a damaged batch.
+        expected = (name.strip(), total, [(p["idx"], p["name"]) for p in rows])
+    else:
+        expected = None
+    identity = None
+    found = {}
+    while True:
+        offset = len(found)
+        name, total, page = _direct_page(client, loc, offset, 128 if limit is None else min(128, limit-offset))
+        if limit is None and total > 16384:
+            raise ValueError(f"Cannot capture all {total} plugin parameters (limit 16384)")
+        if identity is not None and identity != (name, total):
+            raise ValueError("Plugin changed during direct capture")
+        identity = name, total
+        for item in page:
+            i = item.get("idx")
+            validate_param(item, i, need_value=resetting is None or i in resetting)
+            if i < 0 or i in found:
+                raise ValueError(f"Invalid or duplicate parameter {i} in plugin layout")
+            found[i] = item
+        if len(found) >= (total if limit is None else min(total, limit)):
+            break
+    if expected is not None and (expected[0] != name or (
+        expected[1] and expected != (name, total, [(i, p["name"]) for i, p in found.items()])
+    )):
+        raise ValueError("Batch and direct plugin layouts disagree")
+    return name, total, list(found.values()), True
