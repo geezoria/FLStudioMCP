@@ -136,6 +136,7 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --iterations
 .venv/Scripts/python.exe scripts/check_session_regressions.py --adapter-contracts
 .venv/Scripts/python.exe scripts/check_session_regressions.py --count-rpc
+.venv/Scripts/python.exe scripts/check_session_regressions.py --mix-scope
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -344,10 +345,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc','mix-scope') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 39 modes pass 158/875 on #44 and 875/875 on the candidate. The default 29 are already part of
+These 40 modes pass 159/927 on #44 and 927/927 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -793,6 +794,34 @@ Use them to verify behavior, not to predict real-world failure rates.
   `total` path made zero count calls throughout. Twenty negative cases
   check errors before dispatch or after an acknowledgement. Missing or
   invalid counts, short pages and unrelated errors cannot verify a write.
+* `--mix-scope` passed 1/52 on #44, 7/52 on 205b68f and 52/52 on
+  5f09936. The initial 42 cases passed 1, 4 and 42 respectively.
+  The expanded set adds persistent read failures after a lost reply and
+  explicit refusals for four mixer actions. Twenty-eight cases use the
+  real planner at −20 and 0 dB. Twenty-four drive its callbacks directly.
+  A rejected probe cannot authorize a recovery write. A timeout after
+  dispatch can. The server undoes faders, pans, EQ bands, stereo changes
+  and the guarded ceiling relative to the selected snapshot. It compares
+  the entire result with the checkpoint and reports manual differences.
+  An explicit user restore still covers the full saved scope. A concurrent
+  edit to the very control we sent remains indistinguishable from our own.
+  The new list grows by one entry per attempted action within a bounded
+  run. Recovery reads the mixer, checks the affected limiter separately
+  when necessary, then verifies every saved value even for an empty plan.
+  A bridge update enables precise pre-setter refusals. The older bridge
+  cannot distinguish them from ambiguous failures.
+  Three `--limiter` cases had simulated a tool edit by changing the fixture
+  behind the tool's back. They now dispatch that change via the apply
+  callback and assert the dispatch too. The original restore assertions
+  and counts of 13/27 on #44 and 27/27 on 205b68f and 5f09936 still hold.
+  The new group also tests preserving a genuinely external ceiling edit.
+
+On the disposable FL 26.2.3 project, `--mix` set Fruity Limiter Gain to
+0.375 outside the planner, injected one unreadable Gain result and checked
+the actual post-recovery snapshot. Both with and without a prior −4 dB
+trim, the only difference left was Gain and the tool reported it. The
+bridge also refused a mismatched effect name before the first probe.
+The successful ceiling round trip and simulated residual still passed.
 
 On the disposable FL 26.2.3 project the `--synth 4` check translated
 parameter addresses on the client and ran four adapter variants at
@@ -1687,6 +1716,87 @@ Cached loop
 8.0/7.9 7.6/7.6 9.3/9.3
 ```
 
+### Review of 205b68f
+
+The next reviewer reproduced 158/875 → 875/875 and found an extra
+failure outside that set. An unreadable sibling during the last limiter
+check prevented any probe, yet automatic rollback changed Drive from
+0.33 to 0.41. At the fader floor this was the only setter. At 0 dB it
+followed an appropriate fader reset. See `--mix-scope` above.
+Twenty additional loudness reports and sixteen DSP arrays matched.
+The sealed results remained 9/46 first and 18/46 top-three.
+
+The reviewer measured these workflows independently in the Windows dev
+environment with one BLAS thread. Commands below use the pinned function
+above. The preview comparison retained its first seven pairs when extended.
+The two loop rows are part of the preview run.
+
+```powershell
+Measure-Session edit --head 205b68f --held
+Measure-Session sketch --head 205b68f --held
+Measure-Session preview --head 205b68f --held --pairs 13
+Measure-Session revisions --head 205b68f
+Measure-Session catalog --head 205b68f --pairs 13
+Measure-Session catalog --head 205b68f --held --pairs 13
+Measure-Session requests --head 205b68f --held --pairs 13
+Measure-Session agent --head 205b68f --held --pairs 3
+Measure-Session guard --head 205b68f --pairs 3
+```
+
+| Workflow | #44 Q1 / median / Q3 ms | 205b68f Q1 / median / Q3 ms | Change | Wins |
+|---|---:|---:|---:|---:|
+| Held transaction | 646 / 648 / 651 | 174 / 176 / 190 | −72.9% | 7/7 |
+| Held sketch | 2451 / 2482 / 2633 | 1800 / 1828 / 1936 | −26.3% | 7/7 |
+| Held preview | 1617 / 1681 / 1766 | 1199 / 1256 / 1354 | −25.3% | 13/13 |
+| First loop | 559 / 575 / 625 | 453 / 476 / 544 | −17.4% | 11/13 |
+| Cached loop | 8.2 / 8.3 / 9.1 | 8.3 / 8.9 / 9.3 | +7.5% | 6/13 |
+| Revisions and export | 4326 / 4332 / 4888 | 2963 / 3104 / 3733 | −28.4% | 7/7 |
+| Held requests | 517 / 550 / 572 | 423 / 432 / 444 | −21.5% | 13/13 |
+| Catalog through edit | 241 / 254 / 340 | 138 / 144 / 174 | −43.1% | 13/13 |
+| Held catalog through edit | 237 / 249 / 387 | 226 / 285 / 356 | +14.5% | 10/13 |
+
+The cached loop and held catalog missed the timing gate. The latter had
+a worse median despite ten paired wins. Ordered pairs in rounded ms follow.
+Three context and validation pairs each reproduced 25,120 schema bytes,
+384,611 → 267,954 response bytes and 0/5 → 5/5 safe rejections.
+
+```text
+Edit
+650/172 645/176 651/174 648/174 646/217 678/178 646/201
+
+Sketch
+2380/1817 2584/1949 2466/1783 2435/1757 2482/1828 2681/1922 2723/1992
+
+Preview
+1743/1332 1875/1391 1766/1329 1737/1249 1840/1354 1860/1761 1681/1199
+1617/1221 1671/1144 1665/1256 1591/1175 1581/1183 1608/1360
+
+First loop
+627/476 625/579 583/544 568/484 559/594 585/593 734/453
+575/470 561/446 529/449 557/462 558/432 779/493
+
+Cached loop
+13.94/11.05 8.29/8.92 8.03/8.52 8.30/9.08 8.21/8.21 8.15/9.31 9.30/8.34
+11.38/11.16 7.53/8.21 9.09/8.33 8.72/9.11 8.26/7.39 8.73/9.37
+
+Revisions
+6348/4231 4986/4620 4323/3104 4329/3236 4332/3011 3839/2856 4791/2916
+
+Blind search
+510/420 561/422 549/423 661/421 550/442 517/451 507/432
+572/444 517/466 580/448 550/432 604/430 529/424
+
+Catalog
+312/189 254/144 218/128 252/163 220/135 254/159 242/141
+918/144 607/174 340/188 398/186 219/137 241/138
+
+Held catalog
+248/246 249/221 219/207 228/235 237/210 247/226 226/294
+411/285 463/408 387/473 419/356 385/364 373/309
+```
+
+### Results that did not generalize
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -1845,12 +1955,26 @@ reproduce the runner's concurrent load. Run
 `python -m pytest --durations=1 tests/test_mp5_copilot_ux_oddmeter_mcpb.py::test_cli_quote_shell_arg_win32_powershell_inert_and_rejects_control_chars`
 on each checkout with its own source on the import path.
 
+At 205b68f [Windows 3.10](https://github.com/geezoria/FLStudioMCP/actions/runs/52290034352/job/161711061911)
+returned a permission error on one of four concurrent synthetic model
+loads and [Ubuntu 3.10](https://github.com/geezoria/FLStudioMCP/actions/runs/52290034352/job/161711061944)
+averaged 30.91 ms over five sample searches with a 25 ms limit. Neither
+test nor its underlying implementation changed from #44. The two tests
+passed in all seven alternating local pairs on Windows Python 3.10.22
+and both versions passed 100 separate fixture repetitions of the model
+test. Neither runner failure has an established cause. Repeat with
+`python scripts/check_runner_replay.py` in the dev environment. It uses
+the current interpreter on both archived revisions. The script also
+passed all 14 test invocations and both sets of 100 fixture repetitions
+on Windows Python 3.12.10. These are repeated observations on the same
+two fixtures. They do not measure a failure probability on hosted runners.
+
 With the dev environment active and FL closed, the local non-timing suite
-passed 5,239 tests and skipped five. All 24 timing tests passed with the
+passed 5,291 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 5,268 distinct, case-sensitive test IDs once each.
+combined produced the same 5,320 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 844 new regression tests were added. The first run with
+cases moved and 896 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -1876,6 +2000,7 @@ With adapter integration and slot discovery tests both collected 5,093 and passe
 With legacy page formats, limiter and iterative tests both collected 5,189 and passed all five at 611f223.
 With the adapter contract tests both collected 5,232 and passed all five at 66522e3.
 With the protocol 2 count tests both collected 5,268 and passed all five at aba5410.
+With the scoped recovery tests both collected 5,320 and passed all five at 5f09936.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell

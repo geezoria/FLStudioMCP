@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 875 kontrol prošlo na výchozí verzi 158, po úpravách všech 875.
+Z celkem 927 kontrol prošlo na výchozí verzi 159, po úpravách všech 927.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -138,6 +138,14 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Ověření výběru efektů při každém kroku ladění | 4/12 | 12/12 | 8 | `Test-Session --iterations` |
 | Počet parametrů přímo na stránce, zobrazená hodnota a přesný název efektu | 22/43 | 43/43 | 21 | `Test-Session --adapter-contracts` |
 | Odmítnutí nepodporované metody přes protokol 2 a zachování ostatních chyb | 16/36 | 36/36 | 20 | `Test-Session --count-rpc` |
+| Obnova pouze odeslaných změn mixu, zachování souběžných úprav | 1/52 | 52/52 | 51 | `Test-Session --mix-scope` |
+
+Na `205b68f` prošlo 7 z 52 kontrol. Nezávislá revize ukázala, že po
+odmítnutém zásahu do limiteru mohla obnova přepsat ručně změněný Drive
+z 0,33 na 0,41. Na `5f09936` si server pamatuje zápisy od každé zálohy.
+Vrací jen tyto změny a zbývající rozdíly oznámí. Po ztrátě odpovědi
+musí počítat s tím, že zápis proběhl. Souběžnou úpravu téhož ovladače
+pak nedokáže rozlišit. Ručně vyvolaná obnova nadále vrací celou zálohu.
 
 Na `ea8c09a` prošlo 24 z 36 nových kontrol. Když starší adaptér
 vrátil počet parametrů na stránce a přes protokol 2 odmítl samostatný
@@ -242,7 +250,10 @@ Na Fruity Limiteru kontrola zastavila změnu po simulovaném přejmenování.
 
 Na závěr v jednorázovém projektu s prázdným Masterem a insertem 5 spusťte
 `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix`.
-Test načte Fruity Limiter a Pitcher a ponechá je v projektu. Při vynuceném
+Test načte Fruity Limiter a Pitcher a ponechá je v projektu. Při jedné
+simulované chybě čtení zůstal skutečný Gain na 0,375 a server rozdíl
+ohlásil. Platilo to i po předchozím snížení hlasitosti Masteru o 4 dB,
+které server správně vrátil. Při vynuceném
 návratu stropu z −1 na 0 dB stačil jediný zápis. Pitcher na FL 26.2.3
 zaokrouhlil rychlost dolů po 1/256 ve všech 31 měřeních. První oprava
 proto chybně zamítla všech pět předvoleb. Po úpravě prošly všechny a
@@ -322,9 +333,15 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 5 268 případů. Všech pět testů
+testů najdou oba spouštěče stejných 5 320 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
+
+Na `205b68f` jednou selhalo souběžné načtení modelu na Windows a
+na Ubuntu překročil dotaz nad 1 000 vzorky limit 25 ms. Příčina zůstala
+neznámá. Při místním ověření obou verzí na Windows s Pythonem 3.10.22
+i 3.12.10 prošlo všech sedm párů i 100 opakování načtení na každé verzi.
+Zopakovat je lze příkazem `python scripts/check_runner_replay.py`.
 
 Nejvíc zbývá získat ve vyhledávání, kde 28 ze 46 zadání nemělo správný
 výsledek ani v první trojici. Dále ve studeném startu (celkem 2,41 → 2,61 s),
