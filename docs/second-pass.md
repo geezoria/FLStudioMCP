@@ -79,6 +79,7 @@ Measure-Session edit
 Measure-Session edit --held
 Measure-Session sketch --previous f3090c8
 Measure-Session sketch --held
+Measure-Session sketch-fallback --pairs 13
 Measure-Session preview
 Measure-Session preview --held --previous 59b1e47
 Measure-Session revisions --previous 59b1e47
@@ -413,7 +414,21 @@ rollback and confines cleanup to the requested audition destination.
 
 ### Local checks
 
-With the dev environment active and FL closed, the final local split was
+On [Windows 3.12](https://github.com/geezoria/FLStudioMCP/actions/runs/52196012593/job/161406528834)
+the DnB sketch took 6,558 ms against 6,000 ms in the parallel step. All four
+styles now run in the existing serial timing step with both budgets unchanged
+(6 s create and 3 s render). This isolates them from pytest workers. It does
+not establish what slowed that runner. To model a machine without factory
+presets, `sketch-fallback` runs the same DnB dry run and build with the
+generated kit. All 13 pairs match on kit and preview WAVs, audit and parsed
+FLP. Local Q1 / median / Q3 in milliseconds were 1,352 / 1,447 / 1,602 →
+1,362 / 1,411 / 1,446 for the session (9/13 lower), 1,312 / 1,391 / 1,446 →
+1,320 / 1,341 / 1,381 for creation (9/13) and 407 / 436 / 489 → 366 / 372 /
+398 for render (12/13). Even the render's 14.71% reduction misses the timing
+rule. Worker peak fell from 360.5 to 141 MiB. The archive retains all pairs,
+including the initial seven with a 3% slower session median.
+
+With the dev environment active and FL closed, the pre-marker local split was
 4,399 passed and five skipped, then 20 timing tests passed with the original
 budgets. The first run with scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-SESSION_CASES = ("edit", "sketch", "checkpoint", "patch", "requests", "guard", "revisions", "idle", "catalog", "trace")
+SESSION_CASES = ("edit", "sketch", "sketch-fallback", "checkpoint", "patch", "requests", "guard", "revisions", "idle", "catalog", "trace")
 
 
 def count_tokens(metrics):
@@ -40,6 +40,32 @@ def _file(path):
 
 def _canonical(obj, folder):
     return json.dumps(obj, sort_keys=True, allow_nan=False).replace(json.dumps(str(folder))[1:-1], "<run>")
+
+
+def _sketch_fallback(folder):
+    """Dry run then compile with the headless kit used on machines without factory presets."""
+    from fl_studio_mcp import flp_builder, flp_parser
+
+    style = "dnb"
+    path = folder / f"{style}.flp"
+    dry_path = folder / f"{style}_dry.flp"
+    kwargs = dict(style=style, key="F", scale="minor", bars=8)
+    with patch.dict(os.environ, FLMCP_FL_PRESET_DIR=""):
+        start = time.perf_counter()
+        dry = flp_builder.sketch_beat_flp(dry_path, dry_run=True, **kwargs)
+        assert dry["ok"] and dry["preview"] is None and not dry_path.exists()
+        made = flp_builder.sketch_beat_flp(path, include_preview=True, overwrite=True, dry_run=False, **kwargs)
+        metrics = {"session_ms": _ms(start), "create_ms": made["elapsed_ms"],
+                   "render_ms": made["preview"]["render_ms"]}
+    report = made["preview"]
+    assert made["ok"] and report["ok"] and not report["audit"]["silent"]
+    report.pop("render_ms")
+    report["audit"].pop("render_ms")
+    kit = {k: _file(v) for k, v in made["kit_files"].items()}
+    assert {"pad", "lead"} <= kit.keys()
+    parsed = flp_parser.inspect_flp(path)
+    assert parsed["ok"] and parsed["patterns"]
+    return metrics, _digest(_canonical([kit, _file(report["output_path"]), report, parsed], folder))
 
 
 def _project(case, held, folder):
@@ -310,6 +336,8 @@ async def _trace(folder):
 def session_case(case, held, folder):
     if case == "trace":
         return asyncio.run(_trace(folder))
+    if case == "sketch-fallback":
+        return _sketch_fallback(folder)
     if case in {"edit", "sketch"}:
         return _project(case, held, folder)
     if case in {"checkpoint", "patch"}:
