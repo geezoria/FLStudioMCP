@@ -422,6 +422,53 @@ async def check_design_rollback(pid, synth, bridge, call, baseline):
         assert sound_design.load_patch_snapshot("AfterManual")["params"] == baseline["params"]
 
 
+async def check_design_best(pid, synth, bridge, call, baseline):
+    """Make an independent edit after the optimizer has accepted a new best patch."""
+    from fl_studio_mcp import sound_design
+
+    send = bridge.call_batch
+    heard, writes, manual = [], [], {}
+
+    def audition(*args, **kwargs):
+        heard.append(True)
+        return dict(ok=True, silent=False, centroid_hz=510. if len(heard) == 2 else 500.,
+                    attack_ms=90., sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    def intercept(actions):
+        scratch(pid)
+        if actions[0][0] != "plugins.setParam":
+            return send(actions)
+        controls = {p["param"]: p for _, p in actions}
+        if len(writes) == 1:
+            untouched = writes[0].keys() - controls.keys()
+            i = min(untouched or writes[0].keys())
+            edit = dict(writes[0][i], value=0. if writes[0][i]["value"] > .5 else 1.)
+            assert send([("plugins.setParam", edit)])[0]["result"]["value"] == edit["value"]
+            manual[i] = edit["value"]
+            if not untouched:
+                # FL must decline this knob, so only its peers can be reset.
+                actions = [(a, dict(p, expected_label="Deliberately stale") if p["param"] == i else p)
+                           for a, p in actions]
+        writes.append(controls)
+        return send(actions)
+
+    try:
+        with replace.object(sound_design, "audition_channel_sound", side_effect=audition), \
+                replace.object(bridge, "call_batch", intercept):
+            result = await call("plugin_design_to_target", channel=synth, intent="bright_lead",
+                                max_iterations=2, dry_run=False, failure=True)
+        assert result["best_iteration"] == 1 and result["rollback_error"], result
+        assert len(writes) == 3 and writes[2].keys() == writes[1].keys() - manual.keys(), writes
+        await call("plugin_patch_morph", action="snapshot", name="AfterBest", index=synth)
+        current = sound_design.load_patch_snapshot("AfterBest")["params"]
+        assert all(current[str(i)] == value for i, value in manual.items()), (manual, current)
+        print("PASS accepted audition, preserved independent edit", manual, "setters", list(map(len, writes)), flush=True)
+    finally:
+        await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
+        await call("plugin_patch_morph", action="snapshot", name="AfterBestRestore", index=synth)
+        assert sound_design.load_patch_snapshot("AfterBestRestore")["params"] == baseline["params"]
+
+
 async def check_callback_rejections(pid, synth, bridge, call, baseline):
     """Make FL itself reject a stale expectation in all or part of the first batch."""
     from fl_studio_mcp import sound_design, variations
@@ -1031,7 +1078,15 @@ async def check(pid, synth=None, mix=False):
             return data
 
         if mix:
-            return await check_mix(pid, bridge_client.get_client(), call)
+            bridge = bridge_client.get_client()
+            band = bridge.call("mixer.getEQ", track=1)["bands"][0]
+            scratch(pid)
+            rejected = bridge.call("mixer.setEQBand", track=1, band=0, gain_db=-6., freq_hz=-1.,
+                                   report_rejection=True)
+            assert rejected["ok"] is False and rejected["not_run"] and "positive" in rejected["error"]
+            assert bridge.call("mixer.getEQ", track=1)["bands"][0] == band
+            print("PASS EQ preflight refusal, no change to gain, frequency or width", flush=True)
+            return await check_mix(pid, bridge, call)
         plan = await call("fl_setup", action="install_bridge", dry_run=True)
         assert plan["controller"]["skipped"] == "fl_running" and all(f["action"] == "keep" for f in plan["files"])
         print("PASS matching scripts, controller skipped while FL runs", flush=True)
@@ -1214,6 +1269,7 @@ async def check(pid, synth=None, mix=False):
             await check_design_change(pid, synth, client, bridge, baseline)
             await check_design_layout(pid, synth, client, bridge, baseline)
             await check_design_rollback(pid, synth, bridge, call, baseline)
+            await check_design_best(pid, synth, bridge, call, baseline)
             await check_delivery_and_variations(pid, synth, bridge, call, baseline)
             await check_callback_rejections(pid, synth, bridge, call, baseline)
             await check_locked_capture(pid, synth, client, call)

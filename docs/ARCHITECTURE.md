@@ -476,12 +476,16 @@ their full scope. A manual edit to the very same dispatched control is
 indistinguishable from an unconfirmed write.
 
 Automatic design and variation recovery tracks the controls in each published
-batch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
+batch. Accepting a better audition starts a new record for recovery to that
+sound. The outer tool retains a separate record for exceptional recovery to
+the initial patch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
 could not publish the file or confirmed that FL acknowledged a replacement
 no-op. A missing reply alone leaves execution uncertain. Recovery includes
 those uncertain controls and excludes commands known never to have run.
 For automated recovery the server also requests `report_rejection` on
-`plugins.setParam` and the full mix's real-unit `plugins.setParamValue`.
+`plugins.setParam` and the full mix's `plugins.setParamValue` and `mixer.setEQBand`.
+The EQ preflight ends before the first setter, including a frequency
+probe on older versions of FL. Ordinary EQ requests keep their error handling.
 The bridge returns an application error with `not_run`
 only if the read-only guard refused the edit before entering the setter.
 Refusals never erase earlier writes to the same address. An exception in

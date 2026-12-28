@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Returning to a better audition leaves later manual changes alone on knobs the next proposals did not touch. Refresh the bridge to protect changes on EQ bands that FL refused before writing during a full mix.
 - Automatic sound design keeps the actual settings heard in FL, including stepped controls. Sound design and variations skip recovery writes for unpublished or confirmed cancelled commands. Refresh the bridge to also skip edits rejected inside FL before the setter runs and to recover when reading an untouched control throws. Recovery checks the full patch for linked changes and identifies the backup if verification fails.
 - Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
 - Adapters with gaps in parameter numbering can save and restore mixer checkpoints and full patches, including unmapped controls. Semantic edits verify the right address and automatic recovery skips unrelated value getters. Direct-only readers can still scan and save patches. Both `idx` and `index` work with inline or separately reported counts, including on limiter pages beyond 512 controls.
