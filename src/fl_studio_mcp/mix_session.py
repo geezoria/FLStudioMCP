@@ -328,12 +328,37 @@ def diff(name, other=None):
     return {"from": name, "to": other or "live", "changes": [r for r, _ in _changes(before, after)]}
 
 
+def _recovery_state(scoped, fields, control):
+    """Read only dispatched controls. An older bridge may still return a full track."""
+    client = get_client()
+    metadata = client.call("project.metadata")
+    selected, _ = _normalize_tracks(scoped, metadata["mixer_tracks"] - 1)
+    reads = []
+    for track in selected:
+        keys = sorted(key for index, key in fields if index == track)
+        if not keys:
+            continue
+        params = dict(track=track, recovery_fields=keys)
+        if "ceiling" in keys and control and track == control["index"]:
+            params["recovery_slot"] = control["slot"]
+        reads.append(("mixer.checkpointTrack", params))
+    tracks = {}
+    for (_, params), state in zip(reads, _actions(client, reads), strict=True):
+        if state["index"] != params["track"]:
+            raise ValueError("Mixer layout changed during recovery")
+        tracks[str(state["index"])] = state
+    return {"project": metadata.get("title"), "tracks": tracks, "include_plugin_params": False}
+
+
 def _control_reset(client, live, saved, control):
     """Read the entire label map, but only the value we can actually reset."""
     track, slot, param = (control[k] for k in ("index", "slot", "param"))
     loc = dict(index=track, slot=slot, location="mixer")
     fx = saved["tracks"][str(track)]["slots"][str(slot)]
-    current = live["tracks"][str(track)]["slots"].get(str(slot))
+    state = live["tracks"][str(track)]
+    if state.get("recovery_error"):
+        raise ValueError(state["recovery_error"])
+    current = state["slots"].get(str(slot))
     if not current or current["name"] != fx["name"]:
         raise ValueError("Master limiter slot changed before recovery")
     order = tuple(i for i, _ in control["layout"])
@@ -371,7 +396,7 @@ def restore(name, dry_run=False, *, exact_control=None, only_fields=None):
     def compare(current):
         return _changes(current, saved, restoring=True, exact_param=exact_param)
 
-    live = read_live() if only_fields is None else capture(False, channel_indices, track_indices=scoped)
+    live = read_live() if only_fields is None else _recovery_state(scoped, only_fields, exact_control)
     if saved["project"] and live["project"] and saved["project"] != live["project"]:
         return {"ok": False, "error": "The current project title differs from the checkpoint"}
     plan = compare(live)

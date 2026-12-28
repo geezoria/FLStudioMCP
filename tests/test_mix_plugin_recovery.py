@@ -954,6 +954,31 @@ def test_full_mix_unrelated_fx(monkeypatch, mix_wire, phase, fault):
     assert not any(c["action"] == "mixer.setSlot" for c in rack.commands)
 
 
+@pytest.mark.parametrize("fault", ["empty", "unreadable", "replacement"])
+def test_unverified_limiter_does_not_block_independent_fader(monkeypatch, mix_wire, fault):
+    rack = mix_wire
+    send = rack.call
+    applied = []
+
+    def call(action, **p):
+        reply = send(action, **p)
+        if action == "plugins.setParamValue":
+            applied.append(rack.values[0])
+            if fault == "empty":
+                monkeypatch.setattr(bridge.plugins, "isValid", lambda t, s, ug: t == 0 and s == 1)
+            else:
+                rack.name = "" if fault == "unreadable" else "Other Limiter"
+        return reply
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(loudness, "report", lambda *_: {"integrated_lufs": -9., "true_peak_dbtp": .5})
+    result = rack.tools["mixer_converge_mix"](mode="full", max_iterations=1, dry_run=False)
+    assert result.get("rollback_error") and not result.get("rolled_back_to_best"), result
+    assert applied == [rack.values[0]] and rack.values[0] < .8
+    assert len(rack.moves) == 2 and rack.controls[0]["volume"] == .8
+    assert not any(c["action"] == "plugins.setParam" for c in rack.commands)
+
+
 @pytest.mark.parametrize("field", ["volume", "pan", "stereo_separation"])
 @pytest.mark.parametrize("case", ["range", "partial", "readback", "accepted", "earlier"])
 def test_mix_track_refusal(monkeypatch, mix_wire, field, case):

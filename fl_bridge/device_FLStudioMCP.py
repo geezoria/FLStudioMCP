@@ -1964,8 +1964,35 @@ def h_mixer_snapshot(p):
             "routing_known": can_route and all(t["sends"] is not None for t in tracks if t["index"])}
 
 
+def _recovery_controls(tr, fields, slot):
+    """Partial read for automatic rollback only. Never used to save or verify a checkpoint."""
+    state = {"index": tr, "eq": {}, "routes": None, "slots": {}}
+    for field, getter in (("volume", "getTrackVolume"), ("pan", "getTrackPan"),
+                          ("stereo_separation", "getTrackStereoSep")):
+        if field in fields:
+            state[field] = getattr(mixer, getter)(tr)
+    if any(field.startswith("eq.") for field in fields):
+        state["eq"] = {str(b["band"]): {key: b[key] for key in ("gain", "frequency", "bandwidth")}
+                       for b in h_mixer_get_eq({"track": tr}).get("bands", [])
+                       if "eq.%d" % b["band"] in fields}
+    if slot is not None:
+        # A failed limiter identity check must not prevent independent fader recovery.
+        try:
+            if not 0 <= slot < _slot_count(tr, strict=True) or plugins.isValid(tr, slot, False) != 1:
+                raise ValueError("Master limiter slot no longer occupied")
+            name = plugins.getPluginName(tr, slot, 0, False)
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Missing Master limiter name")
+            state["slots"][str(slot)] = {"name": name, "enabled": None, "mix": None}
+        except Exception as exc:
+            state["recovery_error"] = "Cannot check Master limiter slot: %s" % exc
+    return state
+
+
 def h_mixer_checkpoint_track(p):
     tr = _mixer_track(p["track"])
+    if "recovery_fields" in p:
+        return _recovery_controls(tr, p["recovery_fields"], p.get("recovery_slot"))
     state = _mx_info(tr)
     if state["volume_db"] is not None and not math.isfinite(state["volume_db"]):
         state["volume_db"] = None
