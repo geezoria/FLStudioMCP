@@ -130,6 +130,8 @@ if __name__ == "__main__":
     group.add_argument("--adapter-contracts", action="store_true", help="Check inline counts, displays and FX names")
     group.add_argument("--count-rpc", action="store_true", help="Check declined count methods through protocol 2")
     group.add_argument("--mix-scope", action="store_true", help="Preserve manual changes across full mix recovery")
+    group.add_argument("--best-scope", action="store_true", help="Scope sound recovery to the accepted audition")
+    group.add_argument("--eq-refusal", action="store_true", help="Check real bridge EQ refusals before recovery")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -270,6 +272,12 @@ if __name__ == "__main__":
         cases = ("test_mix_plugin_recovery.py::test_full_mix_preflight",
                  "test_mix_plugin_recovery.py::test_full_mix_scope")
         refs = [BASE, "205b68f", args.head]
+    if args.best_scope:
+        cases = ("test_mix_plugin_recovery.py::test_design_best_scope",)
+        refs = [BASE, "8d08fcc", args.head]
+    if args.eq_refusal:
+        cases = ("test_mix_plugin_recovery.py::test_full_mix_eq_refusal", "test_bridge_handlers.py::test_eq_rejection")
+        refs = [BASE, "8d08fcc", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

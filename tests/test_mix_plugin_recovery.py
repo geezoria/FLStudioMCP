@@ -697,6 +697,65 @@ def test_full_mix_preflight(monkeypatch, rack, initial_db, fault):
     assert not result["rolled_back_to_best"] and result.get("rollback_error"), result
 
 
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("case", ["clean", "manual", "interrupted", "getter", "lost", "refused", "cancelled", "both"])
+def test_design_best_scope(monkeypatch, tmp_path, rack, display, case):
+    """A previous proposal must not authorize resetting a new manual edit."""
+    from fl_studio_mcp import protocol
+
+    rack.name, rack.display = "Serum", display
+    rack.labels = ["Filter 1 Cutoff", "Filter 1 Resonance", "Macro X"]
+    rack.values = [.25, .5, .41]
+    heard = []
+    send = rack.call_batch
+    injected = []
+
+    def batch(actions):
+        if not injected and len(heard) == 2 and any(a == "plugins.setParam" for a, _ in actions):
+            injected.append(True)
+            if case == "lost":
+                send(actions)
+                rack.values[1] = .91
+                raise TimeoutError("lost setter reply")
+            if case == "cancelled":
+                rack.values[1] = .91
+                raise getattr(protocol, "CommandNotRun", protocol.RPCError)("batch", "cancelled")
+            if case == "refused":
+                rack.values[1] = .91
+                for action, p in actions:
+                    if action == "plugins.setParam" and p["param"] == 1:
+                        p["expected_label"] = "Other"
+        return send(actions)
+
+    def read(i, *args):
+        if case == "getter" and i == 1 and len(heard) == 3:
+            raise RuntimeError("unreadable resonance")
+        return rack.read(i, *args)
+
+    def audition(*args, **kwargs):
+        heard.append(rack.values.copy())
+        if len(heard) == 3 and case in ("manual", "interrupted", "getter"):
+            rack.values[1] = .91
+            if case == "interrupted":
+                raise RuntimeError("interrupted audition")
+        improved = 1500. if case in ("refused", "both") else 510.
+        return dict(ok=True, silent=False, centroid_hz=improved if len(heard) == 2 else 500.,
+                    attack_ms=90., sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    monkeypatch.setattr(bridge.plugins, "getParamValue", read)
+    monkeypatch.setattr(rack, "call_batch", batch)
+    result = run_design(monkeypatch, tmp_path, rack, rack.write, audition, 2)
+    assert injected and result["best_iteration"] == 1, result
+    expected = {"both": [0, 1, 0, 1, 0, 1], "cancelled": [0, 1]}.get(case, [0, 1, 0, 0])
+    assert [i for _, i, _ in rack.writes] == expected, (rack.writes, result)
+    if case in ("both", "clean"):
+        assert rack.values == heard[1] and result["ok"] and result["rolled_back_to_best"]
+    else:
+        assert rack.values == [heard[1][0], .91, .41]
+        assert not result["ok"] and not result.get("rolled_back_to_best")
+        assert result.get("apply_error" if case == "cancelled" else "rollback_error"), result
+
+
 @pytest.mark.parametrize("field", ["pan", "stereo_separation", "eq", "volume"])
 @pytest.mark.parametrize("failure", ["cancelled", "rejected", "lost", "failed", "after-best", "after-reset"])
 def test_full_mix_scope(monkeypatch, rack, field, failure):
@@ -769,6 +828,79 @@ def test_full_mix_scope(monkeypatch, rack, field, failure):
     assert bands["0"]["gain"] == .7 and rack.values == [.66] and not rack.writes
     assert len(attempts) == {"cancelled": 1, "rejected": 1, "lost": 2, "failed": 2,
                              "after-best": 2, "after-reset": 3}[failure]
+
+
+@pytest.mark.parametrize("case", ["none", "type", "throw", "count", "fewer", "setter", "lost"])
+def test_full_mix_eq_refusal(monkeypatch, rack, case):
+    """Run actual EQ handlers, including the first setter of a partial application."""
+    rack.track = 0
+    before = dict(frequency=.4, gain=.5, bandwidth=.3)
+    state = before.copy()
+    writes, failures = [], []
+    send = rack.call
+    uncertain = case in ("setter", "lost")
+
+    def count():
+        if failures:  # Transient error. A compensating write would now succeed.
+            return 3
+        if case == "count":
+            raise RuntimeError("band count unavailable")
+        return 2 if case == "fewer" else 3
+
+    def frequency(t, b, mode=0):
+        if not mode:
+            return state["frequency"]
+        if case == "throw":
+            raise RuntimeError("unavailable Hz")
+        if case == "type":
+            raise TypeError("no mode")
+        return None if case == "none" else 4000.
+
+    def write(t, b, v, key):
+        writes.append((t, b, key))
+        state[key] = v
+        if case == "setter" and len(writes) == 1:
+            raise RuntimeError("setter changed FL before failing")
+
+    def call(action, **p):
+        if action == "mixer.checkpointTrack" and p["track"] == 1:
+            return dict(send(action, **p), eq={"2": state.copy()})
+        if action in ("mixer.setEQBand", "mixer.getEQ"):
+            result = bridge._execute(action, p)
+            if case == "lost" and not failures and writes:
+                raise TimeoutError("lost confirmation")
+            return result
+        return send(action, **p)
+
+    def drive(**cb):
+        if not uncertain:
+            state["gain"] = .89
+        try:
+            applied = cb["apply_fn"]([dict(kind="eq_band", track=1, band=2, freq_hz=4000, after_db=1.)])
+            if applied.get("ok") is False:
+                failures.append(applied["error"])
+        except Exception as exc:
+            failures.append(str(exc))
+        restored = cb["restore_fn"](None)
+        return dict(ok=False, rollback_error=restored.get("error"), rolled_back_to_best=restored["ok"])
+
+    monkeypatch.setattr(bridge.general, "getVersion", lambda: 45)
+    monkeypatch.setattr(bridge.ui, "getVersion", lambda: "26.2.3")
+    monkeypatch.setattr(bridge.mixer, "getEqBandCount", count)
+    monkeypatch.setattr(bridge.mixer, "getEqFrequency", frequency)
+    for suffix in ("Gain", "Frequency", "Bandwidth"):
+        if suffix != "Frequency":
+            monkeypatch.setattr(bridge.mixer, "getEq" + suffix, lambda *_, k=suffix.lower(): state[k])
+        monkeypatch.setattr(bridge.mixer, "setEq" + suffix,
+                            lambda t, b, v, k=suffix.lower(): write(t, b, v, k), raising=False)
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(closed_loop_mix, "converge_multitrack_mix", drive)
+    result = rack.tools["mixer_converge_mix"](mode="full", dry_run=False, kick_track=1)
+    assert failures and failures[0] and result["rolled_back_to_best"] == uncertain, (writes, result)
+    if uncertain:
+        assert writes and state == before and not result.get("rollback_error")
+    else:
+        assert not writes and state == dict(before, gain=.89) and result.get("rollback_error")
 
 
 @pytest.mark.parametrize("key", ["idx", "index", "separate"])

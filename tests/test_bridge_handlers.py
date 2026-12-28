@@ -1041,6 +1041,51 @@ def test_eq_frequency_with_partial_readback(monkeypatch, version, api, hz, refre
     assert len(written) == 1
 
 
+@pytest.mark.parametrize("case", ["reader", "setter", "initial", "probe", "lagged", "invalid", "partial"])
+def test_eq_rejection(monkeypatch, case):
+    m = bridge.mixer
+    written = []
+    legacy = case in ("initial", "probe")
+    monkeypatch.setattr(bridge.general, "getVersion", lambda: 45)
+    monkeypatch.setattr(bridge.ui, "getVersion", lambda: "26.1.7" if legacy else "26.2.3")
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+
+    def read(t, b, mode=0):
+        if case == "initial":
+            raise RuntimeError("unreadable frequency")
+        if mode and case in ("probe", "lagged"):
+            raise TypeError("no Hz")
+        return 1000. if mode else .4
+
+    def write(t, b, v):
+        written.append(v)
+        if case == "partial":
+            raise RuntimeError("partial")
+
+    monkeypatch.setattr(m, "getEqFrequency", read)
+    monkeypatch.setattr(m, "setEqFrequency", write, raising=False)
+    if case == "reader":
+        monkeypatch.delattr(m, "getEqGain")
+    if case == "setter":
+        monkeypatch.delattr(m, "setEqFrequency")
+    p = dict(track=1, band=0, freq_hz=880, report_rejection=True)
+    if case == "invalid":
+        p["freq_hz"] = -1
+        with pytest.raises(ValueError):
+            bridge._execute("mixer.setEQBand", dict(p, report_rejection=False))
+    if case == "partial":
+        with pytest.raises(RuntimeError, match="partial"):
+            bridge._execute("mixer.setEQBand", p)
+        assert len(written) == 1
+        return
+    result = bridge._execute("mixer.setEQBand", p)
+    assert result["ok"] is False and result.get("error")
+    if case == "probe":
+        assert not result.get("not_run") and written == [0., 1., .4]
+    else:
+        assert not written and result.get("not_run") is True
+
+
 def test_set_eq_band_handles_fl262_lagged_readback(monkeypatch):
     """FL Studio 26.2 [build 5858] lags mixer.getEq* getters until the callback ends."""
     m = bridge.mixer
