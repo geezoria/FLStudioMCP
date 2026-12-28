@@ -555,14 +555,18 @@ def plan_shape_sound(
 def write_receipt(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
     """Count acknowledged setters separately from rejected or undispatched work."""
     applied = sum(1 for row in rows if row["ok"])
+    receipt = {"ok": applied == planned, "applied_count": applied}
+    warnings = [row["warning"] for row in rows if row.get("warning")]
+    if warnings:
+        receipt["warnings"] = warnings
     if applied == planned:
-        return {"ok": True, "applied_count": applied}
+        return receipt
     unknown = sum(1 for row in rows if row.get("unconfirmed"))
     failed = len(rows) - applied - unknown
     skipped = planned - len(rows)
     detail = next((r["error"] for r in rows if r.get("error")), "No setter confirmation")
     return {
-        "ok": False, "applied_count": applied, "failed_count": failed,
+        **receipt, "failed_count": failed,
         "unattempted_count": skipped, "unconfirmed_count": unknown,
         "error": (f"{applied} applied, {failed} failed, {unknown} unconfirmed, {skipped} not attempted. "
                   f"{detail}. Inspect the original plugin and undo history before retrying."),
@@ -623,6 +627,8 @@ def apply_param_changes(
                 "ok": bool(res.get("ok")) and inner_ok,
                 "error": res.get("error") or inner_err,
             })
+            if isinstance(inner, dict) and inner.get("warning"):
+                results[-1]["warning"] = inner["warning"]
         if any(not r["ok"] for r in results[offset:]):
             break
     return results

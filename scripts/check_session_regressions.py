@@ -94,6 +94,7 @@ if __name__ == "__main__":
     group.add_argument("--slots", action="store_true", help="Reject incomplete FX racks in the actual bridge")
     group.add_argument("--writes", action="store_true", help="Exercise mid-restore and final audition changes")
     group.add_argument("--recovery", action="store_true", help="Exercise unavailable controls and partial operations")
+    group.add_argument("--display", action="store_true", help="Distinguish accepted writes from display failures")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -109,6 +110,10 @@ if __name__ == "__main__":
     if args.recovery:
         cases = RECOVERY
         refs = [BASE, "18d2c03", "40254b2", args.head]
+    if args.display:
+        cases = ("test_bridge_handlers.py::test_post_set_display_failure",
+                 "test_bridge_handlers.py::test_normalized_set_keeps_value_on_display_failure")
+        refs = [BASE, "f2b4ca0", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

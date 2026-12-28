@@ -1455,6 +1455,33 @@ def test_last_moment_replacement_rejected_inside_callback(monkeypatch, mismatch)
 @pytest.mark.parametrize("operation", ["restore", "morph", "take", "console"])
 @pytest.mark.parametrize("failure", ["swap", "one_failed", "second_batch"])
 def test_guarded_patch_receipt_counts_only_accepted_writes(tmp_path, monkeypatch, operation, failure):
+    _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure)
+
+
+@pytest.mark.parametrize("operation", ["restore", "morph", "take", "console"])
+@pytest.mark.parametrize("failure", ["display", "display_and_setter"])
+def test_post_set_display_failure(tmp_path, monkeypatch, operation, failure):
+    _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure)
+
+
+def test_normalized_set_keeps_value_on_display_failure(monkeypatch):
+    writes = []
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((3, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda *args: writes.append(args))
+
+    def broken_display(pid, channel, slot, global_index):
+        raise RuntimeError("no text available")
+
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", broken_display)
+    result = bridge._action_response(dict(action="plugins.setParam", params={"param": 7, "value": .8}))
+    assert writes == [(.8, 7, 3, -1, 0, True)]
+    assert result["ok"] and result["result"]["value"] == .8
+    assert result["result"]["value_string"] is None
+    assert "no text available" in result["result"]["warning"]
+
+
+def _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure):
     from anyio import run
     from mcp.client import Client
     from fl_studio_mcp import bridge_client, console_server, sound_design, variations
@@ -1463,11 +1490,19 @@ def test_guarded_patch_receipt_counts_only_accepted_writes(tmp_path, monkeypatch
 
     written = []
     name = "Synth"
-    reject_at = {"swap": None, "one_failed": 7, "second_batch": 54}[failure]
+    reject_at = {"one_failed": 7, "second_batch": 54, "display_and_setter": 14}.get(failure)
+    count = 33 if failure.startswith("display") else 65
+    values = [.8] * count
+
+    def display(index, *args):
+        if failure.startswith("display") and index == 7 and index in written:
+            raise RuntimeError("no display text")
+        return str(values[index])
 
     def write(value, index, *args):
         if index == reject_at:
             raise RuntimeError("automation refused")
+        values[index] = value
         written.append(index)
 
     monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
@@ -1475,10 +1510,10 @@ def test_guarded_patch_receipt_counts_only_accepted_writes(tmp_path, monkeypatch
     monkeypatch.setattr(bridge, "_log", lambda *_: None)
     monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
     monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: name)
-    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 65)
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: count)
     monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: f"Macro {i}")
-    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *_: .5)
-    monkeypatch.setattr(bridge, "_param_value_string", lambda *_: "")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda index, *_: values[index])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
     monkeypatch.setattr(bridge.plugins, "setParamValue", write)
 
     class Host:
@@ -1497,6 +1532,7 @@ def test_guarded_patch_receipt_counts_only_accepted_writes(tmp_path, monkeypatch
     monkeypatch.setattr(plugin_tools, "get_client", lambda: host)
     monkeypatch.setattr(bridge_client, "get_client", lambda: host)
     sound_design.save_patch_snapshot(host, "Saved", index=0)
+    values[:] = [.2] * count
     args = (dict(action="restore", name="Saved") if operation == "restore"
             else dict(action="morph", snapshot_a="Saved", snapshot_b="Saved"))
     args.update(index=0, dry_run=False)
@@ -1515,7 +1551,17 @@ def test_guarded_patch_receipt_counts_only_accepted_writes(tmp_path, monkeypatch
         receipt = console.dispatch("plugin_patch_morph", args)
     else:
         receipt = run(exercise)
-    expected = {"swap": (0, 32, 33), "one_failed": (31, 1, 33), "second_batch": (63, 1, 1)}[failure]
+    if failure.startswith("display"):
+        expected_indices = list(range(count)) if failure == "display" else [i for i in range(32) if i != reject_at]
+        assert sorted(written) == expected_indices, (receipt["applied_count"], values)
+        assert values == [.8 if i in expected_indices else .2 for i in range(count)]
+        assert receipt["applied_count"] == len(written)
+        assert len(receipt["warnings"]) == 1 and "no display text" in receipt["warnings"][0]
+        if failure == "display":
+            assert receipt["ok"]
+            return
+    expected = {"swap": (0, 32, 33), "one_failed": (31, 1, 33),
+                "second_batch": (63, 1, 1), "display_and_setter": (31, 1, 1)}[failure]
     assert not receipt["ok"] and receipt["applied_count"] == len(written) == expected[0]
     assert (receipt["failed_count"], receipt["unattempted_count"]) == expected[1:]
     assert ("changed" if failure == "swap" else "automation refused") in receipt["error"]

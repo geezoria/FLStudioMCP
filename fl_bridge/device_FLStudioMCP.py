@@ -2346,10 +2346,13 @@ def h_plugins_set_param(p):
     plugins.setParamValue(v, pid, idx, slot, 0, ug)
     # Mixer effects report the old getParamValue until the next callback, while
     # the value string is already current (FL 26.1.7), so echo the value set.
-    return {
-        "value": v,
-        "value_string": _param_value_string(pid, idx, slot, ug),
-    }
+    # An optional display failure after the setter must not invite a retry.
+    try:
+        display = _param_value_string(pid, idx, slot, ug)
+    except Exception as exc:
+        return {"value": v, "value_string": None,
+                "warning": "Parameter %d set, display unavailable (%s: %s)" % (pid, type(exc).__name__, exc)}
+    return {"value": v, "value_string": display}
 
 
 def h_plugins_set_param_value(p):

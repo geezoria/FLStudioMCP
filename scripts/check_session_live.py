@@ -59,7 +59,8 @@ async def check(pid, synth=None):
             assert len(rejected) == 2 and all(not row["ok"] and "changed" in row["error"] for row in rejected)
             assert not mix_session.diff("Scratch")["changes"]
             await call("mixer_set_slot", track=1, slot=1, enabled=False)
-            await call("plugin_set_param", **loc, param=0, value=.345)
+            changed = await call("plugin_set_param", **loc, param=0, value=.345)
+            assert changed["value"] == .345 and "value_string" in changed
             await call("mixer_mute", track=1, muted=not before["is_muted"])
             fields = [r["field"] for r in mix_session.diff("Scratch")["changes"]]
             assert "slots.1.enabled" in fields and any(f.startswith("slots.0.params.0.") for f in fields), fields
@@ -129,6 +130,26 @@ async def check(pid, synth=None):
         assert sound_design.load_patch_snapshot("Rejected")["params"] == patch["params"]
         print("PASS live rejected writes", rejected["failed_count"], "unsent", rejected["unattempted_count"], flush=True)
         assert (await call(patch_tool, dry_run=False, **restore))["applied_count"] == patch["param_count"]
+        # FL has no switch for breaking a stock plugin's display getter. Simulate
+        # the missing display only after a real acknowledgement from the setter.
+        written = []
+
+        def display_warning(actions):
+            replies = send(actions)
+            for (action, params), reply in zip(actions, replies, strict=True):
+                if action == "plugins.setParam":
+                    assert reply["ok"] and reply["result"]["value"] == params["value"]
+                    written.append(params["param"])
+                    if params["param"] == 7:
+                        reply["result"].update(value_string=None, warning="simulated display failure")
+            return replies
+
+        with replace.object(bridge, "call_batch", display_warning):
+            completed = await call(patch_tool, dry_run=False, **restore)
+        assert completed["warnings"] == ["simulated display failure"]
+        assert completed["applied_count"] == len(written) == patch["param_count"]
+        assert sorted(written) == list(range(patch["param_count"]))
+        print("PASS real writes after simulated display warning", len(written), flush=True)
         await call(patch_tool, action="snapshot", name="EQ2-after", **loc)
         assert sound_design.load_patch_snapshot("EQ2-after")["params"] == patch["params"]
         print("PASS live layout and identity rejection, restore and parameter readback", flush=True)
