@@ -127,6 +127,7 @@ if __name__ == "__main__":
     group.add_argument("--page-formats", action="store_true", help="Check ID aliases and separately reported counts")
     group.add_argument("--limiter-pages", action="store_true", help="Check Master addresses beyond the semantic window")
     group.add_argument("--iterations", action="store_true", help="Confirm FX slots in iterative EQ fits")
+    group.add_argument("--adapter-contracts", action="store_true", help="Check inline counts, displays and FX names")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -255,6 +256,10 @@ if __name__ == "__main__":
     if args.iterations:
         cases = ("test_ears_pro.py::test_iteration_slots",)
         refs = [BASE, "2e62a72", args.head]
+    if args.adapter_contracts:
+        cases = ("test_inventory_adapters.py::TestAdapterContracts",
+                 "test_mix_plugin_recovery.py::test_limiter_slot_name")
+        refs = [BASE, "0d75b85", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

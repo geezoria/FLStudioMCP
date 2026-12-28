@@ -304,3 +304,136 @@ class TestPageFormats:
                 else:
                     api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
             assert "project.saveUndo" not in host.calls and not host.writes
+
+
+class TestAdapterContracts:
+    @pytest.fixture(params=["dense", "sparse"])
+    def adapter(self, request, monkeypatch):
+        host = Host("forward")
+        host.rows[0]["name"] = "Fil Cutoff"
+        if request.param == "dense":
+            for i, row in enumerate(host.rows):
+                row["idx"] = i
+        send = host.call
+
+        def call(action, **p):
+            reply = send(action, **p)
+            if action == "plugins.params" and request.param == "sparse":
+                for item in reply["params"]:
+                    item["index"] = item.pop("idx")
+            return reply
+
+        monkeypatch.setattr(host, "call", call)
+        monkeypatch.setattr(plugins, "get_client", lambda: host)
+        return host
+
+    @pytest.mark.parametrize("batch", [False, True])
+    @pytest.mark.parametrize("missing", ["exception", "unsupported", "unknown action: plugins.paramCount", -32601])
+    def test_inline_count(self, api, monkeypatch, adapter, batch, missing):
+        send = adapter.call
+
+        def call(action, **p):
+            if action == "plugins.paramCount":
+                if missing == "exception":
+                    raise NotImplementedError(action)
+                return {"ok": False, "error": {"code": missing} if isinstance(missing, int) else missing}
+            page = send(action, **p)
+            if action == "plugins.params":
+                page["count"] = page.pop("total")
+            return page
+
+        monkeypatch.setattr(adapter, "call", call)
+        if not batch:
+            monkeypatch.setattr(plugins, "get_client", lambda: SimpleNamespace(call=call))
+        idx = adapter.rows[0]["idx"]
+        assert api["plugin_semantic_map"](channel=0)["controls"]["cutoff"]["index"] == idx
+        assert api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})["ok"]
+        assert adapter.writes == [idx] and adapter.rows[0]["value"] == .86
+
+    @pytest.mark.parametrize("after", [False, True])
+    @pytest.mark.parametrize("fault", ["timeout", "error", "conflict", "absent", "negative", "bool", "short"])
+    def test_inline_failure(self, api, monkeypatch, fault, after):
+        host = Host("forward")
+        host.rows[0]["name"] = "Fil Cutoff"
+        send = host.call
+
+        def call(action, **p):
+            if after and not host.writes:
+                return send(action, **p)
+            if action == "plugins.paramCount":
+                if fault == "timeout":
+                    raise TimeoutError("count timed out")
+                if fault == "error":
+                    return {"error": "device unavailable"}
+                if fault == "conflict":
+                    return {"ok": False, "error": "unsupported", "count": 3}
+                return {"ok": False, "error": "unsupported"}
+            reply = send(action, **p)
+            if action == "plugins.params":
+                total = reply.pop("total")
+                if fault != "absent":
+                    reply["count"] = {"negative": -1, "bool": True}.get(fault, total)
+                if fault == "short":
+                    reply["params"].pop()
+            return reply
+
+        monkeypatch.setattr(host, "call", call)
+        monkeypatch.setattr(plugins, "get_client", lambda: host)
+        if after:
+            result = api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+            assert host.writes == [10] and not result["ok"] and not result["all_verified"]
+        else:
+            with pytest.raises((ValueError, TimeoutError)):
+                api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+            assert "project.saveUndo" not in host.calls and not host.writes
+
+    @pytest.mark.parametrize("echo", ["86%", "stale", "missing-readback"])
+    def test_display(self, api, monkeypatch, adapter, echo):
+        send = adapter.call
+
+        def call(action, **p):
+            reply = send(action, **p)
+            if action == "plugins.setParam":
+                reply.pop("value_string")
+                reply["display"] = echo
+            for item in reply.get("params", []):
+                item.pop("value_string")
+                if not adapter.writes or echo != "missing-readback":
+                    item["display"] = f"{item['value']:.0%}"
+            return reply
+
+        monkeypatch.setattr(adapter, "call", call)
+        result = api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+        row, = result["applied"]
+        assert result["ok"] and row["before_display"] == "25%" and row["after"] == .86
+        assert row["after_display"] == ("" if echo == "missing-readback" else "86%")
+
+    @pytest.mark.parametrize("layout", ["normal", "empty", "changed"])
+    def test_slot_name(self, api, monkeypatch, adapter, layout):
+        send = adapter.call
+        if layout == "empty":
+            adapter.rows.clear()
+
+        def call(action, **p):
+            reply = send(action, **p)
+            if action == "plugins.name":
+                reply["name"] = "Different" if layout == "changed" else "Serum "
+            if action == "mixer.checkpointTrack":
+                reply["slots"]["0"]["name"] = "Serum "
+            return reply
+
+        monkeypatch.setattr(adapter, "call", call)
+        monkeypatch.setattr(mix_session, "get_client", lambda: adapter)
+        if layout == "changed":
+            with pytest.raises(ValueError):
+                mix_session.save("First")
+            assert not mix_session._path("First").exists() and not adapter.writes
+            return
+        mix_session.save("First")
+        assert mix_session._load("First")["tracks"]["0"]["slots"]["0"]["name"] == "Serum "
+        assert not mix_session.diff("First")["changes"]
+        if adapter.rows:
+            api["plugin_patch_morph"](action="snapshot", name="Patch", index=0)
+            adapter.rows[0]["value"] = .9
+            api["plugin_patch_morph"](action="restore", name="Patch", index=0, dry_run=False)
+            assert adapter.rows[0]["value"] == .25 and not mix_session.diff("First")["changes"]

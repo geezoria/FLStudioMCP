@@ -637,6 +637,11 @@ def test_limiter_page_addresses(monkeypatch, rack, key, case):
         assert not result["ok"] and not rack.writes and rack.values[0] == .5
 
 
+def test_limiter_slot_name(monkeypatch, rack):
+    rack.name = "Fruity Limiter "
+    test_limiter_page_addresses(monkeypatch, rack, "idx", "513")
+
+
 @pytest.mark.parametrize("route", ["design", "no-display", "variations", "callable"])
 @pytest.mark.parametrize("fault", ["lock", "heartbeat", "encode", "replace", "manual", "cancel", "lost", "malformed"])
 def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):
