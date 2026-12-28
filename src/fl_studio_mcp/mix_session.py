@@ -107,7 +107,7 @@ def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
             for slot, fx in state["slots"].items():
                 locations.append({"index": state["index"], "slot": int(slot), "location": "mixer"})
                 effects.append(fx)
-        for fx, (name, _, rows) in zip(effects, inventories(client, locations), strict=True):
+        for fx, (name, _, rows, _) in zip(effects, inventories(client, locations), strict=True):
             if name != fx["name"]:
                 raise ValueError("Plugin changed during capture")
             fx["params"] = {str(p["idx"]): {"name": p["name"], "value": p["value"]} for p in rows}

@@ -194,7 +194,7 @@ def _audition_channel_with_wav(
     return out
 
 
-def _verify_normalized_changes(client, loc, name, expected_count, applied, changes, errors, warnings):
+def _verify_normalized_changes(client, loc, name, expected_count, applied, changes, errors, warnings, positions):
     """A setter echoes its input. Read the actual controls on a later FL callback."""
     from ..plugin_reads import checked_batch, matches_normalized, validate_param
 
@@ -203,9 +203,18 @@ def _verify_normalized_changes(client, loc, name, expected_count, applied, chang
     for start in range(0, len(pending), 31):
         group = pending[start:start + 31]
         actions = [("plugins.name", loc)]
-        actions.extend(("plugins.params", dict(loc, offset=row["index"], limit=1)) for row, _ in group)
+        actions.extend(("plugins.params", dict(loc, offset=positions[row["index"]], limit=1)) for row, _ in group)
         try:
-            identity, *pages = checked_batch(client, actions)
+            # The mapping came from direct pages. Preserve that addressing
+            # on sparse hosts, including those with no batch pagination.
+            direct = any(i != pos for i, pos in positions.items())
+            identity, *pages = checked_batch(client, actions, direct=direct)
+            if not direct and expected_count and all(
+                page.get("total") == 0 and page.get("params") == [] for page in pages
+            ):
+                if identity.get("name", "").strip() != name:
+                    raise ValueError("Plugin changed before readback")
+                identity, *pages = checked_batch(client, actions, direct=True)
             if identity.get("name", "").strip() != name:
                 raise ValueError("Plugin changed before readback")
         except Exception as exc:
@@ -1452,6 +1461,9 @@ def register(tools: ToolRegistrar) -> None:
             if eff_dry_run or not plan["changes"]:
                 return base_out
 
+            positions = {p["index"]: pos for pos, p in enumerate(raw_params)}
+            if len(positions) != len(raw_params) or any(i < 0 for i in positions):
+                raise ValueError("Invalid or duplicate parameter in plugin layout. Preview again.")
             label_suffix = plan["macro"] or "controls"
             client.call("project.saveUndo", name=f"fLMCP shape {live_name} ({label_suffix})")
 
@@ -1570,7 +1582,7 @@ def register(tools: ToolRegistrar) -> None:
                 result_changes.append(change_out)
 
             _verify_normalized_changes(client, loc, live_name, guard.get("expected_count"),
-                                       applied, result_changes, errors, warnings)
+                                       applied, result_changes, errors, warnings, positions)
             all_verified = all(item.get("verified", item["ok"]) is True for item in applied)
             return {
                 **base_out,

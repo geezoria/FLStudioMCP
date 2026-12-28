@@ -436,7 +436,7 @@ def design_layout(rows):
     return {"count": len(labels), "digest": hashlib.sha256(json.dumps(labels).encode()).hexdigest()}
 
 
-def _control_map(loc, name, total, rows, cached=None, *, for_edit=False):
+def _control_map(loc, name, total, rows, cached=None, *, for_edit=False, direct=False):
     mapped = cached if cached is not None else classify_parameters(rows)
     if cached is None and rows:
         key = f"{_ONTOLOGY_VERSION}::{name}::{total}"
@@ -467,6 +467,8 @@ def _control_map(loc, name, total, rows, cached=None, *, for_edit=False):
         # full precision until backup, outside the public map and disk cache.
         result["_values"] = {p["idx"]: values[p["idx"]]["value"] for p in enriched.values()}
         result["_layout"] = _layout(rows)
+        if direct:
+            result["_direct_labels"] = {p["idx"]: p["name"] for p in rows}
     return result
 
 
@@ -484,7 +486,7 @@ def map_plugin_controls(
     loc = dict(index=index, slot=slot, location=location)
     # A previous count cannot bound another callback. Read labels and live
     # values together in 128-row pages, including on classification hits.
-    name, total, _, rows = _inventory(client, loc)
+    name, total, direct, rows = _inventory(client, loc)
     if design_rows is not None:
         # Both sound-design matchers must see the same live inventory.
         design_rows.extend(rows)
@@ -498,8 +500,8 @@ def map_plugin_controls(
                 and i in labels and labels[i] == info.get("name")
                 for info in mapped.values()
             ):
-                return _control_map(loc, name, total, rows, mapped, for_edit=for_edit)
-    return _control_map(loc, name, total, rows, for_edit=for_edit)
+                return _control_map(loc, name, total, rows, mapped, for_edit=for_edit, direct=direct)
+    return _control_map(loc, name, total, rows, for_edit=for_edit, direct=direct)
 
 
 def plan_shape_sound(
@@ -805,12 +807,13 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
         resetting = None  # Verification must never read a partial inventory.
     rows = []
     direct = False
-    if expected and hasattr(client, "call_batch"):
+    if expected:
         # During automatic recovery an unrelated knob may only become
         # readable again after the reset. Require its address and label,
         # never consume its value. Full verification still reads everything.
         live_name, _, rows, direct = patch_inventory(
             client, loc, resetting=resetting, direct=any(s.get("direct_params") for s in snapshots),
+            order=tuple(map(int, snapshots[0]["params"])) if resetting is not None else (),
         )
         layout = _layout(rows)
     else:
