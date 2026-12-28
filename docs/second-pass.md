@@ -60,3 +60,331 @@ one FL process with the matching bridge. Wait for loading to finish. Both scenar
 ping before timing and write snapshots only to isolated temporary storage. Process
 CPU includes fixture construction and imports after worker entry, peak working set
 covers the entire worker. Neither includes FL itself or the stdio child in startup.
+
+
+## Reproduce the comparisons
+
+Use the PowerShell function at the top. Start at the repository root in the dev
+environment with audio extras available. This run used Windows 11 build 26300,
+Python 3.12.10, MCP 2.3.0, Pydantic 2.13.3, NumPy 2.4.4, SciPy 1.17.1 and
+soundfile 0.13.1. MIDI and audio fixtures are synthetic. No model downloads.
+For token columns only, point `FLMCP_BENCH_TOKENIZER` at an existing installation
+directory of tiktoken 0.14.0 with the o200k_base encoding available. Counting runs
+after the timed interval. Counts cover text blocks individually, excluding client
+wrapping, schemas, requests and any duplicate structured data. Wire sizes use
+the SDK's serialized result excluding nulls, without transport framing.
+
+```powershell
+Measure-Session edit
+Measure-Session edit --held
+Measure-Session sketch --previous f3090c8
+Measure-Session sketch --held
+Measure-Session preview
+Measure-Session preview --held --previous 59b1e47
+Measure-Session revisions --previous 59b1e47
+Measure-Session revisions --pairs 13
+Measure-Session revisions --held
+Measure-Session analysis --held
+Measure-Session catalog --previous ecfcaea
+Measure-Session catalog --held --pairs 13
+Measure-Session requests --previous ecfcaea --pairs 13
+Measure-Session startup --pairs 13
+Measure-Session agent --held --pairs 3
+Measure-Session requests --held --pairs 3
+Measure-Session trace --pairs 3
+Measure-Session guard --pairs 3
+.venv/Scripts/python.exe scripts/check_session_regressions.py
+.venv/Scripts/python.exe scripts/check_long_queries.py
+.venv/Scripts/python.exe scripts/session_report.py
+```
+
+With a single disposable Windows FL project as described above, named
+`PassTwoBench.flp` from the Basic template with channel 0 named 808 Kick and
+track 1 named Insert 1, use the commands below. The last two **write** to
+that project. Leave the Piano Roll request queue empty. The direct script
+checks the title and PID before acting. Supply a generator channel for the
+full live suite. The suite leaves empty pattern slots. Never run on a working song.
+
+```powershell
+Measure-Session idle --pairs 3
+Measure-Session checkpoint
+Measure-Session checkpoint --held
+Measure-Session patch
+Measure-Session patch --previous f3090c8
+Measure-Session patch --held
+$owned = Get-Process FL64
+.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id
+.venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
+```
+
+For fresh raw observations add `--json new.json` to a measurement. Use
+`python scripts/session_report.py new.json` for the same calculations as the
+[raw archive](../benchmarks/session-results.json). Without arguments the report
+prints every recorded series, including CPU, memory, misses and comparisons
+against the previous implementation. The lower count is the number of smaller
+measurements, including for fields where larger is desirable. Checksums are in
+the archive. To profile a pair set `FLMCP_BENCH_PROFILE=1` and use `--pairs 1`.
+Profiling runs do not enter the timing results.
+
+## What changed in a session
+
+Times below are milliseconds, Q1 / median / Q3, inclusive quartiles. Each
+row won all seven pairs, except the extended Jam comparison which won 13/13.
+These sessions overlap. Do not sum the rows or extrapolate to a population
+of clients. The machine was shared
+throughout. The strict gates and reporting of all observations matter more than
+the last decimal place.
+
+|Operation|#44|Candidate|Median change|What was checked|
+|---|---:|---:|---:|---|
+|Inspect, stage four changes, preview, commit, inspect and undo|824 / 863 / 929|235 / 260 / 301|−69.9%|Preview and rollback preserve original bytes, archive equals installed bytes|
+|Same with the house fixture|1,039 / 1,337 / 1,548|300 / 312 / 365|−76.7%|Second arrangement and project size|
+|Four-insert checkpoint, eight FX|463 / 485 / 488|210 / 226 / 264|−53.4%|10 → 4 bridge exchanges, same ordered data|
+|Two-insert checkpoint|257 / 273 / 327|164 / 174 / 192|−36.4%|6 → 3 exchanges|
+|Save EQ 2 patch|408 / 419 / 425|86 / 88 / 95|−79.0%|8 → 1 exchanges including labels and values, after review fixes|
+|Save Limiter patch|315 / 334 / 338|60 / 68 / 72|−79.8%|8 → 1 exchanges, different plugin|
+|8 bars, dark trap, first WAV and two more auditions|3,257 / 3,338 / 3,579|2,562 / 2,630 / 2,681|−21.2%|Same complete WAVs, reports and levels|
+|8 bars, house, same workflow|3,626 / 3,735 / 3,857|2,390 / 2,421 / 2,526|−35.2%|Same checks at both rates|
+|Optional Jam, five changes, six auditions and project build, jump up|5,097 / 5,402 / 5,574|3,711 / 3,852 / 4,161|−28.7%|13 pairs. Six distinct loop hashes, section reports, final spec and parsed project match. One earlier seven-pair repeat missed, see below|
+|Same with a roller|6,297 / 6,775 / 8,470|4,970 / 5,079 / 5,519|−25.0%|Different seed, also includes a 22.6 s baseline observation|
+|Optional DnB preview after first loop, jump up|2,219 / 2,388 / 2,446|1,750 / 1,809 / 1,877|−24.2%|Full WAV and preview report|
+|Same for roller, frozen rerun|2,294 / 2,390 / 2,696|1,776 / 1,992 / 2,292|−16.7%|Very narrow separation. Increment alone vs 59b1e47 missed the gate|
+|Start in-process app, list tools, browse mixer and dispatch one stubbed edit|302 / 325 / 370|167 / 187 / 207|−42.3%|Same structured listing and bridge arguments. Python imports and FL response excluded|
+
+The first 8-bar dark trap WAV alone took 1,970 → 1,650 ms (6/7). The three-audition
+path improved against its immediate predecessor too (3,328 → 2,630 ms). In Jam the
+changes alone took 3,885 → 2,643 ms in 13 pairs. In the first seven triples the
+full jump up session took 5,269 ms on main, 5,036 ms after the earlier meter
+work and 3,793 ms with both changes. No additional client calls or hidden
+background processing. The mixer listing plus edit took 358 ms after text compaction
+and 187 ms after removing needless indexing. If a keyword search intervenes, that
+index still has to be built. There is no accepted speed claim for that longer path.
+
+### Safety and recovery
+
+* Five distinct misspelled or unsupported top-level arguments to flat tools caused
+  five unintended dispatches. All five now return a correction before dispatch.
+  One corrected filtered edit was delivered on both versions. Three identical
+  rounds with mocked writes. A direct live mute typo also left the insert unchanged.
+* The archived source replay uses the same current assertions on both revisions.
+  It passed 1/25 then 25/25. The one positive control is a successful score
+  replacement. Three failed replacements (first insertion, second insertion and
+  overflow) preserve the previous native notes. Peer appends at two different
+  points require a fresh approval. Three rollback checks pin an approved HEAD
+  or refuse a missing one. Three plugin checks cover moved labels and invalid
+  cold/warm reads. Seven isolated setup simulations cover an absent port,
+  pending registration, Windows and macOS settings errors, empty assignment,
+  simultaneous failures and a port exception. Previously six reported success
+  and one raised. All retain the file receipt and give a recovery action.
+  Six more checks from review cover a failed assignment on just one installed
+  version, a new role on a previously unmapped knob, three large or unnamed
+  layouts and a swap of cutoff with master volume between planning and backup.
+  These are targeted regressions. They do not estimate the population error rate.
+* In three real wake-only trials per version, resolving the channel after idle
+  succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
+  of the default insert also improved 0 → 3. Only the channel is the first idle
+  call. This reproduces a freshness check and a filtered-name issue, not every
+  reported timeout. No p95 or p99 claim follows from three repetitions.
+* A real scratch session exercised checkpoint, mute, diff, restore, patch,
+  control map, a failed score replacement and the corrected single-note edit.
+  The check compares a committed FL readback because the host quantizes velocity.
+  FL Studio 26.2.3 build 5893, API 46, 186 passed, zero failed, one inapplicable
+  balance check without audible role measurements. The two installed scripts
+  already matched byte-for-byte. The running controller stayed untouched.
+  No live macOS or FL 2024/25 validation.
+
+
+### What reaches an agent
+
+The compact schema listing stayed at 25,120 B. The table counts only the response
+texts for the indicated calls. Counts are medians of three alternating pairs unless
+indicated. The default `fl_ping` includes the cached score. Requesting
+`include_notes=False` was already possible in #44 and is **not** counted as a gain.
+
+|Workload|o200k_base before → after|Serialized bytes before → after|Reproduce|
+|---|---:|---:|---|
+|Full ping with 511 cached notes|74,072 → 49,491 (−33.2%)|384,523 → 267,866 (−30.3%)|`Measure-Session agent --held --pairs 3`|
+|92 prior searches|128,174 → 90,564 (−29.3%)|944,718 → 800,654 (−15.2%)|Same command|
+|24 new development prompts, 13 pairs|38,554 → 27,646 (−28.3%)|280,619 → 238,198 (−15.1%)|`Measure-Session requests --previous ecfcaea --pairs 13`|
+|50 new blind prompts|79,183 → 56,771 (−28.3%)|574,867 → 487,958 (−15.1%)|`Measure-Session requests --held --pairs 3`|
+|Frozen agent decisions, 18 MCP calls|9,450 → 7,480 (−20.8%)|70,679 → 63,241 (−10.5%)|`Measure-Session trace --pairs 3`|
+
+All search token quartiles equal the medians. The score had an after IQR of
+49,490.5–49,492. Tokenization of the temporary path can vary. The MCP SDK still
+delivers both representations. Only exact generated indented text of 512 to
+2,000,000 characters is eligible. Errors, multi-block media, custom summaries and
+structured content are unchanged. Extra serialization on matching calls costs CPU.
+For example, the worker for the 92 queries and two pings used 1,547 → 1,828 ms
+median CPU, with only three samples. Clients reading only structured data save
+wire bytes and may see no model context savings.
+
+**Discovery remains difficult.** An independent writer contributed 24 development
+prompts. A separate writer sealed another 50 before implementation, with the
+answer key kept out of the checkout until product freeze at `076ba60`. Both sides
+got 5/21 first and 10/21 top three on development and **9/46 first and 18/46 top
+three** on the blind set. Three and four ambiguous cases respectively were left
+out of ranking. None of the blind top threes changed. Returning candidates does
+not imply it is safe to act. The two sets and the earlier 18-prompt probe have
+different tasks and scoring. That old probe scored 8/18 on the current checkout.
+
+Read the [independent agent trial](blind-results.md) for all decisions and misses.
+On the frozen candidate one agent achieved 6/10 selected goals, including an
+out-of-range clarification. Three tasks required a live bridge and one question
+missed an ambiguity. Ten searches, eight action calls, one refined search, no
+repeated actions. This is a qualitative trial with a selected sample. There was
+no second independent agent trial on main. Replaying a fixed sequence can test
+execution and context, but cannot estimate a change in agent success.
+The independent evaluator checked the frozen decisions again after the fixes.
+The 18-call in-process SDK comparison matched the structured results, error
+text, blocked calls and unchanged inputs. Total tool count stayed at 18.
+The response token counts and wire sizes were identical within each version
+in all three pairs. This run overlapped offline checks. The elapsed medians
+were 2,894 → 3,010 ms. There is no timing claim. It excludes model thought,
+producer replies, transport framing and actual FL execution.
+
+### Cost, risk and stopping points
+
+* The bounded file reader keeps the size guard and reads a sentinel byte.
+  An unexpected growth takes a bounded extra read loop. On the first project
+  the parser allocation peak fell from 268,444,422 to 26,136 B and process
+  peak from 358.6 to 116.5 MiB. The session still does independent reads for
+  validation, backup, compilation and verification. Combining the diff read
+  with parsing broke the existing patchable parser interface and was reverted.
+* Fresh lookup works within a single call, including default insert names.
+  It can cost a wake or a larger list. Ambiguity still fails. Ordered reads
+  cover at most four 128-value pages per batch. Plugin identity and totals
+  must agree across pages. Checkpoint and patch writes remain sequential.
+  Four-track worker peak changed from 33.7 to 33.8 MiB. Two-track CPU rose
+  by one 15.6 ms tick at the median. No CPU or peak figures here cover FL.
+  A multi-callback read is not atomic against manual edits. A final manual
+  change after the backup can still race a write. No retry of uncertain edits.
+* Only classifications are reused. The on-disk cache is capped at 128 entries
+  on insertion. A warm hit checks the ordered labels and rereads mapped live
+  values. Large or changed layouts fall back to pages. Full snapshots now
+  include unnamed and previously truncated parameters. Above 16,384 controls
+  they fail explicitly. Callers must retry a stale plan and fix misspellings
+  that used to be silently dropped. Controller assignment errors can require
+  a manual MIDI selection even when script installation succeeded.
+* Preview still decodes the complete written file and measures true peak and
+  loudness. Full analysis keeps its original fields. Waveform, meter, padding,
+  channel count, finite-sample and delay checks are in
+  [test_preview_equivalence.py](../tests/test_preview_equivalence.py).
+  The full-file hashes include the headers. No artistic change is intended or
+  claimed. Reusing an old file's loudness, reducing the oversampling factor,
+  changing the oscillator or skipping the final decode would risk wrong results.
+  No new dependency, background thread, bridge protocol or extension default.
+
+### Unsuccessful experiments and remaining opportunities
+
+1. **Discovery and safe recovery.** Roughly three fifths of the eligible blind
+   prompts still had no acceptable choice in the first three. More weight for
+   rare title and identifier terms gained FPC but lost rollback on development,
+   still 5/21. The rejected experiment is in `scripts/check_long_queries.py`.
+   No prompt-specific routing, learned service or new model. A future general
+   approach needs new sealed cases, abstentions and actual execution trials.
+2. **Cold connection.** Stdio through listing was 1,798 → 2,155 ms and first
+   search 285 → 280 ms. Together 2,406 [1,375–3,099] → 2,606 [1,136–4,561],
+   only 7/13 wins. SDK imports, file opens, compilation and schema registration
+   remain substantial. Deferring registration to the first real call would
+   leave this user waiting. The in-process group browse saving does not imply
+   a faster cold connection. Adding a keyword before that edit took 472 → 386
+   ms, only 9/13 wins. The full development search took 857 → 620 ms, 11/13
+   wins with overlapping IQRs. No accepted speedup for either path. Trying to
+   compact the high-level SDK result first was a no-op. The middleware sees
+   a serialized dictionary.
+3. **Audio and iteration.** Standalone loudness was 1,164 → 1,021 ms with
+   overlapping quartiles and 4/7 wins. The EQ plan took 458 → 410 ms and
+   critique 1,000 → 1,065 ms. No speed claim. The first preview meter prototype
+   shadowed a flag with a frame count. A short-file check caught it. The table
+   uses the corrected runs. A general cross-call cache for uploaded takes,
+   plugin values or entire renders would have to survive external file edits,
+   state changes and restarts. The measured savings here need no such cache.
+4. **FL responsiveness.** The reproduced name lookup failure now has a specific
+   fix. The separate sporadic timeout still lacks a repeatable cause. A missed
+   wake, a modal prompt and a busy load need different handling. Increasing all
+   deadlines, assuming availability, retrying writes or removing the second
+   readback can turn a delay into an incorrect edit. Future field traces should
+   distinguish these events before tuning timeouts.
+5. **Setup and developer checks.** Failures now name the incomplete step.
+   First-run latency was small relative to discovery and rendering. Leave the
+   user's environment and the existing timing budgets intact.
+
+
+### Replication, review and provenance
+
+The [archive](../benchmarks/session-results.json) preserves the observations
+by pair index. Each version had a fresh worker per observation, with the same
+driver and dependencies, project fixtures and thread settings. Order alternated
+AB/BA or ABC/CBA. The OS, disk cache and other projects were left alone. There
+was no controlled cold boot. Use `--previous` to include the middle version.
+The older raw series predate immutable ref storage. These are the corresponding
+source revisions for replay with `--head` in place of HEAD in the helper.
+
+|Series in archive|Source or closest committed version|
+|---|---|
+|`guard`, `idle`, `edit-held`, `checkpoint*`, `patch`, `patch-held`, `analysis-r2`|Working tree trials during 9fc3002, 3cfadae, 426ee43, f2382ca, f3090c8, f3090c8, 59b1e47 respectively. These labels are approximate, not immutable source IDs.|
+|`sketch-final`, `sketch-house`|Temporary tree 03af99d9, same src as 59b1e47|
+|`revisions-final`, `preview-final`, `preview-default`|Temporary tree faab8ee3, then 5765321 restored the 4 kHz input floor on the loop path and used an equivalent slice conversion. Use the reruns below for the final code.|
+|`agent-final`, `requests-text`|Tree e978bc9c, same src as ecfcaea|
+|`agent-fast`, `catalog-fast`, `catalog-13`, `requests-13`, `startup-13`|Tree 719ae603, same src as add8561|
+|`revisions-house`|5765321, the **roller** fixture despite the file label|
+|`revisions-audit-final`, `sketch-audit-final`|33608c5, final audio code and stronger driver checks|
+|`patch-recheck`, `patch-limiter`, `trace-final`, `requests-finalblind`|70ef2c7 after review fixes|
+
+An initial independent review of the entire product diff at 076ba60 **blocked**
+on seven findings. The reviewer also reproduced the saved edit improvement in
+seven pairs. Their rounded edit times in ms were 1739/286, 1631/341, 1955/581,
+2017/689, 1216/343, 5571/301, 2033/459. The primary evidence remains the raw
+archive above. Fixes address two stale layout paths, incomplete snapshots, mixed
+assignment results, mutable ref labels, orphaned previews and the export digest.
+The driver now pins Git object IDs before extracting code and refuses to extend
+a working tree comparison. Worker temporary directories own the previews and
+are removed on success and failure. See `tests/test_session_measurements.py`.
+
+* The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
+  (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
+  [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
+  9,938 → 7,938 ms. After review we ran 13 new pairs with the strengthened
+  digest. This is a separate series, not an extension or a pooled estimate.
+  The new peak was 415.5 → 294.5 MiB. The time benefit is workload dependent.
+  The roller preview passed narrowly on repetition (`preview-frozen`).
+* Repeating the sketch in the isolated temp layout gave 2,945 [2,878–3,086]
+  → 2,321 [2,286–2,407] ms, 7/7 wins. The two patch comparisons in the
+  main table are the post-review repeats. The earlier ones were 362 → 78 and
+  411 → 72 ms. For EQ 2 the earlier and final implementations took 87.87
+  and 87.90 ms in the same triples. The extra safety cost here was negligible.
+* To profile again set `$env:FLMCP_BENCH_PROFILE='1'` only for
+  `Measure-Session edit --pairs 1`, `Measure-Session sketch --pairs 1`,
+  `Measure-Session revisions --pairs 1` or `Measure-Session requests --pairs 1`.
+  The profiles include imports outside the individual timed regions. The
+  remaining work includes file open, fsync and event decoding for transactions,
+  generator synthesis and oversampling for previews, FFT and file flush for
+  Jam, and fuzzy matching for discovery. Removing synchronization or changing
+  the DSP was outside the acceptable tradeoffs. Detecting a closed FL before a
+  MIDI wake could save two probe deadlines during commit and rollback. A stale
+  heartbeat or a failed process query cannot prove that unsaved work is safe.
+
+
+### Local checks
+
+With the dev environment active and FL closed, the final local split was
+4,388 passed and five skipped, then 20 timing tests passed with the original
+budgets. The first run with scratch FL open had 12 failures. Stale batch
+fixtures and the file length guard needed fixes. Four failures in offline
+commit, rollback and related trajectories also disappeared with FL closed.
+Those tests can encounter the real unsaved-work guard. No real project was
+used. The live checks above are separate. The remaining checks passed,
+including 100/100 FLBench tasks, 30/30 offline trajectories and 72 Node tests.
+
+```powershell
+.venv/Scripts/ruff.exe check .
+.venv/Scripts/python.exe -m pytest -n 4 --dist loadfile -m "not timing"
+.venv/Scripts/python.exe -m pytest -m timing
+.venv/Scripts/python.exe -m py_compile fl_bridge/device_FLStudioMCP.py
+.venv/Scripts/python.exe scripts/gen_tools_doc.py --check
+.venv/Scripts/python.exe scripts/check_docs_sync.py
+.venv/Scripts/python.exe scripts/run_flbench.py --strict
+.venv/Scripts/python.exe scripts/eval_agent_trajectories.py --offline --strict
+.venv/Scripts/python.exe scripts/check_blind_trials.py
+node --test tests/js/session_console.test.mjs
+```
