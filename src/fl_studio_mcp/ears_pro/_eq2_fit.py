@@ -22,6 +22,7 @@ from ._profiles import (
     Q_RANGE,
     _attr,
     _bridge_call,
+    _confirm_fit_slots,
     _finite,
     _genre_bands,
     _golden,
@@ -423,6 +424,7 @@ def apply_eq2_plan_live(
     width_range: tuple[float, float] = EQ2_WIDTH_SAFE_RANGE,
     width_readback_tol: float = 0.03,
     save_undo: bool = True,
+    expected_slots: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Apply a Parametric EQ 2 + Limiter plan live, setting shape, freq, level, calibrated width, and Limiter Gain."""
     eq2_plugin = _attr("EQ2_PLUGIN", EQ2_PLUGIN)
@@ -452,8 +454,10 @@ def apply_eq2_plan_live(
 
     eq_slots: list[int] = []
     limiter_slots: list[int] = []
+    if expected_slots is not None and (eq_slot is not None or limiter_slot is not None):
+        raise ValueError("Measured slot selection cannot be combined with explicit slots")
     if eq_slot is None or (want_limiter and limiter_slot is None):
-        picked = pick_slots(bridge, track)
+        picked = _confirm_fit_slots(pick_slots, bridge, track, expected_slots)
         eq_slot = picked["eq_slot"] if eq_slot is None else eq_slot
         limiter_slot = picked["limiter_slot"] if limiter_slot is None else limiter_slot
         eq_slots, limiter_slots = picked["eq_slots"], picked["limiter_slots"]

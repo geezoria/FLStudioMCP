@@ -26,6 +26,7 @@ from anyio import Lock
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
+from pydantic_core import to_json
 
 from . import __version__, action_journal, http_auth, prompts, session_console, state_store
 from .action_journal import ActionJournal
@@ -324,6 +325,27 @@ def _extract_result_payload(inner: Any) -> Any:
     return None
 
 
+def _compact_json_text(outcome: Any) -> None:
+    """Keep both MCP representations, removing only the SDK's duplicate indentation."""
+    result = getattr(outcome, "root", outcome)
+    if not isinstance(result, dict) or result.get("isError") or result.get("is_error"):
+        return
+    blocks = result.get("content")
+    data = result.get("structuredContent")
+    if data is None or not isinstance(blocks, list) or len(blocks) != 1:
+        return
+    block = blocks[0]
+    if not isinstance(block, dict) or block.get("type") != "text":
+        return
+    text = block.get("text")
+    if not isinstance(text, str) or not 512 <= len(text) <= 2_000_000:
+        return
+    # SDK versions and tools may supply their own summaries or richer text.
+    # Require the exact generated representation before touching a single byte.
+    if text.startswith("{\n") and to_json(data, indent=2, fallback=str).decode() == text:
+        block["text"] = to_json(data, fallback=str).decode()
+
+
 def _record_call_outcome(journal: ActionJournal, name: str, args: Any, outcome: Any) -> None:
     if name in COMPACT_ROUTER_NAMES or not journal.should_record(name):
         return
@@ -615,6 +637,20 @@ def build_app(
         params = ctx.params or {}
         tool_name = params.get("name") if ctx.method == "tools/call" else None
         tool_args = params.get("arguments") if ctx.method == "tools/call" else None
+        # MCP 2's flat argument models silently drop unknown keys. A misspelled
+        # filter can otherwise turn a scoped edit into an edit of every note.
+        # Resolve at call time since clients can enable flat tools mid-session.
+        if isinstance(tool_args, dict) and isinstance(tool_name, str) and tool_name not in COMPACT_ROUTER_NAMES:
+            tool = mcp._tool_manager.get_tool(tool_name)
+            if tool is not None:
+                valid = tool.parameters.get("properties", {})
+                unknown = sorted(tool_args.keys() - valid.keys())
+                if unknown:
+                    message = (f"Unknown argument(s) for {tool_name}: {', '.join(unknown)}. "
+                               f"Valid parameters: {', '.join(sorted(valid)) or '(none)'}. Nothing ran.")
+                    failure = CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
+                    _record_call_outcome(journal, tool_name, tool_args, failure)
+                    return failure
         pattern = None
         bulk_args: Any = None
         if tool_name == "mixer_bulk":
@@ -641,6 +677,7 @@ def build_app(
                 _PREFLIGHT_BULK_PATTERN.reset(token)
             if isinstance(tool_name, str):
                 _record_call_outcome(journal, tool_name, tool_args, outcome)
+            _compact_json_text(outcome)
             return outcome
         # MCP 2 runs sync handlers in worker threads. Only live FL bridge / Piano Roll /
         # window-focus calls share mutable FL state and need `fl_state_lock`; pure offline
@@ -653,6 +690,7 @@ def build_app(
                     outcome = await call_next(ctx)
             if isinstance(tool_name, str):
                 _record_call_outcome(journal, tool_name, tool_args, outcome)
+            _compact_json_text(outcome)
             return outcome
         if ctx.method == "resources/read":
             if _is_live_fl_resource(params):

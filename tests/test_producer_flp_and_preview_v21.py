@@ -450,6 +450,7 @@ def test_audit_flp_excludes_automation_clips_from_unrouted_channels(tmp_path):
 
 
 @needs_dsp
+@pytest.mark.timing
 @pytest.mark.parametrize("style", ["dark_trap", "uk_drill", "house", "dnb"])
 def test_sketch_beat_flp_end_to_end_and_dry_run(tmp_path, style):
     flp_dry = tmp_path / f"{style}_dry.flp"

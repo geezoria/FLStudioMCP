@@ -520,7 +520,8 @@ def test_a_part_without_a_snare_is_measured_without_one():
     from fl_studio_mcp.tools import dnb_jam
 
     class Measured:
-        def measure(self, sections, spec=None):
+        def measure(self, sections, spec=None, *, include_loudness=True):
+            assert not include_loudness
             return {"sections": [{"name": "Break", "lufs": -20.0, "crest_db": 9.0, "gaps_db": None}], "remarks": [], "changes": {}}
 
     assert dnb_jam._heard(Measured(), ["Break"]) == {"sections": [{"name": "Break", "lufs": -20.0, "crest_db": 9.0, "gaps_db": None}], "remarks": []}
@@ -1099,6 +1100,16 @@ def test_agent_tools_handle_empty_options_null_key_and_unguarded_idea_theme(no_p
     )
     assert ok_reset["ok"] is True and ok_reset["key"] == "C major"
     assert isinstance(bad_bars, str)
+
+
+def test_section_only_meter_still_rejects_invalid_cached_audio(small):
+    import soundfile as sf
+
+    made = small.loop(["Drop"])
+    path = small.sound(f"loop:{made['id']}")
+    sf.write(path, [0.0] * 100, 2000)
+    with pytest.raises(ValueError, match="sample rate"):
+        small.measure(["Drop"], include_loudness=False)
 
 
 def test_jam_server_starts_without_importing_tools_or_mcp():

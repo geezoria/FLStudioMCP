@@ -17,8 +17,14 @@ import time
 from unittest.mock import patch
 import zipfile
 
+if __package__:
+    from .session_cases import SESSION_CASES, count_tokens, session_case
+else:
+    from session_cases import SESSION_CASES, count_tokens, session_case
+
 BASE = "b5b31c7a7e622130e8ed2efbbec019845a03f7f9"
-CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live")
+CASES = ("agent", "jam", "jam-fresh", "jam-path", "release", "analysis", "preview", "startup", "live", *SESSION_CASES)
+LIVE_CASES = {"live", "checkpoint", "patch", "idle", "map", "roundtrip"}
 # Ambiguous operations with an explicit target, plus requests where a generic list
 # or color rule would get in the way. Each line is a separate producer request.
 TUNE = """
@@ -230,6 +236,10 @@ async def agent(held):
                 cached["notes_omitted"] = len(cached.pop("notes"))
             assert info == expected
             metrics.update(ping_B=size(ping), full_B=size(full))
+            texts = {"ping": [ping.content[0].text], "full": [full.content[0].text], "search": []}
+            metrics["_texts"] = texts
+            metrics["full_text_B"] = len(full.content[0].text.encode())
+            metrics["search_B"] = 0
         picked = {}
         groups = [
             ("domain", HOLDOUT if held else TUNE), ("control", CONTROL),
@@ -246,6 +256,9 @@ async def agent(held):
                 target, query = line.split(" ", 1)
                 response = await client.call_tool("fl_search_tools", {"query": query})
                 assert not response.is_error
+                assert json.loads(response.content[0].text) == response.structured_content
+                texts["search"].append(response.content[0].text)
+                metrics["search_B"] += size(response)
                 first = response.structured_content["tools"][0]
                 picked[query] = first["name"]
                 if first["name"] != target:
@@ -379,9 +392,8 @@ def audio_case(case, held, folder):
     start = time.perf_counter()
     report = preview.preview(song.load(idea), folder)
     metrics["preview_ms"] = elapsed(start)
-    return metrics, digest(
-        [report["sections"], hashlib.sha256(Path(report["wav_path"]).read_bytes()).hexdigest()]
-    )
+    report["wav_sha256"] = hashlib.sha256(Path(report.pop("wav_path")).read_bytes()).hexdigest()
+    return metrics, digest(report)
 
 
 def live(held):
@@ -432,6 +444,7 @@ async def startup():
             "install_ms": install,
             "ready_ms": ms,
             "first_search_ms": first,
+            "through_search_ms": ms + first,
             "search_B": size(r),
         }, r.structured_content["tools"][0]["name"]
 
@@ -454,18 +467,21 @@ def peak_mib():
     )
 
 
-def worker(case, held, folder):
+def worker(case, held, folder, scratch_pid=None):
     import fl_studio_mcp
 
     if not os.environ.get("FLMCP_BENCH_ROOT") or Path(os.environ["FLMCP_BENCH_ROOT"]) != folder:
         raise RuntimeError("Run the driver without --worker to create a disposable workspace")
-    if case != "live" and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
+    if case not in LIVE_CASES and Path(os.environ["FLMCP_USER_DATA_DIR"]) != folder:
         raise RuntimeError("Expected an isolated user data folder")
     assert (
         Path(fl_studio_mcp.__file__).resolve().parents[1]
         == Path(os.environ["PYTHONPATH"]).resolve()
     )
-    if case == "live":
+    cpu = time.process_time()
+    if case in SESSION_CASES:
+        metrics, check = session_case(case, held, folder, scratch_pid)
+    elif case == "live":
         metrics, check = live(held)
     elif case == "agent":
         metrics, check = asyncio.run(agent(held))
@@ -474,6 +490,8 @@ def worker(case, held, folder):
     else:
         metrics, check = audio_case(case, held, folder)
     metrics["peak_MiB"] = peak_mib()
+    metrics["cpu_ms"] = round((time.process_time() - cpu) * 1000, 3)
+    count_tokens(metrics)
     print(json.dumps({"metrics": metrics, "check": check}))
 
 
@@ -489,9 +507,12 @@ def snapshot(rev, folder):
     return folder / "src"
 
 
-def run(case, held, source, folder):
+def run(case, held, source, folder, scratch_pid=None):
     env = dict(
         os.environ,
+        TEMP=str(folder.resolve()),
+        TMP=str(folder.resolve()),
+        TMPDIR=str(folder.resolve()),
         PYTHONPATH=str(source),
         PYTHONUTF8="1",
         PYTHONHASHSEED="0",
@@ -503,13 +524,18 @@ def run(case, held, source, folder):
         FLMCP_TOOLSETS="compact",
         FLMCP_DISABLE_TOOLS="",
     )
-    if case != "live":
+    env.update(FLMCP_PLUGIN_MAP_CACHE=str(folder / "map.json"), FLMCP_PATCH_STORE_DIR=str(folder / "patches"),
+               FLMCP_CHECKPOINT_DIR=str(folder / "checkpoints"))
+    if case not in LIVE_CASES:
         env.update(
             FLMCP_USER_DATA_DIR=str(folder.resolve()),
             FLMCP_BRIDGE_DIR=str(folder / "bridge"),
             FLMCP_MIDI_PORT="flmcp-offline-benchmark",
+            FLMCP_PIANO_ROLL_DIR=str(folder / "piano"),
         )
     cmd = [sys.executable, str(Path(__file__).resolve()), case, "--worker"]
+    if scratch_pid:
+        cmd.extend(["--scratch-pid", str(scratch_pid)])
     if held:
         cmd.append("--held")
     return json.loads(
@@ -517,18 +543,42 @@ def run(case, held, source, folder):
     )
 
 
+def _resolve_revision(ref):
+    if ref in (None, "work"):
+        return ref
+    return subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{object}"], encoding="ascii"
+    ).strip()
+
+
 def compare(args, root):
+    # Pin once before extraction. A later --extend cannot silently follow a
+    # moving branch or tag, even when both command lines spell it HEAD.
+    for field in ("base", "head", "previous"):
+        setattr(args, field, _resolve_revision(getattr(args, field)))
     versions = {"base": snapshot(args.base, root / "base")}
+    if args.previous:
+        versions["previous"] = snapshot(args.previous, root / "previous")
     if not args.solo:
         versions["head"] = snapshot(args.head, root / "head")
     results = {key: [] for key in versions}
-    for i in range(args.pairs):
+    if args.extend:
+        prior = json.loads(Path(args.extend).read_text("utf-8"))
+        for field in ("case", "base", "head", "previous", "held"):
+            if prior[field] != getattr(args, field):
+                raise ValueError(f"Cannot extend series with different {field}")
+        if "work" in (args.base, args.head, args.previous) or list(prior["results"]) != list(versions):
+            raise ValueError("Extension requires the same fixed revisions")
+        results = prior["results"]
+        if len({len(rows) for rows in results.values()}) != 1 or len(results["base"]) >= args.pairs:
+            raise ValueError("Expected complete prior pairs and a larger total")
+    for i in range(len(results["base"]), args.pairs):
         order = list(versions)
         if i % 2:
             order.reverse()
         for key in order:
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                row = run(args.case, args.held, versions[key], Path(tmp))
+                row = run(args.case, args.held, versions[key], Path(tmp), args.scratch_pid)
             results[key].append(row)
             print(i + 1, key, row["metrics"], flush=True)
     for key, rows in results.items():
@@ -546,10 +596,22 @@ def compare(args, root):
         print("base", old)
     if not args.solo:
         new = results["head"][0]["check"]
-        if args.case == "agent":
+        if args.case == "roundtrip" and args.held:
+            assert all(row["metrics"]["complete"] for row in results["head"]), "Incomplete candidate snapshot"
+            assert all(row["check"]["before"] == old["before"] for rows in results.values() for row in rows)
+            assert new["before"] == new["after"], "Candidate changed an existing control"
+        if args.case in ("roundtrip", "patch"):
+            field = "applied" if args.case == "roundtrip" else "saved"
+            for row in results["head"]:
+                assert row["metrics"]["exact"] == row["metrics"][field], "Candidate lost FL precision"
+        if args.case == "roundtrip" and args.held:
+            print("3x Osc input and output hashes", {k: v[0]["check"] for k, v in results.items()})
+        elif args.case in {"agent", "requests", "guard", "idle"}:
             print("Changed first results", {q: [v, new[q]] for q, v in old.items() if new[q] != v})
         else:
             assert old == new, (old, new)
+            if args.previous:
+                assert old == results["previous"][0]["check"]
             print("Same output", new)
         for field in results["base"][0]["metrics"]:
             pairs = [
@@ -566,6 +628,11 @@ def compare(args, root):
                 "/",
                 args.pairs,
             )
+    if args.json:
+        with Path(args.json).open("x", encoding="utf-8") as out:
+            json.dump({"case": args.case, "held": args.held, "base": args.base, "head": args.head,
+                       "previous": args.previous,
+                       "results": results}, out, indent=2)
 
 
 def main():
@@ -573,18 +640,31 @@ def main():
     parser.add_argument("case", choices=CASES)
     parser.add_argument("--base", default=BASE)
     parser.add_argument("--head", default="work")
+    parser.add_argument("--previous", help="Also interleave the preceding implementation in each pair")
+    parser.add_argument("--extend", help="Keep all earlier pairs from this JSON and continue to --pairs total")
     parser.add_argument("--held", action="store_true", help="use the held-out input")
     parser.add_argument("--pairs", type=int, default=7)
     parser.add_argument("--solo", action="store_true", help="baseline only")
+    parser.add_argument("--scratch-pid", type=int, help="roundtrip only. Rewrites a patch in disposable PassTwoBench.flp")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--json", help="Also write raw measurements and checks to a new file")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not __debug__:
         parser.error("Use normal Python mode so output equivalence checks run")
     if args.pairs < 1:
         parser.error("--pairs must be positive")
+    if (args.case == "roundtrip") != bool(args.scratch_pid):
+        parser.error("Use --scratch-pid only with roundtrip, which requires the disposable FL process ID")
     if args.worker:
-        worker(args.case, args.held, Path.cwd())
+        if os.environ.get("FLMCP_BENCH_PROFILE") == "1":
+            import cProfile
+            import pstats
+            with cProfile.Profile() as profile:
+                worker(args.case, args.held, Path.cwd(), args.scratch_pid)
+            pstats.Stats(profile, stream=sys.stderr).strip_dirs().sort_stats("time").print_stats(30)
+        else:
+            worker(args.case, args.held, Path.cwd(), args.scratch_pid)
     else:
         with tempfile.TemporaryDirectory(prefix="flmcp-workflows-") as root:
             compare(args, Path(root))

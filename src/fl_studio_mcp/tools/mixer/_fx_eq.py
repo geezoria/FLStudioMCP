@@ -54,20 +54,7 @@ def _eq2_limiter_slots(client, track: int) -> dict[str, Any]:
     The last Fruity Limiter on the track, and the last Fruity Parametric EQ 2
     before it (or the last EQ 2 at all when none sits before it).
     """
-    ears_pro = _get_ears_pro()
-
-    slots = client.call("mixer.fxSlots", track=track).get("slots") or []
-
-    def named(plugin: str) -> list[int]:
-        return [int(s["slot"]) for s in slots
-                if s.get("valid") and str(s.get("name") or "").casefold() == plugin.casefold()]
-
-    limiter_slots = named(ears_pro.LIMITER_PLUGIN)
-    limiter_slot = limiter_slots[-1] if limiter_slots else None
-    eq_slots = named(ears_pro.EQ2_PLUGIN)
-    eq_before = [slot for slot in eq_slots if limiter_slot is None or slot < limiter_slot]
-    eq_slot = (eq_before or eq_slots)[-1] if eq_slots else None
-    return {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "eq_slots": eq_slots, "limiter_slots": limiter_slots}
+    return _get_ears_pro()._pick_eq2_limiter_slots(client, track)
 
 
 def _parse_display(text: Any, unit: str) -> float | None:
@@ -87,36 +74,22 @@ def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
     """Read the live EQ 2 band freqs/levels and the limiter ceiling the master fit would edit.
 
     Returns `current_bands` (list or None), `current_limiter_ceiling_db` (float or
-    None) and a JSON-clean `readback` summary. Display strings that don't parse
-    (or a missing plugin) leave the value None, so the planner uses its defaults.
+    None) and a JSON-clean `readback` summary. An incomplete band cannot
+    establish a safe starting point for the planner.
     """
-    from ...ears_pro._profiles import _eq2_pages
+    from ...ears_pro._profiles import _band_readings, _eq2_pages, _fit_controls, _fit_reading, _gain_reading
 
     pkg = _pkg()
     picked = pkg._eq2_limiter_slots(client, track)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
     pages = _eq2_pages(client, track, eq_slot, limiter_slot)
 
-    def displays(slot: int, needle: str, wanted: set[str]) -> dict[str, str | None]:
-        if slot in pages:
-            return {k: p["value_string"] for k, p in pages[slot].items() if k in wanted}
-        loc = {"index": track, "slot": slot, "location": "mixer"}
-        found = client.call("plugins.findParam", **loc, name_contains=needle)
-        out: dict[str, str | None] = {}
-        for match in found.get("matches") or []:
-            name = str(match.get("name", ""))
-            if name.casefold() in wanted and name.casefold() not in out:
-                got = client.call("plugins.getParam", **loc, param=match["idx"])
-                out[name.casefold()] = got.get("value_string")
-        return out
-
     bands: list[dict[str, Any]] = []
     if eq_slot is not None:
         wanted = {f"band {b} {k}" for b in range(1, 8) for k in ("freq", "level")}
-        shown = displays(eq_slot, "Band", wanted)
+        shown = _fit_controls(client, pages, track, eq_slot, "Band", wanted)
         for band in range(1, 8):
-            freq = pkg._parse_display(shown.get(f"band {band} freq"), "hz")
-            gain = pkg._parse_display(shown.get(f"band {band} level"), "db")
+            freq, gain = _band_readings(shown, band)
             row: dict[str, Any] = {"band": band}
             if freq is not None and freq > 0:
                 row["freq_hz"] = freq
@@ -127,12 +100,10 @@ def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
     ceiling = None
     limiter_gain = None
     if limiter_slot is not None:
-        shown = displays(limiter_slot, "Limiter ceiling", {"limiter ceiling"})
-        ceiling = pkg._parse_display(shown.get("limiter ceiling"), "db")
-        gain_shown = displays(limiter_slot, "Gain", {"gain", "limiter gain"})
-        limiter_gain = pkg._parse_display(
-            gain_shown.get("gain") or gain_shown.get("limiter gain"), "db",
-        )
+        shown = _fit_controls(client, pages, track, limiter_slot, "Limiter ceiling", {"limiter ceiling"})
+        ceiling = _fit_reading(shown["limiter ceiling"], "limiter ceiling", "db")
+        gain_shown = _fit_controls(client, pages, track, limiter_slot, "Gain", {"gain", "limiter gain"})
+        limiter_gain = _gain_reading(gain_shown)
     readback_info: dict[str, Any] = {
         "eq_slot": eq_slot,
         "limiter_slot": limiter_slot,
@@ -157,6 +128,7 @@ def _apply_eq2_limiter_plan(
     load_effect,
     *,
     apply_width: bool = False,
+    expected_slots: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write one `plan_eq2_limiter_iteration` result to the EQ 2 and limiter on `track`.
 
@@ -167,7 +139,7 @@ def _apply_eq2_limiter_plan(
     pkg = _pkg()
     ears_pro = _get_ears_pro()
 
-    picked = pkg._eq2_limiter_slots(client, track)
+    picked = ears_pro._profiles._confirm_fit_slots(pkg._eq2_limiter_slots, client, track, expected_slots)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
     eq_slots, limiter_slots = picked["eq_slots"], picked["limiter_slots"]
     eq_edits = plan["eq"].get("edits") or []
@@ -270,6 +242,29 @@ def _apply_eq2_limiter_plan(
     if warnings:
         out["warnings"] = warnings
     return out
+
+
+def _set_eq_band(client=None, *, track, band, gain=None, frequency=None, gain_db=None,
+                 freq_hz=None, bandwidth=None, report_rejection=False):
+    if isinstance(band, bool):
+        raise ValueError("band must be an integer 0, 1, or 2, not bool")
+    if not isinstance(band, int) or not 0 <= band <= 2:
+        raise ValueError(f"band must be an integer between 0 and 2 (0=low, 1=mid, 2=high), got {band!r}")
+    if client is None:
+        client = _pkg().get_client()
+    result = client.call(
+        "mixer.setEQBand", track=track, band=band, gain=gain, frequency=frequency,
+        gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth,
+        **({"report_rejection": True} if report_rejection else {}),
+    )
+    if isinstance(result, dict) and result.get("ok") is False:
+        return result
+    # FL Studio 26.2+ lags EQ getters until the callback ends.
+    if any(v is not None for v in (gain, frequency, gain_db, freq_hz, bandwidth)):
+        fresh = client.call("mixer.getEQ", track=track)
+        if isinstance(fresh, dict) and isinstance(fresh.get("bands"), list):
+            return fresh
+    return result
 
 
 def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -> None:
@@ -447,30 +442,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         and real-unit readback; for surgical multi-band filtering, load `Fruity Parametric EQ 2`
         via `mixer_load_effect`.
         """
-        if isinstance(band, bool):
-            raise ValueError("band must be an integer 0, 1, or 2, not bool")
-        if not isinstance(band, int) or not 0 <= band <= 2:
-            raise ValueError(f"band must be an integer between 0 and 2 (0=low, 1=mid, 2=high), got {band!r}")
-        client = _pkg().get_client()
-        result = client.call(
-            "mixer.setEQBand",
-            track=track,
-            band=band,
-            gain=gain,
-            frequency=frequency,
-            gain_db=gain_db,
-            freq_hz=freq_hz,
-            bandwidth=bandwidth,
-        )
-        if isinstance(result, dict) and result.get("ok") is False:
-            return result
-        # FL Studio 26.2+ lags mixer EQ getter readbacks until the callback ends (just like
-        # mixer.setVolumeDb); follow up with mixer.getEQ so callers receive the applied state.
-        if any(v is not None for v in (gain, frequency, gain_db, freq_hz, bandwidth)):
-            fresh = client.call("mixer.getEQ", track=track)
-            if isinstance(fresh, dict) and isinstance(fresh.get("bands"), list):
-                return fresh
-        return result
+        return _set_eq_band(track=track, band=band, gain=gain, frequency=frequency,
+                            gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth)
 
     @tools.read("List Musical FX Intents")
     def mixer_list_intents() -> dict[str, Any]:
@@ -930,37 +903,22 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 return conv
 
             if current_bands is None or current_limiter_ceiling_db is None:
-                # Plan from the plugins' real state, so the step limit and convergence hold.
-                try:
-                    state = (
-                        ears_pro.read_eq2_limiter_state_live(client, master_track)
-                        if apply_width
-                        else pkg._read_eq2_limiter_state(client, master_track)
-                    )
-                except Exception as exc:  # noqa: BLE001 - a failed readback falls back to the defaults
-                    live = {"error": f"{type(exc).__name__}: {exc}"}
-                else:
-                    live = state["readback"]
-                    if current_bands is None:
-                        current_bands = state["current_bands"]
-                    if current_limiter_ceiling_db is None:
-                        current_limiter_ceiling_db = state["current_limiter_ceiling_db"]
-                    if current_limiter_gain_db is None:
-                        if "current_limiter_gain_db" in state:
-                            current_limiter_gain_db = state["current_limiter_gain_db"]
-                        elif isinstance(live, dict) and live.get("limiter_slot") is not None:
-                            try:
-                                lim_loc = {"index": master_track, "slot": int(live["limiter_slot"]), "location": "mixer"}
-                                found_g = client.call("plugins.findParam", **lim_loc, name_contains="Gain")
-                                for gm in found_g.get("matches") or []:
-                                    if str(gm.get("name", "")).casefold() in ("gain", "limiter gain"):
-                                        got_g = client.call("plugins.getParam", **lim_loc, param=gm["idx"])
-                                        parsed_g = pkg._parse_display(got_g.get("value_string"), "db")
-                                        if parsed_g is not None:
-                                            current_limiter_gain_db = parsed_g
-                                            break
-                            except Exception:
-                                pass
+                # A failed FL read cannot safely establish a starting point for
+                # a bounded edit. Only use defaults for genuinely absent values.
+                state = (
+                    ears_pro.read_eq2_limiter_state_live(client, master_track)
+                    if apply_width
+                    else pkg._read_eq2_limiter_state(client, master_track)
+                )
+                live = state["readback"]
+                if current_bands is None:
+                    current_bands = state["current_bands"]
+                if current_limiter_ceiling_db is None:
+                    current_limiter_ceiling_db = state["current_limiter_ceiling_db"]
+                if current_limiter_gain_db is None:
+                    from ...ears_pro._profiles import _live_limiter_gain
+
+                    current_limiter_gain_db = _live_limiter_gain(client, master_track, state)
 
         plan_kwargs: dict[str, Any] = {
             "max_step_db": max_step_db,
@@ -990,6 +948,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 auto_load_plugins,
                 mixer_load_effect,
                 apply_width=apply_width,
+                expected_slots=live,
             ),
         }
         if live is not None:

@@ -362,6 +362,9 @@ def test_compact_plugins_patch_morph_auto_sets_mixer_when_index_omitted(
     bridge_calls: list[tuple[str, dict[str, Any]]] = []
 
     class _FakePatchBridge:
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
         def is_connected(self) -> bool:
             return True
 

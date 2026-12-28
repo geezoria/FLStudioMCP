@@ -402,6 +402,22 @@ def resolve_live_project_path(
     }
 
 
+def _tx_summary(tx: _Transaction) -> dict[str, Any]:
+    """Describe the synchronized queue without reading or updating version history."""
+    counts, op_names = _summarize_ops(tx.ops)
+    out: dict[str, Any] = {
+        "ok": True, "tx_id": tx.tx_id, "path": str(tx.path), "project_path": str(tx.path),
+        "label": tx.label, "created": tx.created, "beats_per_bar": tx.beats_per_bar,
+        "base_sha256": tx.base_sha256, "op_count": len(op_names),
+        "ops": counts, "op_sequence": op_names, "clock_schema_version": tx.clock_schema_version,
+    }
+    if tx.asset_missing:
+        out["asset_missing"], out["missing_assets"] = True, list(tx.missing_assets)
+    if tx.needs_repreview:
+        out["needs_repreview"] = True
+    return out
+
+
 def _tx_op_ids(ops: Any) -> tuple[str, ...]:
     return tuple(_ops._op_identity(o, i) for i, o in enumerate(ops or ()) if isinstance(o, dict))
 

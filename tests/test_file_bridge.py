@@ -481,6 +481,26 @@ def test_midi_import_rolls_back_native_insert_failure(
     assert json.loads(file_bridge.REQUEST_FILE.read_text()) == []
 
 
+@pytest.mark.parametrize("failure", ["first", "second", "overflow", None])
+def test_clear_then_add_is_one_reversible_replacement(native_piano_roll, monkeypatch, failure):
+    from fl_studio_mcp import fl_windows
+
+    native, script = native_piano_roll
+    before = [vars(n).copy() for n in native.score.notes]
+    monkeypatch.setattr(fl_windows, "run_piano_roll_script", lambda *_: script["apply"]() or {"ok": True})
+    native.score.fail_pitch = {"first": 63, "second": 68}.get(failure)
+    notes = [{"midi": 63}, {"midi": 68, "duration_bars": 1e308 if failure == "overflow" else 0.25}]
+    result = file_bridge.stage_and_run([{"action": "clear"}, {"action": "add_notes", "notes": notes}])
+    assert result["staged_actions"] == 2 and result["ok"] == (failure is None)
+    assert json.loads(file_bridge.REQUEST_FILE.read_text()) == []
+    assert result["state"]["applied_count"] == (0 if failure else 2)
+    if failure:
+        assert result["error"]
+        assert [vars(n) for n in native.score.notes] == before
+    else:
+        assert [(n.number, n.length) for n in native.score.notes] == [(63, 96), (68, 96)]
+
+
 def test_delayed_import_state_cannot_acknowledge_next_import(native_piano_roll, tmp_path, monkeypatch):
     from fl_studio_mcp import fl_windows, midi_io
     from fl_studio_mcp.tools import piano_roll

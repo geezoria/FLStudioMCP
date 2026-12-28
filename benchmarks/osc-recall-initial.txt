@@ -1,0 +1,10 @@
+1 base {'complete': 0, 'applied': 104, 'exact': 68, 'missing': 10, 'exchanges': 15, 'restore_exchanges': 6, 'peak_MiB': 39.4, 'cpu_ms': 218.75}
+1 previous {'complete': 1, 'applied': 114, 'exact': 78, 'missing': 0, 'exchanges': 11, 'restore_exchanges': 9, 'peak_MiB': 39.3, 'cpu_ms': 187.5}
+1 head {'complete': 1, 'applied': 114, 'exact': 114, 'missing': 0, 'exchanges': 11, 'restore_exchanges': 9, 'peak_MiB': 39.0, 'cpu_ms': 234.375}
+2 head {'complete': 1, 'applied': 114, 'exact': 114, 'missing': 0, 'exchanges': 11, 'restore_exchanges': 9, 'peak_MiB': 36.8, 'cpu_ms': 156.25}
+2 previous {'complete': 1, 'applied': 114, 'exact': 78, 'missing': 0, 'exchanges': 11, 'restore_exchanges': 9, 'peak_MiB': 36.8, 'cpu_ms': 140.625}
+2 base {'complete': 0, 'applied': 104, 'exact': 68, 'missing': 10, 'exchanges': 15, 'restore_exchanges': 6, 'peak_MiB': 36.9, 'cpu_ms': 109.375}
+3 base {'complete': 0, 'applied': 104, 'exact': 68, 'missing': 10, 'exchanges': 15, 'restore_exchanges': 6, 'peak_MiB': 36.8, 'cpu_ms': 93.75}
+3 previous {'complete': 1, 'applied': 114, 'exact': 78, 'missing': 0, 'exchanges': 11, 'restore_exchanges': 9, 'peak_MiB': 36.9, 'cpu_ms': 78.125}
+3 head {'complete': 1, 'applied': 114, 'exact': 114, 'missing': 0, 'exchanges': 11, 'restore_exchanges': 9, 'peak_MiB': 36.7, 'cpu_ms': 109.375}
+AssertionError: ('base', 'unstable results')

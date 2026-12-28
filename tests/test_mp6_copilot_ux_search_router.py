@@ -361,6 +361,30 @@ def test_search_40_default_limit_6_availability_clarity_and_new_intents(
     run(exercise)
 
 
+def test_group_listing_avoids_text_index_until_keyword_search(monkeypatch):
+    seen = []
+    original = _toolsets._SearchIndex
+
+    def build(catalog):
+        seen.append(len(catalog))
+        return original(catalog)
+
+    monkeypatch.setattr(_toolsets, "_SearchIndex", build)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            for query in ("", "  "):
+                reply = await client.call_tool("fl_search_tools", {"query": query, "group": "mixer"})
+                names = [entry["name"] for entry in reply.structured_content["tools"]]
+                assert names and names == sorted(names) and not seen
+            for _ in range(2):
+                reply = await client.call_tool("fl_search_tools", {"query": "mute mixer insert 2"})
+                assert reply.structured_content["tools"][0]["name"] == "mixer_mute"
+            assert len(seen) == 1
+
+    run(exercise)
+
+
 def test_search_40_boosts_future_mp6_mp7_tools_to_rank_1() -> None:
     """When sibling MP6+MP7 tools are registered, Search 4.0 boosts rank them #1 immediately."""
     ro = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)

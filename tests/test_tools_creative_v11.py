@@ -108,6 +108,7 @@ class FakeSynthBridge:
         if action == "plugins.params":
             off, lim = p.get("offset", 0), p.get("limit", 128)
             return {
+                "total": len(self.PARAM_NAMES),
                 "params": [
                     {"idx": i, "name": self.PARAM_NAMES[i], "value": self.values[i], "value_string": f"{self.values[i]:.2f}"}
                     for i in range(off, min(len(self.PARAM_NAMES), off + lim))

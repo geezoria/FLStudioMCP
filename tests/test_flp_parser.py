@@ -24,6 +24,33 @@ def string(value):
     return (value + "\0").encode("utf-16le")
 
 
+@pytest.mark.parametrize("size", [0, 3, 5, 6, 9])
+@pytest.mark.parametrize("actual", [0, 2, 5, 6, 10])
+def test_bounded_read_survives_growth_and_shrinkage(size, actual):
+    from io import BytesIO
+    from fl_studio_mcp._bounded_io import read_bounded
+
+    data = bytes(range(actual))
+    stream = BytesIO(data)
+    assert read_bounded(stream, 5, size) == data[:6]
+    assert stream.tell() == min(6, actual)
+
+
+def test_small_file_read_allocation_is_bounded_by_its_size(tmp_path, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+    from fl_studio_mcp.flp_parser import _read
+
+    path = tmp_path / "small.flp"
+    path.write_bytes(b"test")
+    with path.open("rb") as stream:
+        spy = Mock(wraps=stream.read)
+        monkeypatch.setattr(stream, "read", spy)
+        monkeypatch.setattr(Path, "open", lambda *args: stream)
+        assert _read(path) == b"test"
+        spy.assert_called_once_with(5)
+
+
 @pytest.mark.parametrize("stride", [32, 60, 80, 88])
 def test_project_entities_and_arrangements(tmp_path, stride):
     def clip(item, track, start):

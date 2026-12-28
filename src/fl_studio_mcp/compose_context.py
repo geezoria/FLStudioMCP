@@ -17,6 +17,8 @@ import random
 import re
 from typing import Any
 
+from ._bounded_io import read_bounded
+
 NOTE_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _NOTE_NAME_RE = re.compile(r"^\s*([A-Ga-g])\s*([#♯b♭]?)\s*(-?\d+)\s*$")
 _NOTE_LETTER_PCS: dict[str, int] = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -1337,7 +1339,7 @@ def extract_flp_source_notes(
             f"source project exceeds {flp_parser._MAX_BYTES} byte FLP inspection limit ({file_size} bytes): {guarded}"
         )
     with guarded.open("rb") as fh:
-        raw_bytes = fh.read(flp_parser._MAX_BYTES + 1)
+        raw_bytes = read_bounded(fh, flp_parser._MAX_BYTES, file_size)
     if len(raw_bytes) > flp_parser._MAX_BYTES:
         raise ValueError(f"source project exceeds {flp_parser._MAX_BYTES} byte FLP inspection limit: {guarded}")
 

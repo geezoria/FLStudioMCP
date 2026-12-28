@@ -853,6 +853,12 @@ def test_r2_h4_backup_snapshot_persists_and_restores_plugin_semantics_only_contr
                 if act == "plugins.setParam":
                     param_store[int(p["param"])]["value"] = float(p["value"])
                     out.append({"ok": True, "result": {}})
+                elif act == "plugins.name":
+                    out.append({"ok": True, "result": self.call(act, **p)})
+                elif act == "plugins.params":
+                    # The semantic scan above has controls the ordinary patch
+                    # inventory lacks. Saving them must still use extra_params.
+                    out.append({"ok": True, "result": {"params": [], "total": 0}})
                 elif act == "plugins.getParam":
                     row = param_store[int(p["param"])]
                     out.append({"ok": True, "result": {"value": row["value"], "value_string": row["value_string"]}})

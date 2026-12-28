@@ -38,6 +38,11 @@ class FakeFL:
 
 
 @pytest.fixture
+def assign_function():
+    return cli.enable_fl_controller
+
+
+@pytest.fixture
 def fl(tmp_path, monkeypatch):
     fake = FakeFL()
     monkeypatch.setattr(sys, "platform", "win32")
@@ -172,6 +177,55 @@ def test_install_dry_run_and_closed_fl(fl):
     done = setup_service.setup_install_bridge()
     assert done["controller"]["assigned"] and all(f["done"] for f in done["files"])
     assert fl.loopmidi_calls == ["fLMCP"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "pending", "controller", "empty", "mac", "both", "port_error"])
+def test_install_reports_unfinished_midi_steps(fl, monkeypatch, failure):
+    def denied(port):
+        raise PermissionError("MIDI settings locked")
+
+    if failure == "mac":
+        monkeypatch.setattr(sys, "platform", "darwin")
+    if failure == "port_error":
+        monkeypatch.setattr(cli, "ensure_loopmidi_port", denied)
+    if failure in ("missing", "pending", "both"):
+        fl.outputs = []
+        status = "registered port 'exists'. Restart loopMIDI." if failure == "pending" else "loopMIDI not installed"
+        monkeypatch.setattr(cli, "ensure_loopmidi_port", lambda port: status)
+    if failure in ("controller", "both", "mac"):
+        monkeypatch.setattr(cli, "enable_fl_controller", denied)
+    if failure == "empty":
+        monkeypatch.setattr(cli, "enable_fl_controller", lambda port: [])
+    result = setup_service.setup_install_bridge()
+    assert not result["ok"] and result["error"] == "midi_setup_incomplete"
+    assert _installed_bridge().is_file() and all(item["done"] for item in result["files"])
+    if failure in ("missing", "pending", "both"):
+        assert status in result["hint"]
+    if failure in ("controller", "empty", "mac", "both"):
+        assert result["controller"]["hint"] in result["hint"]
+    if failure == "port_error":
+        assert not fl.enabled and "MIDI settings locked" in result["hint"]
+    assert not any("ask the assistant to ping" in line for line in result["next_steps"])
+
+
+def test_install_reports_each_failed_version_and_keeps_successes(assign_function, fl, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    def open_key(hive, key):
+        if "26" in key:
+            raise PermissionError("locked")
+        return nullcontext(key)
+
+    registry = SimpleNamespace(CreateKey=open_key, HKEY_CURRENT_USER=1, REG_SZ=1, SetValueEx=lambda *args: None)
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(cli, "_fl_registry_roots", lambda: ["FL Studio 26", "FL Studio 25"])
+    monkeypatch.setattr(cli, "enable_fl_controller", assign_function)
+    result = setup_service.setup_install_bridge()
+    assert not result["ok"] and not result["controller"]["assigned"]
+    assert result["controller"]["keys"] == [r"FL Studio 25\Devices\MIDI input\fLMCP"]
+    assert result["controller"]["failed_keys"] == {r"FL Studio 26\Devices\MIDI input\fLMCP": "locked"}
+    assert "FL Studio 26" in result["hint"]
 
 
 def test_install_without_fl_settings_folder(fl, tmp_path, monkeypatch):

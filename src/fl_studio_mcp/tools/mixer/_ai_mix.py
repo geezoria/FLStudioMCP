@@ -248,9 +248,13 @@ def _sibilance_ratio_from_vocal_wav(
 def _find_master_limiter_ceiling(
     client: Any,
     parse_display: Callable[[Any, str], float | None],
+    *,
+    full_layout: bool = True,
+    verify_values: bool = False,
 ) -> dict[str, Any] | None:
     """Find the last active Master FX slot exposing a semantic `'ceiling'` control via `plugin_semantics`."""
     from ... import plugin_semantics
+    from ...plugin_reads import page_total, parameter_id, require_normalized
 
     slots: list[dict[str, Any]] = []
     try:
@@ -274,65 +278,94 @@ def _find_master_limiter_ceiling(
         if raw_slot is None or isinstance(raw_slot, bool):
             continue
         slot_idx = int(raw_slot)
-        slot_name = str(slot_entry.get("name") or "").strip()
-        if not slot_name:
+        slot_name = str(slot_entry.get("name") or "")
+        if not slot_name.strip():
             continue
         raw_params: list[dict[str, Any]] = []
         offset = 0
         page = 128
         max_scan = 512
-        try:
-            while offset < max_scan:
+        total = None
+        layout = []
+        loc = dict(index=0, slot=slot_idx, location="mixer")
+        while offset < max_scan:
+            try:
                 p_resp = client.call(
-                    "plugins.params",
-                    index=0,
-                    slot=slot_idx,
-                    location="mixer",
-                    limit=min(page, max_scan - offset),
-                    offset=offset,
+                    "plugins.params", **loc, limit=min(page, max_scan - offset), offset=offset,
                 )
                 if not isinstance(p_resp, dict) or p_resp.get("ok") is False:
-                    break
-                items = p_resp.get("params") or []
-                if not items:
-                    break
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    r_idx = it.get("idx", it.get("index"))
-                    if r_idx is None or isinstance(r_idx, bool):
-                        continue
-                    raw_params.append({
-                        "index": int(r_idx),
-                        "name": str(it.get("name") or ""),
-                        "value": float(_finite_float(it.get("value")) or 0.0),
-                        "display": str(it.get("display", it.get("value_string", "")) or ""),
-                    })
-                if p_resp.get("total") is not None:
-                    try:
-                        max_scan = min(512, max(0, int(p_resp["total"])))
-                    except (TypeError, ValueError):
-                        pass
-                offset += len(items)
-                if len(items) < page:
-                    break
-        except Exception:
-            log.debug("Could not inspect Master FX slot %d (%s) params", slot_idx, slot_name, exc_info=True)
-            continue
+                    raise ValueError("Could not read Master FX controls")
+            except Exception:
+                if offset or verify_values:
+                    raise
+                log.debug("Could not inspect Master FX slot %d (%s) params", slot_idx, slot_name, exc_info=True)
+                break
+            count = page_total(client, loc, p_resp)
+            if offset and total != count:
+                raise ValueError("Master FX layout changed during discovery")
+            total = count
+            max_scan = min(512, total)
+            items = p_resp.get("params")
+            if not isinstance(items, list) or len(items) != min(page, max_scan - offset):
+                raise ValueError("Incomplete Master FX parameter page")
+            for it in items:
+                r_idx = parameter_id(it)
+                if isinstance(it.get("name"), str) and not it.get("error"):
+                    layout.append((r_idx, it["name"]))
+                raw_params.append({
+                    "index": r_idx,
+                    "name": str(it.get("name") or ""),
+                    "value": it.get("value"),
+                    "display": str(it.get("display", it.get("value_string", "")) or ""),
+                })
+            offset += len(items)
 
         if not raw_params:
             continue
-        sem = plugin_semantics.map_plugin_parameters(slot_name, raw_params)
+        sem = plugin_semantics.map_plugin_parameters(slot_name.strip(), raw_params)
         ceil_ctrl = (sem.get("controls") or {}).get("ceiling")
         if not isinstance(ceil_ctrl, dict) or ceil_ctrl.get("index") is None:
             continue
         display_str = str(ceil_ctrl.get("display") or "")
         ceiling_db = parse_display(display_str, "db")
+        # Semantic matching rounds numbers and substitutes zero for invalid
+        # readings. Never use that representation for a restore.
+        index = ceil_ctrl["index"]
+        raw = next(item for item in raw_params if item["index"] == index)
+        if type(total) is not int or total < 1:
+            raise ValueError("Missing Master limiter parameter count")
+        if full_layout:
+            # Keep semantic discovery at 512. Only the chosen limiter needs
+            # every remaining label, just as a checkpoint restore does.
+            if len(layout) != min(512, total):
+                raise ValueError("Incomplete Master limiter layout")
+            if verify_values:
+                # Full checkpoint recovery needs a readable slot, including
+                # siblings whose addresses are unchanged.
+                for item in raw_params:
+                    require_normalized(item["value"], item["index"])
+            for start in range(512, total, page):
+                result = client.call("plugins.params", **loc, offset=start, limit=page)
+                items = result.get("params")
+                if (result.get("ok") is False or page_total(client, loc, result) != total
+                        or not isinstance(items, list) or len(items) != min(page, total - start)):
+                    raise ValueError("Master limiter layout changed during discovery")
+                for item in items:
+                    i = parameter_id(item)
+                    if not isinstance(item.get("name"), str) or item.get("error"):
+                        raise ValueError(f"Cannot confirm Master limiter parameter {i}")
+                    if verify_values:
+                        require_normalized(item.get("value"), i)
+                    layout.append((i, item["name"]))
+            if len({i for i, _ in layout}) != total:
+                raise ValueError("Duplicate Master limiter parameter")
         return {
             "slot": slot_idx,
-            "plugin": slot_name,
-            "param": int(ceil_ctrl["index"]),
-            "value": float(_finite_float(ceil_ctrl.get("value")) or 0.0),
+            "plugin": slot_name.strip(),
+            "param": index,
+            "layout": tuple(layout),
+            "guard": {"expected_name": slot_name, "expected_count": total, "expected_label": raw["name"]},
+            "value": raw["value"],
             "display": display_str,
             "ceiling_db": ceiling_db,
         }
@@ -1983,22 +2016,31 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
 
         tracks_spec = [{"track": t_idx, "role": role} for t_idx, role in sorted(role_map.items())]
         scoped_tracks = sorted({0, *(t["track"] for t in tracks_spec)})
-        init_limiter = _find_master_limiter_ceiling(client, pkg._parse_display)
-        limiter_orig_params: dict[tuple[int, int], float] = {}
-        limiter_snap_params: dict[str, dict[tuple[int, int], float]] = {}
-        if init_limiter is not None:
-            limiter_orig_params[(init_limiter["slot"], init_limiter["param"])] = init_limiter["value"]
+        init_limiter = _find_master_limiter_ceiling(client, pkg._parse_display, full_layout=not dry_run)
+        limiter_snapshots: dict[str, dict[str, Any]] = {}
+        # A checkpoint describes everything we must verify, but it doesn't
+        # authorize undoing producer edits to controls we never sent.
+        dispatches: list[tuple[int, str]] = []
+        positions: dict[str, int] = {}
 
         init_cp = None
+        expected_control = None
         if not dry_run:
             init_cp = pkg.mix_session.automatic_name("pre-converge-mix")
-            pkg.mix_session.save(
-                init_cp,
-                include_plugin_params=bool(init_limiter is not None),
-                track_indices=scoped_tracks,
-            )
             if init_limiter is not None:
-                limiter_snap_params[init_cp] = dict(limiter_orig_params)
+                expected_control = dict(index=0, slot=init_limiter["slot"], param=init_limiter["param"],
+                                        layout=init_limiter["layout"], **init_limiter["guard"])
+            try:
+                pkg.mix_session.save(
+                    init_cp, include_plugin_params=init_limiter is not None,
+                    track_indices=scoped_tracks, expected_control=expected_control,
+                )
+            except ValueError as exc:
+                return {"ok": False, "mode": mode, "dry_run": False, "checkpoint": None,
+                        "rolled_back_to_best": False, "error": str(exc)}
+            if init_limiter is not None:
+                limiter_snapshots[init_cp] = init_limiter
+            positions[init_cp] = 0
             client.call("project.saveUndo", name="fLMCP converge multi-track mix")
 
         snap_counter = [0]
@@ -2006,19 +2048,16 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         full_warnings: list[str] = []
         limiter_fallback_used: list[str | None] = [None]
 
-        def _restore_limiter_params(param_map: dict[tuple[int, int], float]) -> None:
-            for (slot_i, param_i), val in param_map.items():
-                try:
-                    client.call(
-                        "plugins.setParam",
-                        index=0,
-                        slot=slot_i,
-                        location="mixer",
-                        param=param_i,
-                        value=val,
-                    )
-                except Exception:
-                    log.debug("Could not restore Master limiter slot=%d param=%d", slot_i, param_i, exc_info=True)
+        def _checked_limiter() -> dict[str, Any] | None:
+            current = _find_master_limiter_ceiling(client, pkg._parse_display, verify_values=True)
+            if current is None and init_limiter is None:
+                return None
+            if not current or not init_limiter or any(
+                current[k] != init_limiter[k] for k in ("slot", "param", "guard", "layout")
+            ):
+                raise ValueError("Master limiter changed during mix convergence")
+            current["layout"] = init_limiter["layout"]  # share the verified tuple across iterations
+            return current
 
         def _measure_full() -> dict[str, Any]:
             listen = _listen_master_with_lr()
@@ -2136,7 +2175,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     if tb:
                         t_info_row["bands"] = tb
 
-            cur_limiter = _find_master_limiter_ceiling(client, pkg._parse_display)
+            cur_limiter = (_find_master_limiter_ceiling(client, pkg._parse_display, full_layout=False)
+                           if dry_run else _checked_limiter())
             cur_limiter_db = cur_limiter.get("ceiling_db") if cur_limiter is not None else None
 
             snap_tag: str | None = init_cp
@@ -2149,9 +2189,11 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         snap_tag,
                         include_plugin_params=bool(cur_limiter is not None or init_limiter is not None),
                         track_indices=scoped_tracks,
+                        expected_control=expected_control,
                     )
                     if cur_limiter is not None:
-                        limiter_snap_params[snap_tag] = {(cur_limiter["slot"], cur_limiter["param"]): cur_limiter["value"]}
+                        limiter_snapshots[snap_tag] = cur_limiter
+                    positions[snap_tag] = len(dispatches)
 
             stereo_imb = float(_finite_float(listen.get("stereo_imbalance_db")) or 0.0)
             stereo_bias = float(_finite_float(listen.get("stereo_lr_bias_db")) or 0.0)
@@ -2188,42 +2230,66 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 meas_out["limiter_ceiling_db"] = cur_limiter_db
             return meas_out
 
+        def _dispatch(action, field, send, /, *args, **kwargs):
+            from ...protocol import CommandNotRun
+
+            dispatches.append((kwargs.get("track", 0), field))
+            try:
+                reply = send(*args, **kwargs)
+            except CommandNotRun as exc:
+                # The fader/EQ write can succeed before a *readback* is cancelled.
+                if exc.action == action:
+                    dispatches.pop()
+                raise
+            if isinstance(reply, dict) and reply.get("ok") is False and reply.get("not_run") is True:
+                dispatches.pop()
+            return reply
+
         def _apply_full(actions: list[dict[str, Any]]) -> dict[str, Any]:
+            from ._core import _set_volume_db
+
             master_trimmed_down = False
             for act in actions:
                 kind = act.get("kind")
                 if kind == "eq_band":
-                    r = _apply_eq(
+                    from ._fx_eq import _set_eq_band
+
+                    band = int(act["band"])
+                    r = _dispatch(
+                        "mixer.setEQBand", f"eq.{band}", _set_eq_band, client, report_rejection=True,
                         track=int(act["track"]),
-                        band=int(act["band"]),
+                        band=band,
                         freq_hz=float(act["freq_hz"]),
                         gain_db=float(act["after_db"]),
                         bandwidth=float(act.get("bandwidth", 0.5)),
                     )
                 elif kind in ("gain_db", "master_volume_db"):
                     t_id = int(act["track"])
-                    r = _apply_gain(track=t_id, gain_db=float(act["after_db"]))
+                    r = _dispatch("mixer.setVolumeDb", "volume", _set_volume_db, client,
+                                  track=t_id, db=float(act["after_db"]), report_rejection=True)
                     if kind == "master_volume_db" and t_id == 0:
                         delta_v = _finite_float(act.get("delta_db"))
                         if delta_v is not None and delta_v < -0.05:
                             master_trimmed_down = True
                 elif kind == "pan":
-                    r = tool_refs["mixer_set_pan"](track=int(act["track"]), pan=float(act["after"]))
+                    r = _dispatch("mixer.setPan", "pan", client.call, "mixer.setPan",
+                                  track=int(act["track"]), pan=float(act["after"]), report_rejection=True)
                 elif kind == "stereo_separation":
-                    r = tool_refs["mixer_set_stereo_separation"](track=int(act["track"]), separation=float(act["after"]))
+                    r = _dispatch("mixer.setStereoSep", "stereo_separation", client.call, "mixer.setStereoSep",
+                                  track=int(act["track"]), separation=float(act["after"]), report_rejection=True)
                 elif kind == "limiter_ceiling_db":
                     target_ceil = float(act["after_db"])
-                    lim = _find_master_limiter_ceiling(client, pkg._parse_display)
+                    lim = _checked_limiter()
                     if lim is not None:
-                        lim_key = (lim["slot"], lim["param"])
-                        limiter_orig_params.setdefault(lim_key, lim["value"])
-                        r = client.call(
-                            "plugins.setParamValue",
+                        r = _dispatch(
+                            "plugins.setParamValue", "ceiling", client.call, "plugins.setParamValue",
+                            report_rejection=True,
                             index=0,
                             slot=lim["slot"],
                             location="mixer",
                             param=lim["param"],
                             target=f"{target_ceil:.2f} dB",
+                            **lim["guard"],
                         )
                     elif master_trimmed_down:
                         limiter_fallback_used[0] = "master_volume_db"
@@ -2252,7 +2318,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                                 "ok": False,
                                 "error": "No Master limiter plugin found to adjust ceiling_db and Master fader is already at floor",
                             }
-                        r = _apply_gain(track=0, gain_db=target_m_vol)
+                        r = _dispatch("mixer.setVolumeDb", "volume", _set_volume_db, client,
+                                      track=0, db=target_m_vol, report_rejection=True)
                         if not (isinstance(r, dict) and r.get("ok") is False):
                             limiter_fallback_used[0] = "master_volume_db"
                             warn_msg = (
@@ -2268,16 +2335,44 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             return {"ok": True}
 
         def _restore_full(snapshot: Any) -> dict[str, Any]:
+            from ...plugin_reads import require_normalized
+
             target_cp = snapshot if isinstance(snapshot, str) and snapshot else init_cp
-            out_rb: dict[str, Any] = {"ok": True}
-            if target_cp:
-                out_rb = pkg.mix_session.restore(target_cp)
-                saved_lim = limiter_snap_params.get(target_cp)
-                if saved_lim:
-                    _restore_limiter_params(saved_lim)
-                elif target_cp == init_cp and limiter_orig_params:
-                    _restore_limiter_params(limiter_orig_params)
-            return out_rb
+            if not target_cp:
+                return {"ok": False, "error": "Missing mix checkpoint"}
+            try:
+                # The mix diff normally tolerates float noise. Use the actual
+                # checkpoint precision for a ceiling we attempted to change.
+                position = positions[target_cp]
+                fields = set(dispatches[position:])
+                limiter_touched = (0, "ceiling") in fields
+                out_rb = pkg.mix_session.restore(target_cp, only_fields=fields,
+                                                 exact_control=expected_control if limiter_touched else None)
+                if out_rb.get("ok") is not True:
+                    reason = out_rb.get("error") or out_rb.get("verification_error") or "Mixer differences remain"
+                    if out_rb.get("remaining"):
+                        first = out_rb["remaining"][0]
+                        reason = f"{reason} ({first['field']}, got {first['before']}, expected {first['after']})"
+                    return {**out_rb, "ok": False, "error": f"{target_cp}: {reason}"}
+                # mix_session already verified the full plugin diff. Never
+                # overwrite that result with a separate discovery reading.
+                if limiter_touched and "changes" not in out_rb:
+                    # A fader-only restore without a diff needs explicit
+                    # verification of the control this run edited.
+                    saved = limiter_snapshots[target_cp]
+                    require_normalized(saved["value"], saved["param"])
+                    current = _checked_limiter()
+                    if not current or any(current[k] != saved[k] for k in ("slot", "param", "guard", "layout")):
+                        raise ValueError("Master limiter changed since checkpoint")
+                    if current["value"] != saved["value"]:
+                        written = client.call("plugins.setParam", index=0, location="mixer", slot=saved["slot"],
+                                              param=saved["param"], value=saved["value"], **saved["guard"])
+                        if written.get("ok") is False or _checked_limiter()["value"] != saved["value"]:
+                            raise ValueError(written.get("error") or "Master limiter restore not verified")
+                del dispatches[position:]
+                return out_rb
+            except Exception as exc:
+                return {"ok": False, "error": f"{target_cp}: {exc}"}
 
         try:
             res = clm.converge_multitrack_mix(
@@ -2291,24 +2386,21 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 dry_run=dry_run,
             )
         except Exception as exc:
-            if init_cp is not None:
-                try:
-                    pkg.mix_session.restore(init_cp)
-                    if limiter_orig_params:
-                        _restore_limiter_params(limiter_orig_params)
-                except Exception:
-                    log.debug("Rollback restore failed for %s", init_cp, exc_info=True)
+            restored = _restore_full(init_cp) if init_cp else {}
             return {
                 "ok": False,
                 "mode": mode,
                 "dry_run": dry_run,
                 "checkpoint": init_cp,
-                "rolled_back_to_best": init_cp is not None,
+                "rolled_back_to_best": restored.get("ok") is True,
+                **({"rollback_error": restored["error"]} if "error" in restored else {}),
                 "error": str(exc),
             }
 
         # Guaranteed hard safety rollback if final state ever worsened or breached True Peak.
-        if not dry_run and init_cp is not None and isinstance(res, dict):
+        if res.get("rollback_error"):
+            res["rolled_back_to_best"] = False
+        elif not dry_run and init_cp is not None and isinstance(res, dict):
             base_s = float(res.get("baseline_score") or 0.0)
             fin_s = float(res.get("final_score") or 0.0)
             fin_tp = res.get("final_true_peak_dbtp")
@@ -2319,9 +2411,11 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 and (base_tp_f is None or float(fin_tp) > float(base_tp_f) + 0.05)
             )
             if fin_s < base_s - 0.01 or tp_breach:
-                pkg.mix_session.restore(init_cp)
-                if limiter_orig_params:
-                    _restore_limiter_params(limiter_orig_params)
+                restored = _restore_full(init_cp)
+                if not restored["ok"]:
+                    return {**res, "ok": False, "mode": mode, "checkpoint": init_cp, "tracks": tracks_spec,
+                            "rolled_back_to_best": False, "converged": False, "rollback_error": restored["error"],
+                            "error": res.get("error") or f"Rollback failed: {restored['error']}"}
                 res["rolled_back_to_best"] = True
                 res["converged"] = False
                 res["best_iteration"] = 0

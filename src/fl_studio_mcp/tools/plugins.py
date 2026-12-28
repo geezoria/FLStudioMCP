@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
+from contextlib import ExitStack
 import logging
 import math
 import os
@@ -92,13 +92,17 @@ def _ensure_pcm_wav(path: Path) -> Path:
 def _extract_wav_path(audition_result: Any) -> Path | None:
     if not isinstance(audition_result, dict):
         return None
+    requested = None
     for key in ("path", "audio_path", "wav_path"):
         val = audition_result.get(key)
         if isinstance(val, (str, Path)) and str(val).strip():
             p = Path(val).expanduser()
             if p.is_file():
                 return p
-    return None
+            requested = p
+    # Let the attachment builder report a missing file instead of treating
+    # it as an audition that never requested a recording.
+    return requested
 
 
 def _pick_metric(source: Any, *keys: str) -> float | None:
@@ -109,6 +113,15 @@ def _pick_metric(source: Any, *keys: str) -> float | None:
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
             return float(val)
     return None
+
+
+def _remove_unused_recording(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        # A capture device may still hold the file. Preserve the actual error,
+        # including the receipt and recovery snapshot after a partial edit.
+        log.warning("Could not remove unused recording %s", path, exc_info=True)
 
 
 def _audition_channel_with_wav(
@@ -151,12 +164,18 @@ def _audition_channel_with_wav(
         except Exception:
             log.debug("Could not send audition note-off on channel %s", channel, exc_info=True)
     wav = Path(cap.get("path") or output_path)
-    if wav.is_file():
-        _ensure_pcm_wav(wav)
+    try:
+        if cap.get("ok") is False:
+            raise OSError(cap.get("error") or "Capture failed")
+        if not wav.stat().st_size:
+            raise OSError("Empty recording")
+    except OSError as exc:
+        return {"ok": False, "path": None, "silent": None, "error": f"Could not read recording {wav}. {exc}"}
+    _ensure_pcm_wav(wav)
     out: dict[str, Any] = {
         "ok": True,
         "silent": bool(cap.get("silent_capture")),
-        "path": str(wav) if wav.is_file() else None,
+        "path": str(wav),
     }
     if isinstance(cap.get("capture_provenance"), dict):
         out["capture_provenance"] = cap["capture_provenance"]
@@ -173,6 +192,59 @@ def _audition_channel_with_wav(
     except Exception:
         log.debug("Could not extract tonal features from audition WAV %s", wav, exc_info=True)
     return out
+
+
+def _verify_normalized_changes(client, loc, name, expected_count, applied, changes, errors, warnings, positions):
+    """A setter echoes its input. Read the actual controls on a later FL callback."""
+    from ..plugin_reads import checked_batch, matches_normalized, page_total, validate_param
+
+    pending = [(row, change) for row, change in zip(applied, changes, strict=True)
+               if row.get("acknowledged")]
+    for start in range(0, len(pending), 31):
+        group = pending[start:start + 31]
+        actions = [("plugins.name", loc)]
+        actions.extend(("plugins.params", dict(loc, offset=positions[row["index"]], limit=1)) for row, _ in group)
+        try:
+            # The mapping came from direct pages. Preserve that addressing
+            # on sparse hosts, including those with no batch pagination.
+            direct = any(i != pos for i, pos in positions.items())
+            identity, *pages = checked_batch(client, actions, direct=direct)
+            if not direct and expected_count and all(
+                page.get("params") == [] and page_total(client, loc, page) == 0 for page in pages
+            ):
+                if identity.get("name", "").strip() != name:
+                    raise ValueError("Plugin changed before readback")
+                identity, *pages = checked_batch(client, actions, direct=True)
+            if identity.get("name", "").strip() != name:
+                raise ValueError("Plugin changed before readback")
+        except Exception as exc:
+            # A failed read does not undo an accepted write. Never resend it.
+            pages = [{"error": str(exc) or type(exc).__name__}] * len(group)
+        for (row, change), page in zip(group, pages, strict=True):
+            try:
+                if page.get("error"):
+                    raise ValueError(page["error"])
+                if expected_count is not None and page_total(client, loc, page) != expected_count:
+                    raise ValueError("Plugin parameter count changed before readback")
+                actual, = page["params"]
+                validate_param(actual, row["index"])
+                if actual["name"].strip() != row["name"].strip():
+                    raise ValueError("Parameter label changed before readback")
+                row["after"] = round(actual["value"], 6)
+                row["after_display"] = str(actual.get("value_string") or actual.get("display") or "")
+                if actual.get("warning"):
+                    warnings.append(actual["warning"])
+                # FL 26.2.3 EQ 2 rounds normalized frequency to the nearest
+                # 1/65536 step. Keep the actual readback, not the setter echo.
+                if not matches_normalized(actual["value"], row["target"]):
+                    raise ValueError(f"Requested {row['target']}, read {row['after']}")
+            except Exception as exc:  # A separate count RPC can also fail after the acknowledged edit.
+                message = f"Write acknowledged but not verified. {exc}. Check the plugin before retrying."
+                row.update(verified=False, ok=False, error=message)
+                change.update(verified=False, ok=False, error=message)
+                errors.append({k: row[k] for k in ("control", "index", "name", "error")})
+            else:
+                row["verified"] = change["verified"] = True
 
 
 def _resolve_semantic_target(
@@ -229,9 +301,13 @@ def _fetch_live_plugin_params(
     index: int,
     slot: int,
     max_params: int = 2048,
+    guard: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Fetch live plugin display name and paginated parameter inventory via the FL bridge."""
-    name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
+    """Fetch live parameters. Guarded callers require real values, including for previews."""
+    from ..plugin_reads import page_total, parameter_id, require_normalized
+
+    loc = dict(index=index, slot=slot, location=location)
+    name_resp = client.call("plugins.name", **loc)
     live_name = str(name_resp.get("name") or "").strip() if isinstance(name_resp, dict) else ""
     if (isinstance(name_resp, dict) and name_resp.get("ok") is False) or not live_name:
         err = name_resp.get("error") if isinstance(name_resp, dict) else None
@@ -254,7 +330,15 @@ def _fetch_live_plugin_params(
         if not isinstance(resp, dict) or resp.get("ok") is False:
             err = resp.get("error") if isinstance(resp, dict) else None
             raise ValueError(err or f"Failed to read parameters for {live_name!r}")
-        if resp.get("total") is not None:
+        if guard is not None:
+            # The inventory can be capped or sparse. Use FL's actual count.
+            count = page_total(client, loc, resp)
+            if guard.setdefault("expected_count", count) != count:
+                raise ValueError("Plugin parameter count changed during mapping. Preview again.")
+            total_cap = min(max_params, count)
+            if not isinstance(resp.get("params"), list) or len(resp["params"]) != min(page, total_cap-offset):
+                raise ValueError("Incomplete plugin parameter page. Preview again.")
+        elif resp.get("total") is not None:
             try:
                 total_cap = min(max_params, max(0, int(resp["total"])))
             except (TypeError, ValueError):
@@ -263,24 +347,31 @@ def _fetch_live_plugin_params(
         if not items:
             break
         for it in items:
-            if not isinstance(it, dict):
-                continue
-            raw_idx = it.get("idx", it.get("index"))
-            if raw_idx is None or isinstance(raw_idx, bool):
-                continue
-            try:
-                param_idx = int(raw_idx)
-            except (TypeError, ValueError):
-                continue
-            raw_val = it.get("value", 0.0)
-            if raw_val is None or isinstance(raw_val, bool):
-                param_val = 0.0
+            if guard is not None:
+                param_idx = parameter_id(it)
+                raw_val = it.get("value")
+                if it.get("error"):
+                    raise ValueError(f"Could not read parameter {param_idx}: {it['error']}")
+                require_normalized(raw_val, param_idx)
+                param_val = float(raw_val)
             else:
+                # Legacy inspection callers tolerate missing values. Never
+                # use this fallback to build a live plan or learned profile.
+                if not isinstance(it, dict):
+                    continue
+                raw_idx = it.get("idx", it.get("index"))
+                if raw_idx is None or isinstance(raw_idx, bool):
+                    continue
                 try:
-                    param_val = float(raw_val)
+                    param_idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                raw_val = it.get("value")
+                try:
+                    param_val = 0.0 if isinstance(raw_val, bool) else float(raw_val)
                     if not math.isfinite(param_val):
                         param_val = 0.0
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     param_val = 0.0
             all_params.append({
                 "index": param_idx,
@@ -343,6 +434,7 @@ def _build_closed_loop_controls(
     location: Literal["channel", "mixer"],
     index: int,
     slot: int,
+    layout: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """Merge `sound_design.map_plugin_controls` with `plugin_semantics.map_plugin_parameters`."""
     from .. import plugin_semantics, sound_design
@@ -350,15 +442,21 @@ def _build_closed_loop_controls(
     sem_controls = getattr(plugin_semantics, "SEMANTIC_CONTROLS", {})
     sd_groups = getattr(sound_design, "CONTROL_GROUPS", {})
 
+    for_edit = layout is not None
+    design_rows = []
     mapped_sd: dict[str, Any] = {}
     try:
         mapped_sd = sound_design.map_plugin_controls(
-            client, index=index, slot=slot, location=location,
+            client, index=index, slot=slot, location=location, for_edit=for_edit,
+            design_rows=design_rows,
         )
     except Exception as exc:
         log.debug("sound_design.map_plugin_controls failed; trying plugin_semantics: %s", exc)
 
     plugin_name = str(mapped_sd.get("plugin") or "").strip()
+    # Public maps round at different precisions. During the initial audition
+    # keep the live value from each source until the backup check completes.
+    original_values = mapped_sd.get("_values", {})
     controls: dict[str, dict[str, Any]] = {}
     used_indices: dict[int, str] = {}
     for key, info in (mapped_sd.get("controls") or {}).items():
@@ -372,7 +470,7 @@ def _build_closed_loop_controls(
             "idx": idx,
             "index": idx,
             "name": str(info.get("name") or key),
-            "value": float(info.get("value", 0.5)),
+            "value": float(original_values.get(idx, info.get("value", 0.5))),
             "polarity": int(info.get("polarity", 1)),
         }
         resolved_grp = _resolve_control_group(key, info.get("group"), sem_controls, sd_groups)
@@ -383,13 +481,29 @@ def _build_closed_loop_controls(
         controls[key] = entry
         used_indices[idx] = key
 
-    try:
+    if design_rows and plugin_name:
+        # Reuse the complete, validated page set. Keep the semantic mapper's
+        # existing 2,048-control limit, but guard even the labels beyond it.
+        live_name = plugin_name
+        raw_params = design_rows
+    else:
+        # A semantic-only adapter may expose sparse IDs in direct reads.
+        guard = {}
         live_name, raw_params = _fetch_live_plugin_params(
-            client, location=location, index=index, slot=slot,
+            client, location=location, index=index, slot=slot, guard=guard,
+            max_params=16384 if for_edit else 2048,
         )
+        if for_edit and (guard.get("expected_count", len(raw_params)) != len(raw_params)
+                         or (plugin_name and live_name != plugin_name)):
+            raise ValueError("Incomplete or changed plugin layout. Preview again.")
+    if layout is not None:
+        layout["batch_count"] = mapped_sd.get("param_count")
+        layout["parameters"] = sound_design.design_layout(raw_params)
+    try:
         if live_name:
             plugin_name = plugin_name or live_name
-        sem = plugin_semantics.map_plugin_parameters(live_name or plugin_name, raw_params)
+        sem = plugin_semantics.map_plugin_parameters(live_name or plugin_name, raw_params[:2048])
+        semantic_values = {p.get("idx", p.get("index")): p["value"] for p in raw_params[:2048]} if for_edit else {}
         for sem_key, s_info in (sem.get("controls") or {}).items():
             if not isinstance(s_info, dict) or s_info.get("index") is None:
                 continue
@@ -411,7 +525,7 @@ def _build_closed_loop_controls(
                     "idx": s_idx,
                     "index": s_idx,
                     "name": str(s_info.get("name") or sem_key),
-                    "value": float(s_info.get("value", 0.5)),
+                    "value": float(semantic_values.get(s_idx, s_info.get("value", 0.5))),
                     "polarity": int(s_info.get("polarity", 1)),
                 }
                 if resolved_grp is not None:
@@ -774,7 +888,7 @@ def _audition_mixer_fx_sound(
         }
     finally:
         if cap and cap.get("temporary"):
-            wav.unlink(missing_ok=True)
+            _remove_unused_recording(wav)
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -1191,7 +1305,7 @@ def register(tools: ToolRegistrar) -> None:
         )
         client = get_client()
         live_name, raw_params = _fetch_live_plugin_params(
-            client, location=eff_location, index=eff_index, slot=eff_slot,
+            client, location=eff_location, index=eff_index, slot=eff_slot, guard={},
         )
         eff_name = (plugin_name or "").strip() or live_name
         mapped = plugin_semantics.map_plugin_parameters(eff_name, raw_params)
@@ -1328,8 +1442,9 @@ def register(tools: ToolRegistrar) -> None:
 
             eff_dry_run = False if dry_run is None else bool(dry_run)
             client = get_client()
+            guard = {}
             live_name, raw_params = _fetch_live_plugin_params(
-                client, location=eff_location, index=eff_index, slot=eff_slot,
+                client, location=eff_location, index=eff_index, slot=eff_slot, guard=guard,
             )
             semantic_map = plugin_semantics.map_plugin_parameters(live_name, raw_params)
             plan = plugin_semantics.plan_sound_shape(
@@ -1350,40 +1465,41 @@ def register(tools: ToolRegistrar) -> None:
             if eff_dry_run or not plan["changes"]:
                 return base_out
 
+            positions = {p["index"]: pos for pos, p in enumerate(raw_params)}
+            if len(positions) != len(raw_params) or any(i < 0 for i in positions):
+                raise ValueError("Invalid or duplicate parameter in plugin layout. Preview again.")
             label_suffix = plan["macro"] or "controls"
             client.call("project.saveUndo", name=f"fLMCP shape {live_name} ({label_suffix})")
 
             applied: list[dict[str, Any]] = []
             result_changes: list[dict[str, Any]] = []
             errors: list[dict[str, Any]] = []
+            warnings = []
+            loc = dict(location=eff_location, index=eff_index, slot=eff_slot)
+            stopped = False
             for change in plan["changes"]:
                 change_out = dict(change)
                 rpc_exc: Exception | None = None
                 resp: Any = None
                 try:
+                    if stopped:
+                        raise ValueError("Not attempted after a target or recovery failure. Check the plugin.")
+                    target = dict(**loc, **guard, param=change["index"], expected_name=live_name,
+                                  expected_label=change["name"].strip())
                     if change["mode"] == "display":
-                        resp = client.call(
-                            "plugins.setParamValue",
-                            index=eff_index,
-                            param=change["index"],
-                            target=str(change["target"]),
-                            slot=eff_slot,
-                            location=eff_location,
-                        )
+                        resp = client.call("plugins.setParamValue", **target, target=str(change["target"]))
                     else:
-                        resp = client.call(
-                            "plugins.setParam",
-                            index=eff_index,
-                            param=change["index"],
-                            value=float(change["target"]),
-                            slot=eff_slot,
-                            location=eff_location,
-                        )
+                        resp = client.call("plugins.setParam", **target, value=float(change["target"]))
                 except Exception as exc:  # noqa: BLE001 - report per-control RPC failures without aborting mid-batch
                     rpc_exc = exc
 
                 if rpc_exc is not None:
                     err_msg = str(rpc_exc) or type(rpc_exc).__name__
+                    # The bridge transports exceptions as text. A rejected
+                    # value is local to one knob, a stale address invalidates
+                    # the rest of the plan.
+                    if "before writing parameter" in err_msg or "restore failed" in err_msg:
+                        stopped = True
                     entry = {
                         "control": change["control"],
                         "index": change["index"],
@@ -1414,8 +1530,10 @@ def register(tools: ToolRegistrar) -> None:
                     continue
 
                 resp_dict = resp if isinstance(resp, dict) else {}
-                rpc_ok = resp_dict.get("ok", True) is not False
-                after_val = resp_dict.get("value", change["target"] if change["mode"] == "normalized" and rpc_ok else None)
+                if resp_dict.get("warning"):
+                    warnings.append(resp_dict["warning"])
+                rpc_ok = bool(resp_dict) and resp_dict.get("ok", True) is not False
+                after_val = resp_dict.get("value")
                 after_display = str(resp_dict.get("value_string", resp_dict.get("display", "")) or "")
                 clamped_val = bool(resp_dict["clamped"]) if "clamped" in resp_dict else bool(change.get("clamped", False))
                 has_verified = "verified" in resp_dict
@@ -1442,6 +1560,8 @@ def register(tools: ToolRegistrar) -> None:
                 }
                 change_out["clamped"] = clamped_val
                 change_out["ok"] = item_ok
+                if change["mode"] == "normalized" and item_ok:
+                    entry.update(acknowledged=True, after=None, after_display="")
                 if verified_val is not None:
                     entry["verified"] = verified_val
                     change_out["verified"] = verified_val
@@ -1450,6 +1570,8 @@ def register(tools: ToolRegistrar) -> None:
                     change_out["range"] = resp_dict["range"]
                 if not rpc_ok:
                     err_msg = str(resp_dict.get("error") or "Parameter update failed")
+                    if "no plugin at" in err_msg:
+                        stopped = True
                     entry["error"] = err_msg
                     change_out["error"] = err_msg
                     if resp_dict.get("hint"):
@@ -1463,12 +1585,15 @@ def register(tools: ToolRegistrar) -> None:
                 applied.append(entry)
                 result_changes.append(change_out)
 
+            _verify_normalized_changes(client, loc, live_name, guard.get("expected_count"),
+                                       applied, result_changes, errors, warnings, positions)
             all_verified = all(item.get("verified", item["ok"]) is True for item in applied)
             return {
                 **base_out,
                 "changes": result_changes,
                 "ok": all(item["ok"] for item in applied) and all_verified,
                 "all_verified": all_verified,
+                **({"warnings": list(dict.fromkeys(warnings))} if warnings else {}),
                 "errors": errors,
                 "applied": applied,
             }
@@ -1477,91 +1602,112 @@ def register(tools: ToolRegistrar) -> None:
 
         eff_dry_run = True if dry_run is None else bool(dry_run)
         client = get_client()
-        mapped = sound_design.map_plugin_controls(client, index=eff_index, slot=eff_slot, location=eff_location)
+        mapped = sound_design.map_plugin_controls(client, index=eff_index, slot=eff_slot, location=eff_location,
+                                                  for_edit=not eff_dry_run)
         plan = sound_design.plan_shape_sound(mapped, intent=intent, amount=amount, lock_groups=lock_groups)
+        if mapped.get("warnings"):
+            plan["warnings"] = mapped["warnings"]
         if eff_dry_run or not plan["changes"]:
             return {**plan, "dry_run": eff_dry_run}
 
         import secrets
 
         run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
-        backup = sound_design.save_patch_snapshot(
-            client,
-            f"pre-shape-{intent}-{run_tag}",
-            index=eff_index,
-            slot=eff_slot,
-            location=eff_location,
-            mapped_only=True,
-        )
-
         aud_fn = sound_design.audition_channel_sound
         aud_patched = (
             getattr(aud_fn, "__module__", None) != sound_design.__name__
             or getattr(aud_fn, "__name__", None) != "audition_channel_sound"
             or hasattr(aud_fn, "__wrapped__")
         )
-        aud_dir = Path(tempfile.gettempdir()) / "fLMCP_auditions"
+        with ExitStack() as cleanup:
+            keep = set()
 
-        before_audio = None
-        if audition and eff_location == "channel":
-            if aud_patched:
-                before_audio = aud_fn(client, channel=eff_index, note=audition_note)
-            else:
-                before_audio = _audition_channel_with_wav(
-                    client,
-                    channel=eff_index,
-                    note=audition_note,
-                    output_path=aud_dir / f"shape_{intent}_{run_tag}_before.wav",
+            def discard(output):
+                if output not in keep:
+                    _remove_unused_recording(output)
+
+            def capture(stage):
+                if not audition or eff_location != "channel":
+                    return None
+                if aud_patched:
+                    return aud_fn(client, channel=eff_index, note=audition_note)
+                directory = Path(tempfile.gettempdir()) / "fLMCP_auditions"
+                directory.mkdir(parents=True, exist_ok=True)
+                output = directory.resolve() / f"shape_{intent}_{run_tag}_{stage}.wav"
+                output.touch(exist_ok=False)
+                # Own only the generated destination. A capture backend can
+                # return a path to an unrelated recording.
+                cleanup.callback(discard, output)
+                return _audition_channel_with_wav(
+                    client, channel=eff_index, note=audition_note, output_path=output,
                 )
 
-        client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
-        applied_legacy = sound_design.apply_param_changes(
-            client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"]
-        )
-        after_audio = None
-        if audition and eff_location == "channel":
-            if aud_patched:
-                after_audio = aud_fn(client, channel=eff_index, note=audition_note)
-            else:
-                after_audio = _audition_channel_with_wav(
-                    client,
-                    channel=eff_index,
-                    note=audition_note,
-                    output_path=aud_dir / f"shape_{intent}_{run_tag}_after.wav",
+            before_audio = capture("before")
+            # Audition can take seconds. Check the planned labels and values against
+            # the backup immediately before creating undo and dispatching any edits.
+            backup = sound_design.save_patch_snapshot(
+                client,
+                f"pre-shape-{intent}-{run_tag}",
+                index=eff_index,
+                slot=eff_slot,
+                location=eff_location,
+                mapped_only=True,
+                expected_map=mapped,
+            )
+            client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
+            receipt = {}
+            try:
+                applied_legacy = sound_design.apply_param_changes(
+                    client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"],
+                    target=sound_design.PluginTarget.from_map(mapped),
                 )
+                receipt = sound_design.write_receipt(applied_legacy, len(plan["changes"]))
+                after_audio = capture("after")
+                if audition and eff_location == "channel":
+                    sound_design.check_patch_target(
+                        client, sound_design.load_patch_snapshot(backup["name"]),
+                        index=eff_index, slot=eff_slot, location=eff_location,
+                    )
+            except Exception as exc:
+                status = sound_design.patch_progress(backup["name"], receipt.get("applied_count", 0))
+                detail = f" {receipt['error']}" if "error" in receipt else ""
+                error = ValueError if isinstance(exc, ValueError) else RuntimeError
+                raise error(f"{exc} {status}{detail}") from exc
+            before_wav = _extract_wav_path(before_audio)
+            after_wav = _extract_wav_path(after_audio)
+            keep.update((before_wav, after_wav))
 
         result: dict[str, Any] = {
             **plan,
-            "ok": all(r["ok"] for r in applied_legacy),
+            **receipt,
             "dry_run": False,
             "backup_snapshot": backup["name"],
             "applied": applied_legacy,
             "audition_before": before_audio,
             "audition_after": after_audio,
         }
-        before_wav = _extract_wav_path(before_audio)
-        after_wav = _extract_wav_path(after_audio)
+        warnings = [w for source in (mapped, backup, receipt) for w in source.get("warnings", [])]
+        for stage, clip in (("before", before_audio), ("after", after_audio)):
+            if isinstance(clip, dict) and clip.get("error"):
+                warnings.append(f"Could not capture the {stage} audition. {clip['error']}")
         media: list[dict[str, Any]] = []
         if before_wav is not None or after_wav is not None:
             from .. import mcp_ux
 
-            if before_wav is not None:
+            for stage, wav in (("before", before_wav), ("after", after_wav)):
+                if wav is None:
+                    continue
                 try:
                     media.append(mcp_ux.make_media_entry(
-                        "audio", before_wav, label=f"{mapped['plugin']} before ({intent})",
+                        "audio", wav, label=f"{mapped['plugin']} {stage} ({intent})",
                     ))
-                except (OSError, ValueError):
-                    log.debug("Could not attach before-audition media for %s", before_wav, exc_info=True)
-            if after_wav is not None:
-                try:
-                    media.append(mcp_ux.make_media_entry(
-                        "audio", after_wav, label=f"{mapped['plugin']} after ({intent})",
-                    ))
-                except (OSError, ValueError):
-                    log.debug("Could not attach after-audition media for %s", after_wav, exc_info=True)
+                except (OSError, ValueError) as exc:
+                    warnings.append(f"Could not attach the {stage} audition. {exc}")
+        if warnings:
+            result["warnings"] = list(dict.fromkeys(warnings))
         if media:
             result["_media"] = media
-        if before_wav is not None and after_wav is not None:
+        if len(media) == 2:
             from .. import session_console
 
             session_console.record_ab_audio(
@@ -1642,22 +1788,15 @@ def register(tools: ToolRegistrar) -> None:
             if not name:
                 raise ValueError("Provide `name` when action='restore'")
             snap = sound_design.load_patch_snapshot(name)
-            live_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-            live_name = str(live_resp.get("name") or "").strip() if isinstance(live_resp, dict) else ""
-            if (isinstance(live_resp, dict) and live_resp.get("ok") is False) or not live_name:
-                err = live_resp.get("error") if isinstance(live_resp, dict) else None
-                raise ValueError(err or f"No plugin loaded at {location} index={index} slot={slot}")
-            if snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
-                raise ValueError(
-                    f"Target plugin mismatch: snapshot {snap['name']!r} is for {snap['plugin']!r}, "
-                    f"but {location} index={index} slot={slot} hosts {live_name!r}."
-                )
+            target = sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
             changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
             if dry_run:
                 return {"ok": True, "dry_run": True, "action": "restore", "name": snap["name"], "plugin": snap["plugin"], "param_count": len(changes)}
             client.call("project.saveUndo", name=f"fLMCP restore patch {snap['name']}")
-            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
-            return {"ok": all(r["ok"] for r in applied), "dry_run": False, "action": "restore", "name": snap["name"], "applied_count": len(applied), "applied": applied}
+            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
+                                                       changes=changes, target=target)
+            return {**sound_design.write_receipt(applied, len(changes)), "dry_run": False,
+                    "action": "restore", "name": snap["name"], "applied": applied}
 
         if action == "mutate":
             mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
@@ -1665,7 +1804,10 @@ def register(tools: ToolRegistrar) -> None:
             if dry_run or not plan["changes"]:
                 return {**plan, "dry_run": dry_run, "action": "mutate"}
             client.call("project.saveUndo", name=f"fLMCP mutate {mapped['plugin']} (seed={seed})")
-            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
+            applied = sound_design.apply_param_changes(
+                client, index=index, slot=slot, location=location, changes=plan["changes"],
+                target=sound_design.PluginTarget.from_map(mapped),
+            )
             return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "mutate", "applied": applied}
 
         if action == "morph":
@@ -1673,22 +1815,15 @@ def register(tools: ToolRegistrar) -> None:
                 raise ValueError("Provide both `snapshot_a` and `snapshot_b` when action='morph'")
             sa = sound_design.load_patch_snapshot(snapshot_a)
             sb = sound_design.load_patch_snapshot(snapshot_b)
-            live_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-            live_name = str(live_resp.get("name") or "").strip() if isinstance(live_resp, dict) else ""
-            if (isinstance(live_resp, dict) and live_resp.get("ok") is False) or not live_name:
-                err = live_resp.get("error") if isinstance(live_resp, dict) else None
-                raise ValueError(err or f"No plugin loaded at {location} index={index} slot={slot}")
-            if sa.get("plugin") and live_name.casefold() != str(sa["plugin"]).casefold():
-                raise ValueError(
-                    f"Target plugin mismatch: snapshots are for {sa['plugin']!r}, "
-                    f"but {location} index={index} slot={slot} hosts {live_name!r}."
-                )
+            target = sound_design.check_patch_target(client, sa, sb, index=index, slot=slot, location=location)
             plan = sound_design.plan_morph_patches(sa, sb, t=t, lock_groups=lock_groups)
             if dry_run or not plan["changes"]:
                 return {**plan, "dry_run": dry_run, "action": "morph"}
             client.call("project.saveUndo", name=f"fLMCP morph {snapshot_a}->{snapshot_b} ({t:.2f})")
-            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
-            return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "morph", "applied_count": len(applied), "applied": applied}
+            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
+                                                       changes=plan["changes"], target=target)
+            return {**plan, **sound_design.write_receipt(applied, len(plan["changes"])),
+                    "dry_run": False, "action": "morph", "applied": applied}
 
         raise ValueError(f"Unknown action {action!r}")
 
@@ -1883,6 +2018,8 @@ def register(tools: ToolRegistrar) -> None:
         # The takes store keeps only its own keys, so provenance is attached to the
         # returned takes afterwards, matched by (label, seed, snapshot_name).
         take_provenance: dict[tuple[str, Any, str], dict[str, Any]] = {}
+        pending_wavs: set[Path] = set()
+        recording_store = variations.get_takes_store() if audition and output_dir is None else None
 
         def _take_key(take: dict[str, Any]) -> tuple[str, Any, str]:
             return (str(take.get("label") or ""), take.get("seed"), str(take.get("snapshot_name") or ""))
@@ -1895,7 +2032,11 @@ def register(tools: ToolRegistrar) -> None:
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 stem = str(take.get("snapshot_name") or take.get("label") or "plugin_take")
                 safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_") or "plugin_take"
-                wav_path = dest_dir / f"{safe}.wav"
+                wav_path = dest_dir.resolve() / f"{safe}.wav"
+                if output_dir is None:
+                    # Only claim a new destination, never a backend-supplied path.
+                    wav_path.touch(exist_ok=False)
+                    pending_wavs.add(wav_path)
 
                 if location == "channel":
                     client.call("channels.triggerNote", index=index, note=int(audition_note), velocity=108)
@@ -1927,8 +2068,12 @@ def register(tools: ToolRegistrar) -> None:
                             except Exception:
                                 log.debug("Could not stop transport after mixer take capture", exc_info=True)
 
+                if cap.get("ok") is False:
+                    raise RuntimeError(cap.get("error") or "Take capture failed")
                 saved = Path(cap.get("path") or wav_path)
-                if saved.is_file():
+                if saved == wav_path:
+                    if not saved.is_file() or not saved.stat().st_size:
+                        raise RuntimeError("Take capture produced no recording")
                     _ensure_pcm_wav(saved)
                 out_cap: dict[str, Any] = {"ok": True, "path": str(saved)}
                 prov = cap.get("capture_provenance")
@@ -1940,19 +2085,27 @@ def register(tools: ToolRegistrar) -> None:
 
             capture_fn = _capture_plugin_take
 
-        result = variations.generate_plugin_variations(
-            call_bridge=client,
-            index=index,
-            slot=slot,
-            location=location,
-            count=count,
-            amount=amount,
-            lock_groups=lock_groups,
-            seed_base=seed_base,
-            capture_fn=capture_fn,
-            output_dir=output_dir,
-            dry_run=dry_run,
-        )
+        try:
+            result = variations.generate_plugin_variations(
+                call_bridge=client,
+                store=recording_store,
+                index=index,
+                slot=slot,
+                location=location,
+                count=count,
+                amount=amount,
+                lock_groups=lock_groups,
+                seed_base=seed_base,
+                capture_fn=capture_fn,
+                output_dir=output_dir,
+                dry_run=dry_run,
+            )
+        finally:
+            # Registration can succeed even if building the client response fails.
+            if pending_wavs and recording_store is not None:
+                pending_wavs.difference_update(recording_store.registered_audio_paths())
+            for path in pending_wavs:
+                _remove_unused_recording(path)
         if take_provenance:
             for take in result.get("takes") or []:
                 if isinstance(take, dict):
@@ -2086,8 +2239,9 @@ def register(tools: ToolRegistrar) -> None:
                     lock_groups=lock_groups,
                     offline_reason="bridge_offline",
                 )
+            layout = {}
             plugin_name, controls = _build_closed_loop_controls(
-                client, location=eff_location, index=eff_index, slot=eff_slot,
+                client, location=eff_location, index=eff_index, slot=eff_slot, layout=None if dry_run else layout,
             )
         except Exception as exc:
             if can_offline_plan and _is_bridge_offline_error(exc):
@@ -2167,48 +2321,30 @@ def register(tools: ToolRegistrar) -> None:
                 return cached_first.pop(0)
             return _live_audition()
 
+        def _readback_fn() -> dict[int, float]:
+            values = {}
+            sound_design.check_patch_target(client, baseline_patch, **loc, readback=values)
+            return values
+
         backup_name: str | None = None
-        baseline_restore = [
-            {"param": int(spec["idx"]), "after": float(spec["value"])}
-            for spec in controls.values()
-        ]
+        baseline_patch = None
+        loc = dict(index=eff_index, slot=eff_slot, location=eff_location)
+        baseline = {int(spec["idx"]): float(spec["value"]) for spec in controls.values()}
         if not dry_run:
             import secrets
 
             run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
-            try:
-                snap_kwargs: dict[str, Any] = {
-                    "index": eff_index,
-                    "slot": eff_slot,
-                    "location": eff_location,
-                    "mapped_only": False,
-                }
-                extra_ctrl_params = {
-                    int(spec["idx"]): float(spec["value"])
-                    for spec in controls.values()
-                }
-                try:
-                    sig = inspect.signature(sound_design.save_patch_snapshot)
-                    has_extra = "extra_params" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    has_extra = False
-                if has_extra:
-                    snap_kwargs["extra_params"] = extra_ctrl_params
-                snap = sound_design.save_patch_snapshot(
-                    client,
-                    f"pre-design-{run_tag}",
-                    **snap_kwargs,
-                )
-                backup_name = str(snap.get("name") or f"pre-design-{run_tag}")
-            except Exception as exc:
-                log.debug("Could not persist pre-design snapshot file: %s", exc)
-                backup_name = f"in-memory-{run_tag}"
-            try:
-                client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
-            except Exception:
-                log.debug("project.saveUndo skipped before closed-loop design", exc_info=True)
+            snap = sound_design.save_patch_snapshot(
+                client, f"pre-design-{run_tag}", **loc, extra_params=baseline,
+                expected_targets=(plugin_name, controls, layout),
+            )
+            backup_name = snap["name"]
+            if snap.get("path"):
+                baseline_patch = sound_design.load_patch_snapshot(backup_name)
+                baseline = {int(i): float(value) for i, value in baseline_patch["params"].items()}
+                for spec in controls.values():
+                    spec["value"] = baseline[int(spec["idx"])]
+            client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
 
         # Support both `sound_design` canonical group names and raw `plugin_semantics` group names in `lock_groups`.
         eff_lock_groups = list(lock_groups) if lock_groups else None
@@ -2230,36 +2366,60 @@ def register(tools: ToolRegistrar) -> None:
                     if raw_sem_g and raw_sem_g in norm_locks and ctrl_key not in norm_locks:
                         eff_lock_groups.append(ctrl_key)
 
-        def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
-            applied = sound_design.apply_param_changes(
-                client, index=eff_index, slot=eff_slot, location=eff_location, changes=changes,
-            )
-            return {"ok": all(r.get("ok", True) for r in applied), "applied": applied}
+        acknowledged = 0
+        attempted: set[int] = set()
+
+        def _apply_fn(changes: list[dict[str, Any]], *, restoring=False) -> dict[str, Any]:
+            nonlocal acknowledged
+            # Auditions may take seconds. Never use an old control index on
+            # a different layout, even to roll back a failed iteration.
+            sent: set[int] = set()
+            try:
+                target = None
+                if baseline_patch is not None:
+                    resetting = {c["param"] for c in changes} if restoring else None
+                    target = sound_design.check_patch_target(client, baseline_patch, **loc, resetting=resetting)
+                applied = sound_design.apply_param_changes(
+                    client, **loc, changes=changes, target=target, dispatched=sent,
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc) or type(exc).__name__, "dispatched_params": sent}
+            finally:
+                attempted.update(sent)
+            receipt = sound_design.write_receipt(applied, len(changes))
+            acknowledged += receipt["applied_count"]
+            return {**receipt, "applied": applied, "dispatched_params": sent}
 
         try:
             res = closed_loop_sound.converge_sound_design(
                 controls=controls,
                 target=resolved_target,
                 apply_fn=_apply_fn,
+                restore_fn=lambda changes: _apply_fn(changes, restoring=True),
                 audition_fn=_audition_fn,
+                readback_fn=_readback_fn if baseline_patch is not None else None,
+                initial_readback=baseline,
                 max_iterations=max_iterations,
                 lock_groups=eff_lock_groups,
                 dry_run=dry_run,
             )
         except Exception as exc:
             rollback_ok = False
-            if not dry_run and baseline_restore:
+            detail = str(exc)
+            if not dry_run and baseline:
                 try:
-                    rb = sound_design.apply_param_changes(
-                        client,
-                        index=eff_index,
-                        slot=eff_slot,
-                        location=eff_location,
-                        changes=baseline_restore,
-                    )
-                    rollback_ok = all(r.get("ok", True) for r in rb)
-                except Exception:
-                    log.debug("Baseline restore after closed-loop failure failed", exc_info=True)
+                    changes = [{"param": i, "after": v} for i, v in baseline.items() if i in attempted]
+                    reset = _apply_fn(changes, restoring=True) if changes else {"ok": True}
+                    if not reset["ok"]:
+                        detail += f" Baseline restore failed. {reset['error']}"
+                    else:
+                        if changes and baseline_patch is not None:
+                            closed_loop_sound.verify_restoration(baseline, _readback_fn())
+                        rollback_ok = True
+                except Exception as rollback:
+                    detail += f" Baseline restore failed. {rollback}"
+            if backup_name:
+                detail += " " + sound_design.patch_progress(backup_name, acknowledged)
             return {
                 "ok": False,
                 "dry_run": dry_run,
@@ -2271,7 +2431,7 @@ def register(tools: ToolRegistrar) -> None:
                 "track": eff_index if eff_location == "mixer" else None,
                 "backup_snapshot": backup_name,
                 "rolled_back_to_best": rollback_ok,
-                "error": str(exc),
+                "error": detail,
             }
 
         out: dict[str, Any] = {
@@ -2293,4 +2453,6 @@ def register(tools: ToolRegistrar) -> None:
         }
         if backup_name is not None:
             out["backup_snapshot"] = backup_name
+            if out.get("error") and acknowledged:
+                out["error"] += " " + sound_design.patch_progress(backup_name, acknowledged)
         return out

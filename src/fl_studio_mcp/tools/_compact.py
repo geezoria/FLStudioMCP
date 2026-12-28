@@ -1031,25 +1031,27 @@ def _param_default_int(spec: ToolSpec, param_name: str) -> int | None:
     return None
 
 
-def _resolve_live_name_index(kind: str, needle: str) -> int | None:
-    """Resolve an exact case-insensitive mixer track or channel name via live FL bridge if connected."""
+def _resolve_live_name_index(kind: str, needle: str, lists: dict[str, list]) -> int | None:
+    """Resolve exact names from one fresh inventory per kind for this call only."""
+    if not needle:
+        return None
     try:
-        client = bridge_client.get_client()
-        is_conn = getattr(client, "is_connected", None)
-        if not callable(is_conn) or not is_conn():
-            return None
         target = needle.strip().casefold()
-        if kind == "mixer":
-            resp = client.call("mixer.allTracks", include_empty=False)
-            rows = resp.get("tracks") if isinstance(resp, dict) else None
-        else:
-            resp = client.call("channels.all")
-            rows = resp.get("channels") if isinstance(resp, dict) else None
-        if not isinstance(rows, list):
-            return None
+        if kind not in lists:
+            client = bridge_client.get_client()
+            if not client.is_connected() and not client.can_wake():
+                return None
+            if kind == "mixer":
+                # The filtered list also hides custom names starting with "Insert ".
+                rows = client.call("mixer.allTracks", include_empty=True).get("tracks")
+            else:
+                rows = client.call("channels.all").get("channels")
+            if not isinstance(rows, list):
+                return None
+            lists[kind] = rows
         matches = [
             int(row["index"])
-            for row in rows
+            for row in lists[kind]
             if isinstance(row, dict)
             and isinstance(row.get("name"), str)
             and row["name"].strip().casefold() == target
@@ -1092,6 +1094,7 @@ def _resolve_friendly_names(
     )
     out = dict(call_args)
     auto_set_mixer_loc = False
+    inventories: dict[str, list] = {}
     for pname, raw_val in list(out.items()):
         if pname not in int_params or not isinstance(raw_val, str):
             continue
@@ -1125,7 +1128,7 @@ def _resolve_friendly_names(
                 auto_set_mixer_loc = True
             continue
         kind = "mixer" if is_mixer_param else "channel"
-        resolved = _resolve_live_name_index(kind, stripped)
+        resolved = _resolve_live_name_index(kind, stripped, inventories)
         if resolved is not None:
             out[pname] = resolved
             if plugin_idx_mixer and can_auto_set_mixer_loc:

@@ -927,7 +927,8 @@ class Jam:
             atomic_write_text(facts, json.dumps(payload, allow_nan=False))
             return payload
 
-    def measure(self, sections: Sequence[str], spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def measure(self, sections: Sequence[str], spec: Mapping[str, Any] | None = None, *,
+                include_loudness: bool = True) -> dict[str, Any]:
         """`preview.measure` for some sections. Their loop is then ready to be played."""
         from .dsp import read_audio
         from .preview import measure
@@ -937,7 +938,8 @@ class Jam:
         if made["id"] is None:
             return {"sections": [], "remarks": ["nothing plays there"], "changes": {}}
         path = self.dir / "loops" / f"{made['id']}.wav"
-        return measure(load(edit.only(spec, edit.pick(spec, sections))), read_audio(path), path)
+        return measure(load(edit.only(spec, edit.pick(spec, sections))), read_audio(path, min_rate=4000), path,
+                       include_loudness=include_loudness)
 
     def warm(self) -> None:
         """Render every sound of the track, so that the next loops only have to be mixed."""

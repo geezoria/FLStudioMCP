@@ -1,0 +1,2 @@
+# The sealed request set is verified byte for byte, even with core.autocrlf.
+benchmarks/producer-blind.json text eol=lf

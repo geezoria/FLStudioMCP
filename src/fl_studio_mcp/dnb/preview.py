@@ -70,11 +70,11 @@ def _parts_of_drops(song: Song) -> dict[str, str]:
     return {s.name: kind for s, kind in zip(song.sections, _section_kinds(song), strict=True) if kind is not None}
 
 
-def measure(song: Song, audio: Any, path: Path) -> dict[str, Any]:
+def measure(song: Song, audio: Any, path: Path, *, include_loudness: bool = True) -> dict[str, Any]:
     """Loudness of the file, a row for every section, and remarks with `changes` for the spec."""
     from .. import loudness
 
-    whole = loudness.measure(str(path))
+    whole = loudness.preview_levels(str(path), stereo=False) if include_loudness else {}
     power = ear_power(audio)
     struck = {bus: _strikes(song, power, bus) for bus in ("kick", "snare")}
     kinds = _section_kinds(song)

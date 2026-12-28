@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 import warnings
 import pytest
 
@@ -43,7 +44,11 @@ class Mixer:
     def call_batch(self, actions):
         out = []
         for a, p in actions:
-            if a == "mixer.checkpointTrack":
+            if a == "plugins.name":
+                value = {"name": self.track["slots"][str(p["slot"])]["name"]}
+            elif a == "plugins.params":
+                value = self.call(a, **p)
+            elif a == "mixer.checkpointTrack":
                 value = deepcopy(self.track) if p["track"] else {
                     **self.track, "index": 0, "name": "Master", "slots": {}, "routes": None}
             else:
@@ -79,6 +84,43 @@ def mixer(tmp_path, monkeypatch):
     return client
 
 
+@pytest.mark.parametrize("mismatch", [None, "expected_name", "expected_label", "expected_count", "param", "slot"])
+def test_exact_restore_scopes_precision_to_guarded_parameter(mixer, mismatch):
+    ms.save("Initial")
+    mixer.param += 2**-21
+    mixer.track["pan"] += 2**-21
+    assert not ms.restore("Initial")["changes"] and not mixer.writes
+    identity = dict(index=1, slot=2, param=131, expected_name="EQ", expected_count=132, expected_label="P131")
+    if mismatch:
+        identity[mismatch] = {"expected_count": 131, "param": 130, "slot": 3}.get(mismatch, "Other")
+    result = ms.restore("Initial", exact_control=identity)
+    if mismatch:
+        assert not result["ok"] and not mixer.writes
+    else:
+        assert result["ok"] and mixer.param == .4
+        assert [action for action, _ in mixer.writes] == ["plugins.setParam"]
+    assert mixer.track["pan"] == .1 + 2**-21
+
+
+@pytest.mark.parametrize("bad", [-1, 1.01, True])
+@pytest.mark.parametrize("operation", ["capture", "restore"])
+def test_invalid_checkpoint_plugin_value(mixer, operation, bad):
+    if operation == "capture":
+        mixer.param = bad
+        with pytest.raises(ValueError, match="parameter 131"):
+            ms.save("Unsafe")
+        assert not ms._path("Unsafe").exists()
+    else:
+        ms.save("Unsafe")
+        data = ms._load("Unsafe")
+        data["tracks"]["1"]["slots"]["2"]["params"]["131"]["value"] = bad
+        ms._path("Unsafe").write_text(json.dumps(data), encoding="utf8")
+        mixer.track["pan"] = -.3
+        with pytest.raises(ValueError, match="parameter 131"):
+            ms.restore("Unsafe")
+        assert not mixer.writes
+
+
 def test_disk_capture_diff_dry_run_and_verified_restore(mixer):
     orig = ms.save("Original", notes="before EQ")
     assert orig["track_count"] == 2 and mixer.pages == [0, 128]
@@ -105,6 +147,24 @@ def test_missing_or_replaced_plugin_never_receives_old_parameters(mixer):
     out = ms.restore("Before")
     assert not out["ok"] and out["remaining"][0]["field"] == "slots.2.name"
     assert mixer.writes == []
+
+
+@pytest.mark.parametrize("source", ["old_bridge", "saved_file"])
+@pytest.mark.parametrize("field", ["mix", "enabled"])
+def test_invalid_checkpoint_slot_rejected_before_writing(mixer, source, field):
+    if source == "old_bridge":
+        mixer.track["slots"]["2"][field] = -1
+        with pytest.raises(ValueError, match="FX"):
+            ms.save("Scratch", include_plugin_params=False)
+        assert not ms._path("Scratch").exists()
+    else:
+        ms.save("Scratch", include_plugin_params=False)
+        data = ms._load("Scratch")
+        data["tracks"]["1"]["slots"]["2"][field] = -1
+        ms._path("Scratch").write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match="FX"):
+            ms.restore("Scratch")
+    assert not mixer.writes
 
 
 def test_excluding_params_immutable_names_and_project_guard(mixer):
@@ -218,3 +278,56 @@ def test_delete_and_prune_checkpoints(mixer):
         ms.delete("manual-keep")
     with pytest.raises(ValueError):
         ms.prune(keep=-1)
+
+
+@pytest.mark.parametrize("broken", ["missing", "error", "name", "total", "gap", "nonfinite", "short"])
+def test_failed_plugin_read_does_not_publish_checkpoint(mixer, broken):
+    original = mixer.call_batch
+
+    def corrupt(actions):
+        rows = original(actions)
+        if actions[0][0] == "plugins.name" and actions[1][1]["offset"]:
+            page = rows[1]["result"]
+            if broken == "missing":
+                rows.pop()
+            elif broken == "error":
+                rows[1] = {"ok": False, "error": "plugin unavailable"}
+            elif broken == "name":
+                rows[0]["result"]["name"] = "Reverb"
+            elif broken == "total":
+                page["total"] += 1
+            elif broken == "gap":
+                page["params"][0]["idx"] += 1
+            elif broken == "nonfinite":
+                page["params"][0]["value"] = float("nan")
+            else:
+                page["params"].pop()
+        return rows
+
+    mixer.call_batch = corrupt
+    with pytest.raises(RuntimeError if broken == "error" else ValueError):
+        ms.save("incomplete")
+    assert not ms._path("incomplete").exists()
+    assert not mixer.writes
+
+
+def test_checkpoint_batches_at_most_four_pages_in_slot_order(mixer):
+    mixer.track["slots"] = {str(i): {"name": f"FX {i}"} for i in range(6)}
+    original = mixer.call_batch
+    reads = []
+
+    def spy(actions):
+        rows = original(actions)
+        if actions[0][0] == "plugins.name":
+            reads.append([(p["slot"], p["offset"]) for a, p in actions if a == "plugins.params"])
+            for (_, params), row in zip(actions[1::2], rows[1::2]):
+                for item in row["result"]["params"]:
+                    item["name"] = f"{params['slot']}-{item['idx']}"
+        return rows
+
+    mixer.call_batch = spy
+    slots = ms.capture()["tracks"]["1"]["slots"]
+    assert [len(r) for r in reads] == [4, 4, 2, 2]
+    for slot, fx in slots.items():
+        assert fx["params"]["131"] == {"name": f"{slot}-131", "value": .4}
+    assert not mixer.writes

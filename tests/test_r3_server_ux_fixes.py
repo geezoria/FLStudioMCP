@@ -774,6 +774,24 @@ def test_version_rollback_resolves_head_in_summary(project_tools, tmp_path, monk
     res = project_tools["project_version_rollback"](project_path=str(flp), version_id="HEAD", ctx=object())
     assert res["error"] == "not_confirmed"
     assert seen["resolved_version_id"] == "v0002" and seen["target"] == {"label": "second", "kind": "commit"}
+    monkeypatch.setattr(project, "_confirm", lambda *a, **k: {"approved": True})
+    monkeypatch.setattr(project._TX_MANAGER, "rollback", lambda path, ref, **k: {"ok": False, "ref": ref})
+    assert project_tools["project_version_rollback"](
+        project_path=str(flp), version_id="HEAD", ctx=object())["ref"] == "v0002"
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_missing_head_cannot_approve_a_future_version(project_tools, tmp_path, monkeypatch, broken):
+    def history(path):
+        if broken:
+            raise OSError("history temporarily unavailable")
+        return {"head": None, "versions": []}
+
+    monkeypatch.setattr(project, "_resolve_project_path", lambda p: (tmp_path / "s.flp", None))
+    monkeypatch.setattr(project._TX_MANAGER, "list_versions", history)
+    monkeypatch.setattr(project, "_confirm", lambda *a, **k: pytest.fail("unresolved HEAD"))
+    with pytest.raises(ValueError, match="resolve HEAD"):
+        project_tools["project_version_rollback"](project_path=str(tmp_path / "s.flp"), version_id="head", ctx=object())
 
 
 def test_tx_summary_prefers_public_summary_and_locks_otherwise(monkeypatch):

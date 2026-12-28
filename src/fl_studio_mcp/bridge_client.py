@@ -25,6 +25,7 @@ from .protocol import (
     MAX_BATCH_ACTIONS,
     PROTOCOL,
     RESPONSE_NAME,
+    CommandNotRun,
     RPCError,
     encode_command,
 )
@@ -383,6 +384,10 @@ class BridgeClient:
     def is_connected(self) -> bool:
         return bool(self._fresh_heartbeat())
 
+    def can_wake(self) -> bool:
+        """A sender is available. Only the normal RPC probe can establish readiness."""
+        return self._wake_sender is not None
+
     def _probe_heartbeat(
         self,
         sender: Callable[[], bool],
@@ -571,7 +576,7 @@ class BridgeClient:
                     if late is not None:
                         return late
                     if cancelled:
-                        raise RPCError(
+                        raise CommandNotRun(
                             action, f"not run, because FL is showing a dialog: {dialogs}. "
                                     "Answer or close it in FL, then retry.")
                     raise RPCError(
@@ -591,8 +596,8 @@ class BridgeClient:
             if late is not None:
                 return late
             if cancelled:
-                raise RPCError(action, f"not run, because FL was busy for {self.timeout:g}s "
-                                       "(loading a project or a plugin). Retry shortly.")
+                raise CommandNotRun(action, f"not run, because FL was busy for {self.timeout:g}s "
+                                            "(loading a project or a plugin). Retry shortly.")
             raise RPCError(action, f"FL was busy for {self.timeout:g}s (loading a project or a plugin); "
                                    "could not confirm cancellation; execution status unknown")
         raise RPCError(action, f"no response within {self.timeout:g}s; execution status unknown")
@@ -658,8 +663,9 @@ class BridgeClient:
 
     def _exchange(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         deadline = time.monotonic() + self.timeout
+        published = False
         if not _request_lock.acquire(timeout=self.timeout):
-            raise RPCError(action, "timed out waiting for the in-process bridge lock")
+            raise CommandNotRun(action, "timed out waiting for the in-process bridge lock")
         try:
             with _process_lock(self.bridge_dir / LOCK_NAME, deadline):
                 heartbeat = self._require_heartbeat(action, deadline)
@@ -673,6 +679,7 @@ class BridgeClient:
                     {"target_nonce": nonce} if isinstance(nonce, str) and nonce else {}
                 )
                 self._write_command(encode_command(request_id, {**payload, **bound}), deadline)
+                published = True
                 raw_pid = heartbeat.get("pid")
                 fl_pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
                 cancel_body = encode_command(request_id, {"batch": [], **bound})
@@ -708,10 +715,17 @@ class BridgeClient:
                 idle_calls = heartbeat.get("idle_calls")
                 self._start_async_wake_pump(results, idle_calls if type(idle_calls) is int else 0)
                 return response
-        except TimeoutError as error:
-            raise RPCError(action, str(error)) from error
         except OSError as error:
-            raise RPCError(action, f"{UNAVAILABLE} ({error})") from error
+            message = str(error) if isinstance(error, TimeoutError) else f"{UNAVAILABLE} ({error})"
+            failure = RPCError if published else CommandNotRun
+            raise failure(action, message) from error
+        except Exception as error:
+            # An invalid reply or a failed cancellation is not proof of
+            # non-execution. Only the acknowledged no-op above proves that.
+            if published:
+                raise
+            message = error.message if isinstance(error, RPCError) else str(error)
+            raise CommandNotRun(action, message) from error
         finally:
             _request_lock.release()
 
@@ -722,7 +736,7 @@ class BridgeClient:
     def call_batch(self, actions: list[tuple[str, dict]]) -> list[dict[str, Any]]:
         """Run up to 32 actions in order, returning one success/error record per action."""
         if len(actions) > MAX_BATCH_ACTIONS:
-            raise RPCError("batch", f"expected at most {MAX_BATCH_ACTIONS} actions")
+            raise CommandNotRun("batch", f"expected at most {MAX_BATCH_ACTIONS} actions")
         payload = {"batch": [{"action": action, "params": params} for action, params in actions]}
         with guard_piano_roll_actions(actions):
             return self._exchange("batch", payload)["results"]

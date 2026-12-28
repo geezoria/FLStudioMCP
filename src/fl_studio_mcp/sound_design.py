@@ -9,6 +9,7 @@ locked-group mutations, and morphs smoothly between Patch A and Patch B.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import path_guard, paths
+from .plugin_reads import PluginTarget, patch_inventory, require_normalized
+from .protocol import CommandNotRun
 
 # ---------------------------------------------------------------------------
 # Canonical 24-control synth/FX ontology + prioritized matching rules
@@ -375,7 +378,7 @@ def _load_cache() -> dict[str, Any]:
         return {}
 
 
-_ONTOLOGY_VERSION = "v2"
+_ONTOLOGY_VERSION = "v3"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -400,40 +403,73 @@ def _save_cache(data: dict[str, Any]) -> None:
     _atomic_write_json(_cache_path(), data)
 
 
+def _inventory(client, loc, limit=None):
+    # Full snapshots must include unnamed controls and the last page. Refuse
+    # unreasonable counts instead of publishing a prefix as a complete patch.
+    name, total, rows, direct = patch_inventory(client, loc, limit=limit)
+    return name, total, direct, [
+        {"idx": p["idx"], "name": p["name"].strip(), "value": float(p["value"]),
+         "value_string": str(p.get("value_string") or ""),
+         **({"warning": p["warning"]} if p.get("warning") else {})}
+        for p in rows
+    ]
+
+
 def fetch_all_params(client: Any, *, index: int, slot: int, location: str, max_params: int = 1024) -> tuple[str, list[dict[str, Any]]]:
     """Read plugin name and paginate up to `max_params` automatable parameters from FL Studio."""
-    name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-    plugin_name = str(name_resp.get("name") or "").strip()
-    if not plugin_name:
-        raise ValueError(f"No plugin loaded at {location} index={index}, slot={slot}")
+    name, _, _, rows = _inventory(client, dict(index=index, slot=slot, location=location), max_params)
+    return name, rows
 
-    count_resp = client.call("plugins.paramCount", index=index, slot=slot, location=location)
-    total = min(int(count_resp.get("count") or 0), max_params)
-    all_params: list[dict[str, Any]] = []
-    offset = 0
-    page = 128
-    while offset < total:
-        resp = client.call("plugins.params", index=index, slot=slot, location=location, limit=page, offset=offset)
-        items = resp.get("params") or []
-        if not items:
-            break
-        for it in items:
-            raw_idx = it.get("idx", it.get("index"))
-            if raw_idx is None:
-                continue
-            pname = str(it.get("name") or "").strip()
-            if not pname:
-                continue
-            all_params.append({
-                "idx": int(raw_idx),
-                "name": pname,
-                "value": float(it.get("value", 0.0)),
-                "value_string": str(it.get("value_string") or ""),
-            })
-        offset += len(items)
-        if len(items) < page:
-            break
-    return plugin_name, all_params
+
+def _layout(rows):
+    if any(p["idx"] != i for i, p in enumerate(rows)):
+        return design_layout(rows)["digest"]
+    labels = [p["name"].strip() for p in rows]
+    return hashlib.sha256(json.dumps(labels, ensure_ascii=True).encode()).hexdigest()
+
+
+def design_layout(rows):
+    """Include every address, even on adapters with sparse semantic IDs."""
+    labels = [(p.get("idx", p.get("index")), p["name"].strip()) for p in rows]
+    if len({idx for idx, _ in labels}) != len(rows):
+        raise ValueError("Duplicate parameter in plugin layout. Preview again.")
+    return {"count": len(labels), "digest": hashlib.sha256(json.dumps(labels).encode()).hexdigest()}
+
+
+def _control_map(loc, name, total, rows, cached=None, *, for_edit=False, direct=False):
+    mapped = cached if cached is not None else classify_parameters(rows)
+    if cached is None and rows:
+        key = f"{_ONTOLOGY_VERSION}::{name}::{total}"
+        cache = _load_cache()
+        entry = {"plugin": name, "param_count": total, "controls": mapped, "layout": _layout(rows)}
+        if cache.get(key) != entry:
+            cache.pop(key, None)
+            cache[key] = entry
+            _save_cache(dict(list(cache.items())[-128:]))
+    values = {row["idx"]: row for row in rows}
+    enriched = {}
+    for canonical, info in mapped.items():
+        live = values[info["idx"]]
+        enriched[canonical] = {
+            **info,
+            "value": round(float(live["value"]), 4),
+            "value_string": str(live.get("value_string") or ""),
+        }
+    warnings = [row["warning"] for row in rows if row.get("warning")]
+    result = {
+        "ok": True, "plugin": name, **loc, "param_count": total,
+        **({"warnings": warnings} if warnings else {}),
+        "from_cache": cached is not None, "mapped_count": len(enriched),
+        "controls": enriched, "available_intents": sorted(SOUND_INTENTS),
+    }
+    if for_edit:
+        # A control's display can change format or fail independently. Keep
+        # full precision until backup, outside the public map and disk cache.
+        result["_values"] = {p["idx"]: values[p["idx"]]["value"] for p in enriched.values()}
+        result["_layout"] = _layout(rows)
+        if direct:
+            result["_direct_labels"] = {p["idx"]: p["name"] for p in rows}
+    return result
 
 
 def map_plugin_controls(
@@ -443,67 +479,29 @@ def map_plugin_controls(
     slot: int = -1,
     location: str = "channel",
     refresh: bool = False,
+    for_edit: bool = False,
+    design_rows: list | None = None,
 ) -> dict[str, Any]:
-    """Map and cache canonical sound-design controls for a loaded plugin, enriched with live values."""
-    name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-    plugin_name = str(name_resp.get("name") or "").strip()
-    if not plugin_name:
-        raise ValueError(f"No plugin loaded at {location} index={index}, slot={slot}")
-    count_resp = client.call("plugins.paramCount", index=index, slot=slot, location=location)
-    total = int(count_resp.get("count") or 0)
-    cache_key = f"{_ONTOLOGY_VERSION}::{plugin_name}::{total}"
-
-    cache = _load_cache()
-    cached = None if refresh else cache.get(cache_key)
-    live_by_idx: dict[int, dict[str, Any]] = {}
-
-    if cached is None:
-        _, inventory = fetch_all_params(client, index=index, slot=slot, location=location)
-        mapped = classify_parameters(inventory)
-        # Only cache non-empty scans so transient bridge failures never poison the cache.
-        if inventory:
-            cache[cache_key] = {"plugin": plugin_name, "param_count": total, "controls": mapped}
-            _save_cache(cache)
-        live_by_idx = {p["idx"]: p for p in inventory}
-        from_cache = False
-    else:
-        mapped = dict(cached.get("controls") or {})
-        from_cache = True
-        # Read live values for mapped controls in one batch!
-        if mapped:
-            batch = [
-                ("plugins.getParam", {"index": index, "param": info["idx"], "slot": slot, "location": location})
+    """Reuse classification only if all labels, including previously unmapped ones, still match."""
+    loc = dict(index=index, slot=slot, location=location)
+    # A previous count cannot bound another callback. Read labels and live
+    # values together in 128-row pages, including on classification hits.
+    name, total, direct, rows = _inventory(client, loc)
+    if design_rows is not None:
+        # Both sound-design matchers must see the same live inventory.
+        design_rows.extend(rows)
+    if not refresh and rows:
+        entry = _load_cache().get(f"{_ONTOLOGY_VERSION}::{name}::{total}")
+        if isinstance(entry, dict) and entry.get("layout") == _layout(rows):
+            mapped = entry.get("controls")
+            labels = {row["idx"]: row["name"] for row in rows}
+            if isinstance(mapped, dict) and all(
+                isinstance(info, dict) and type(i := info.get("idx")) is int
+                and i in labels and labels[i] == info.get("name")
                 for info in mapped.values()
-            ]
-            for info, res in zip(mapped.values(), client.call_batch(batch)):
-                inner = res.get("result") if isinstance(res, dict) else None
-                if res.get("ok") and isinstance(inner, dict) and inner.get("ok") is not False:
-                    live_by_idx[info["idx"]] = {
-                        "value": float(inner.get("value", 0.0)),
-                        "value_string": str(inner.get("value_string") or ""),
-                    }
-
-    enriched: dict[str, dict[str, Any]] = {}
-    for canonical, info in mapped.items():
-        live = live_by_idx.get(info["idx"], {})
-        enriched[canonical] = {
-            **info,
-            "value": round(float(live.get("value", 0.0)), 4),
-            "value_string": live.get("value_string", ""),
-        }
-
-    return {
-        "ok": True,
-        "plugin": plugin_name,
-        "location": location,
-        "index": index,
-        "slot": slot,
-        "param_count": total,
-        "from_cache": from_cache,
-        "mapped_count": len(enriched),
-        "controls": enriched,
-        "available_intents": sorted(SOUND_INTENTS),
-    }
+            ):
+                return _control_map(loc, name, total, rows, mapped, for_edit=for_edit, direct=direct)
+    return _control_map(loc, name, total, rows, for_edit=for_edit, direct=direct)
 
 
 def plan_shape_sound(
@@ -582,6 +580,44 @@ def plan_shape_sound(
     }
 
 
+def write_receipt(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
+    """Count acknowledged setters separately from rejected or undispatched work."""
+    applied = sum(1 for row in rows if row["ok"])
+    receipt = {"ok": applied == planned, "applied_count": applied}
+    warnings = [row["warning"] for row in rows if row.get("warning")]
+    if warnings:
+        receipt["warnings"] = warnings
+    if applied == planned:
+        return receipt
+    unknown = sum(1 for row in rows if row.get("unconfirmed"))
+    failed = len(rows) - applied - unknown
+    skipped = planned - len(rows)
+    detail = next((r["error"] for r in rows if r.get("error")), "No setter confirmation")
+    return {
+        **receipt, "failed_count": failed,
+        "unattempted_count": skipped, "unconfirmed_count": unknown,
+        "error": (f"{applied} applied, {failed} failed, {unknown} unconfirmed, {skipped} not attempted. "
+                  f"{detail}. Inspect the original plugin and undo history before retrying."),
+    }
+
+
+def patch_progress(backup: str, acknowledged: int) -> str:
+    """Report completed writes without inferring the current state from a failed read."""
+    count = f"{acknowledged} acknowledged parameter writes. " if acknowledged else ""
+    return f"{count}Recovery snapshot {backup!r}. Check the original plugin and undo history before retrying."
+
+
+def _setter_not_run(row: Any) -> bool:
+    """Only trust explicit non-execution from the transport or the FL preflight."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("ok") is False:
+        return row.get("not_run") is True
+    result = row.get("result")
+    return (row.get("ok") is True and isinstance(result, dict)
+            and result.get("ok") is False and result.get("not_run") is True)
+
+
 def apply_param_changes(
     client: Any,
     *,
@@ -589,11 +625,26 @@ def apply_param_changes(
     slot: int,
     location: str,
     changes: list[dict[str, Any]],
+    target: PluginTarget | None = None,
+    dispatched: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply normalized plugin parameter edits in chunks of 32 via `call_batch`."""
     results: list[dict[str, Any]] = []
+    loc = dict(index=index, slot=slot, location=location)
+    # Validate the whole plan before dispatch, including later batches.
+    for change in changes:
+        require_normalized(change["after"], change["param"])
+        if target:
+            target.guard(int(change["param"]))
     for offset in range(0, len(changes), 32):
         chunk = changes[offset : offset + 32]
+        if offset and target:
+            try:
+                target.recheck_chunk(client, loc, chunk)
+            except Exception as exc:
+                raise ValueError(f"Stopped after {offset} of {len(changes)} parameter writes. "
+                                 f"{len(changes) - offset} not attempted. "
+                                 f"Check the original plugin and undo before retrying. {exc}") from exc
         batch = [
             ("plugins.setParam", {
                 "index": index,
@@ -601,13 +652,34 @@ def apply_param_changes(
                 "value": float(c["after"]),
                 "slot": slot,
                 "location": location,
+                **(target.guard(int(c["param"])) if target else {}),
+                **({"report_rejection": True} if dispatched is not None else {}),
             })
             for c in chunk
         ]
-        rows = client.call_batch(batch)
+        try:
+            rows = client.call_batch(batch)
+        except Exception as exc:
+            # Only the transport knows if a failed batch never reached FL.
+            # An ambiguous failure can hide writes to the whole batch.
+            unknown = 0 if isinstance(exc, CommandNotRun) else len(chunk)
+            if dispatched is not None and unknown:
+                dispatched.update(p["param"] for _, p in batch)
+            raise RuntimeError(f"{offset} applied, {unknown} unconfirmed, "
+                               f"{len(changes) - offset - unknown} not attempted. "
+                               f"Inspect the original plugin before retrying. {exc}") from exc
+        if dispatched is not None:
+            # A refusal does not erase an earlier edit to the same knob.
+            for i, (_, params) in enumerate(batch):
+                row = rows[i] if isinstance(rows, (list, tuple)) and i < len(rows) else None
+                if not _setter_not_run(row):
+                    dispatched.add(params["param"])
         for idx_c, c in enumerate(chunk):
-            res = rows[idx_c] if idx_c < len(rows) else {"ok": False, "error": "missing batch response"}
-            inner = res.get("result") if isinstance(res, dict) else None
+            res = rows[idx_c] if idx_c < len(rows) else None
+            if not isinstance(res, dict) or type(res.get("ok")) is not bool:
+                results.append({**c, "ok": False, "error": "missing or invalid batch response", "unconfirmed": True})
+                continue
+            inner = res.get("result")
             inner_ok = not (isinstance(inner, dict) and inner.get("ok") is False)
             inner_err = inner.get("error") if isinstance(inner, dict) and inner.get("ok") is False else None
             results.append({
@@ -615,12 +687,24 @@ def apply_param_changes(
                 "ok": bool(res.get("ok")) and inner_ok,
                 "error": res.get("error") or inner_err,
             })
+            if isinstance(inner, dict) and inner.get("warning"):
+                results[-1]["warning"] = inner["warning"]
+        if any(not r["ok"] for r in results[offset:]):
+            break
     return results
 
 
 # ---------------------------------------------------------------------------
 # Patch snapshots, seeded mutations, and smooth A/B morphing
 # ---------------------------------------------------------------------------
+
+def _plan_state(mapped):
+    controls = {
+        key: (p["idx"], p["name"], p["group"], p["value"])
+        for key, p in mapped["controls"].items()
+    }
+    return mapped["plugin"], mapped["param_count"], controls, mapped.get("_values"), mapped.get("_layout")
+
 
 def save_patch_snapshot(
     client: Any,
@@ -631,16 +715,42 @@ def save_patch_snapshot(
     location: str = "channel",
     mapped_only: bool = False,
     extra_params: dict[int | str, float] | None = None,
+    expected_map: dict[str, Any] | None = None,
+    expected_patch: dict[str, Any] | None = None,
+    expected_targets: tuple[str, dict[str, Any], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe, path = _resolve_confined_patch_path(name, mode="write")
-    mapped = map_plugin_controls(client, index=index, slot=slot, location=location)
-    if mapped_only:
-        params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
-        plugin_name = mapped["plugin"]
-    else:
-        plugin_name, inventory = fetch_all_params(client, index=index, slot=slot, location=location)
-        params = {str(p["idx"]): round(float(p["value"]), 5) for p in inventory}
+    loc = dict(index=index, slot=slot, location=location)
+    plugin_name, total, direct, inventory = _inventory(client, loc)
+    if expected_patch is not None and (
+        plugin_name != expected_patch["plugin"] or _layout(inventory) != expected_patch["layout_sha256"]
+    ):
+        raise ValueError("The plugin layout changed while applying the variation. Check the baseline snapshot.")
+    mapped = _control_map(loc, plugin_name, total, inventory,
+                          for_edit=expected_map is not None and "_values" in expected_map)
+    if expected_map is not None and _plan_state(mapped) != _plan_state(expected_map):
+        raise ValueError("Plugin controls changed after planning. No edits applied. Preview the sound again.")
+    by_address = {p["idx"]: p for p in inventory}
+    if expected_targets is not None:
+        expected_name, targets, layout = expected_targets
+        if expected_name != plugin_name:
+            raise ValueError("Plugin changed during audition. Preview again.")
+        by_id = {int(spec["idx"]): spec for spec in targets.values()}
+        if layout["batch_count"] is not None and layout["batch_count"] != total:
+            raise ValueError("Plugin layout changed during audition. Preview again.")
+        if by_id.keys() - by_address.keys() or layout["parameters"] != design_layout(inventory):
+            raise ValueError("Plugin layout changed during audition. Preview again.")
+        # Design retains the raw live value for both mapping sources until
+        # this check. Rounding here could erase a small manual adjustment.
+        for i, spec in by_id.items():
+            row = by_address[i]
+            if row["name"].strip() != spec["name"].strip() or spec["value"] != row["value"]:
+                raise ValueError("Plugin layout or control values changed during audition. Preview again.")
+    # Keep one authoritative vector for restore, rollback and morph. The
+    # display map rounds values, which can move a stepped plugin by one tick.
+    rows = (by_address[c["idx"]] for c in mapped["controls"].values()) if mapped_only else inventory
+    params = {str(p["idx"]): float(p["value"]) for p in rows}
 
     if extra_params:
         for raw_k, raw_v in extra_params.items():
@@ -648,15 +758,16 @@ def save_patch_snapshot(
                 continue
             try:
                 key_str = str(int(raw_k))
-                val_f = float(raw_v)
             except (TypeError, ValueError):
                 continue
-            if math.isfinite(val_f) and key_str not in params:
-                params[key_str] = round(val_f, 5)
+            if key_str not in params:
+                require_normalized(raw_v, key_str)
+                params[key_str] = float(raw_v)
 
     payload = {
         "name": safe,
         "plugin": plugin_name,
+        "layout_sha256": _layout(inventory),
         "saved_at": time.time(),
         "location": location,
         "index": index,
@@ -665,6 +776,8 @@ def save_patch_snapshot(
         "controls": mapped["controls"],
         "params": params,
     }
+    if direct:
+        payload["direct_params"] = True
     _atomic_write_json(path, payload)
     return {
         "ok": True,
@@ -672,6 +785,7 @@ def save_patch_snapshot(
         "plugin": plugin_name,
         "param_count": len(params),
         "mapped_controls": len(mapped["controls"]),
+        **({"warnings": mapped["warnings"]} if mapped.get("warnings") else {}),
         "path": str(path),
     }
 
@@ -681,6 +795,67 @@ def load_patch_snapshot(name: str) -> dict[str, Any]:
     if not path.is_file():
         raise ValueError(f"Patch snapshot {safe!r} not found")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def check_patch_target(client, *snapshots, index: int, slot: int, location: str,
+                       readback: dict[int, float] | None = None,
+                       resetting: set[int] | None = None) -> PluginTarget:
+    """Check the target and optionally retain values from this same validated inventory."""
+    loc = dict(index=index, slot=slot, location=location)
+    expected = [s["layout_sha256"] for s in snapshots if "layout_sha256" in s]
+    if readback is not None:
+        resetting = None  # Verification must never read a partial inventory.
+    rows = []
+    direct = False
+    if expected:
+        # During automatic recovery an unrelated knob may only become
+        # readable again after the reset. Require its address and label,
+        # never consume its value. Full verification still reads everything.
+        live_name, _, rows, direct = patch_inventory(
+            client, loc, resetting=resetting, direct=any(s.get("direct_params") for s in snapshots),
+            order=tuple(map(int, snapshots[0]["params"])) if resetting is not None else (),
+        )
+        layout = _layout(rows)
+    else:
+        # Older patch files carry only the plugin name. Keep the specific
+        # empty-slot diagnostic for clients with only a single-call adapter.
+        live = client.call("plugins.name", **loc)
+        live_name = str(live.get("name") or "").strip() if isinstance(live, dict) else ""
+        if not live_name or live.get("ok") is False:
+            error = live.get("error") if isinstance(live, dict) else None
+            raise ValueError(error or f"No plugin loaded at {location} index={index} slot={slot}")
+        layout = None
+    for snap in snapshots:
+        # A previous capture may contain a sentinel even if the live
+        # plugin is now readable. Check both endpoints before a morph.
+        for param, value in snap["params"].items():
+            require_normalized(value, param)
+        saved = snap.get("plugin")
+        if not isinstance(saved, str) or not saved.strip():
+            raise ValueError("Missing plugin name in patch. Capture a named plugin before applying it.")
+        if live_name.casefold() != saved.strip().casefold():
+            raise ValueError(
+                f"Target plugin mismatch: snapshot {snap.get('name')!r} is for {snap['plugin']!r}, "
+                f"but {location} index={index} slot={slot} hosts {live_name!r}."
+            )
+    if expected and (not layout or any(
+        s["layout_sha256"] != layout and not (
+            s.get("extra_layout") and s["layout_sha256"] == _layout([]) and s["extra_layout"] == design_layout(rows)
+        )
+        for s in snapshots if "layout_sha256" in s
+    )):
+        raise ValueError("Plugin parameter layout differs from the saved patch. Check the original plugin layout.")
+    labels = {p["idx"]: p["name"].strip() for p in rows} if expected else {}
+    total = len(rows) if expected else None
+    for snap in snapshots:
+        if extra := snap.get("extra_labels"):
+            # Early design snapshots stored semantic-only labels separately.
+            if any(labels.get(int(i)) != label.strip() for i, label in extra.items()):
+                raise ValueError("Supplemental plugin control layout changed. Check the original plugin layout.")
+    if readback is not None:
+        readback.update((p["idx"], p["value"]) for p in rows)
+    positions = {p["idx"]: pos for pos, p in enumerate(rows)} if direct else None
+    return PluginTarget(live_name, total, labels, None if resetting is None else frozenset(resetting), positions)
 
 
 def list_patch_snapshots(plugin: str | None = None) -> dict[str, Any]:
@@ -790,7 +965,14 @@ def plan_morph_patches(
             continue
         va = float(params_a[k])
         vb = float(params_b[k])
-        val = round(max(0.0, min(1.0, va * (1.0 - t) + vb * t)), 4)
+        # Even a one-ULP loss can select the previous step on a truncating
+        # setter. Bypass arithmetic for identical controls and both endpoints.
+        if va == vb or t == 0:
+            val = va
+        elif t == 1:
+            val = vb
+        else:
+            val = max(0.0, min(1.0, va * (1.0 - t) + vb * t))
         changes.append({
             "param": idx,
             "a": round(va, 4),

@@ -1,5 +1,8 @@
 # Paired producer workflow measurements
 
+These are the first pass results. For the [second pass](second-pass.md), always
+override the historical default with `--base 6439e768733058a52e22dc31956e342161cf8e50`.
+
 Run from the root of a full checkout with the same dev environment on both sides.
 On Windows use `.venv/Scripts/python.exe` for `python`. Use the same audio dependencies
 and set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` as in CI.

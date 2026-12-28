@@ -1016,6 +1016,76 @@ def test_eq_real_units_readback_and_normalized_compatibility(monkeypatch):
     assert r["ok"] is False and state == before
 
 
+@pytest.mark.parametrize(("version", "api"), [
+    ("Producer Edition v26.2.0 [build 5858]", 45),
+    ("Producer Edition v26.2.3 [build 5893]", 46),
+    (None, 46),
+])
+@pytest.mark.parametrize(("hz", "refresh"), [(50, 2), (880, 3), (620, 4)])
+def test_eq_frequency_with_partial_readback(monkeypatch, version, api, hz, refresh):
+    """A MIDI callback can straddle a refresh of the audio engine."""
+    m = bridge.mixer
+    written = []
+    monkeypatch.setattr(bridge.ui, "getVersion", lambda: version)
+    monkeypatch.setattr(bridge.general, "getVersion", lambda: api)
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(m, "setEqFrequency", lambda t, b, x: written.append(x), raising=False)
+
+    def read(t, b, mode=0):
+        x = written[refresh - 1] if len(written) >= refresh else written[1] if len(written) >= 2 else .2
+        return 10 + 159.9 * (101 ** x - 1) if mode else x
+
+    monkeypatch.setattr(m, "getEqFrequency", read)
+    bridge._execute("mixer.setEQBand", {"track": 1, "band": 0, "freq_hz": hz})
+    assert 10 + 159.9 * (101 ** written[-1] - 1) == pytest.approx(hz)
+    assert len(written) == 1
+
+
+@pytest.mark.parametrize("case", ["reader", "setter", "initial", "probe", "lagged", "invalid", "partial"])
+def test_eq_rejection(monkeypatch, case):
+    m = bridge.mixer
+    written = []
+    legacy = case in ("initial", "probe")
+    monkeypatch.setattr(bridge.general, "getVersion", lambda: 45)
+    monkeypatch.setattr(bridge.ui, "getVersion", lambda: "26.1.7" if legacy else "26.2.3")
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+
+    def read(t, b, mode=0):
+        if case == "initial":
+            raise RuntimeError("unreadable frequency")
+        if mode and case in ("probe", "lagged"):
+            raise TypeError("no Hz")
+        return 1000. if mode else .4
+
+    def write(t, b, v):
+        written.append(v)
+        if case == "partial":
+            raise RuntimeError("partial")
+
+    monkeypatch.setattr(m, "getEqFrequency", read)
+    monkeypatch.setattr(m, "setEqFrequency", write, raising=False)
+    if case == "reader":
+        monkeypatch.delattr(m, "getEqGain")
+    if case == "setter":
+        monkeypatch.delattr(m, "setEqFrequency")
+    p = dict(track=1, band=0, freq_hz=880, report_rejection=True)
+    if case == "invalid":
+        p["freq_hz"] = -1
+        with pytest.raises(ValueError):
+            bridge._execute("mixer.setEQBand", dict(p, report_rejection=False))
+    if case == "partial":
+        with pytest.raises(RuntimeError, match="partial"):
+            bridge._execute("mixer.setEQBand", p)
+        assert len(written) == 1
+        return
+    result = bridge._execute("mixer.setEQBand", p)
+    assert result["ok"] is False and result.get("error")
+    if case == "probe":
+        assert not result.get("not_run") and written == [0., 1., .4]
+    else:
+        assert not written and result.get("not_run") is True
+
+
 def test_set_eq_band_handles_fl262_lagged_readback(monkeypatch):
     """FL Studio 26.2 [build 5858] lags mixer.getEq* getters until the callback ends."""
     m = bridge.mixer
@@ -1313,6 +1383,802 @@ def test_fx_intent_resolve_target_end_to_end_with_bridge_slot_capacity(monkeypat
     assert plan["target"] == "plugin" and plan["slot"] == 10 and plan["plugin"] == "Fruity Parametric EQ 2"
     with pytest.raises(ValueError, match="slot must be 0–11"):
         fx_intents.resolve_target(BridgeClient(), 2, "high_pass", values, slot=12, auto_load=False)
+
+
+@pytest.mark.parametrize("initial,replacement", [(23, 23), (512, 512), (23, 2049), (23, 16385)])
+def test_warm_map_bounds_actual_fl_reads(tmp_path, monkeypatch, initial, replacement):
+    """Replace the plugin immediately before reading rows, even after a count probe."""
+    from fl_studio_mcp import sound_design
+
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    count = initial
+    reads = []
+    warm = False
+
+    def label(i, *args):
+        reads[-1][0] += 1
+        return "Cutoff" if i == 0 else f"Macro {i}"
+
+    def value(i, *args):
+        reads[-1][1] += 1
+        return .25 if not warm else .75
+
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *args: "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *args: count)
+    monkeypatch.setattr(bridge.plugins, "getParamName", label)
+    monkeypatch.setattr(bridge.plugins, "getParamValue", value)
+    monkeypatch.setattr(bridge, "_param_value_string", lambda *args: "")
+
+    class Client:
+        def call(self, action, **params):
+            return self.call_batch([(action, params)])[0]["result"]
+
+        def call_batch(self, actions):
+            nonlocal count
+            reads.append([0, 0])
+            if warm and any(a in ("plugins.params", "plugins.findParam", "plugins.getParam") for a, _ in actions):
+                count = replacement
+            return [{"ok": True, "result": bridge._HANDLERS[a](p)} for a, p in actions]
+
+    client = Client()
+    first = sound_design.map_plugin_controls(client, index=0)
+    assert first["controls"]["filter_cutoff"]["value"] == .25
+    warm = True
+    reads.clear()
+    if replacement > 16384:
+        with pytest.raises(ValueError, match="16385"):
+            sound_design.map_plugin_controls(client, index=0)
+        assert reads == [[128, 128]]
+    else:
+        result = sound_design.map_plugin_controls(client, index=0)
+        assert result["controls"]["filter_cutoff"]["value"] == .75
+        assert result["from_cache"] == (initial == replacement)
+        assert reads == [[min(128, replacement - i)] * 2 for i in range(0, replacement, 128)]
+
+
+@pytest.mark.parametrize("failure", ["count", "valid", "name", "blank", "id", "mix", "enabled", "rack"])
+def test_unreadable_slot_never_becomes_an_empty_checkpoint(tmp_path, monkeypatch, failure):
+    _check_slot_recovery(tmp_path, monkeypatch, failure)
+
+
+@pytest.mark.parametrize("source", ["enabled", "mix", "legacy_mix"])
+@pytest.mark.parametrize("value", [-1., 1.1])
+def test_invalid_fx_read_cannot_become_a_restore_target(tmp_path, monkeypatch, source, value):
+    _check_slot_recovery(tmp_path, monkeypatch, source, value)
+
+
+def _check_slot_recovery(tmp_path, monkeypatch, failure, bad_value=None):
+    from fl_studio_mcp import mix_session
+
+    def getter(field, result):
+        def read(*args):
+            if field == failure:
+                if bad_value is not None:
+                    return bad_value
+                raise RuntimeError(f"failed {field}")
+            if field == "name" and failure == "blank":
+                return " "
+            return result
+        return read
+
+    monkeypatch.setenv("FLMCP_CHECKPOINT_DIR", str(tmp_path))
+    monkeypatch.setattr(bridge, "_log", lambda *args: None)
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", getter("count", 1), raising=False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", getter("rack", True), raising=False)
+    monkeypatch.setattr(bridge.mixer, "getTrackPluginId", getter("id", 100))
+    if failure == "legacy_mix":
+        monkeypatch.delattr(bridge.mixer, "getPluginMixLevel", raising=False)
+    else:
+        monkeypatch.setattr(bridge.mixer, "getPluginMixLevel", getter("mix", .7), raising=False)
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 0x70001F00, raising=False)
+    monkeypatch.setattr(bridge.midi, "REC_Plug_MixLevel", 0x70001F01, raising=False)
+    def linked(event):
+        return getter("enabled", 1.)() if event == 100 + 0x70001F00 else getter("legacy_mix", .7)()
+    monkeypatch.setattr(bridge.device, "getLinkedValue", linked)
+    monkeypatch.setattr(bridge.plugins, "isValid", getter("valid", True))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", getter("name", "EQ"))
+
+    class Client:
+        def call(self, action):
+            assert action == "project.metadata"
+            return {"mixer_tracks": 3}
+
+        def call_batch(self, actions):
+            assert all(a == "mixer.checkpointTrack" for a, _ in actions)
+            return [bridge._action_response({"action": a, "params": p}) for a, p in actions]
+
+    monkeypatch.setattr(mix_session, "get_client", Client)
+    with pytest.raises(ValueError, match="checkpointTrack"):
+        mix_session.save("Original", track_indices=[1], include_plugin_params=False)
+    assert not (tmp_path / "Original.json").exists()
+    failure = None
+    mix_session.save("Original", track_indices=[1], include_plugin_params=False)
+    slot = mix_session._load("Original")["tracks"]["1"]["slots"]["0"]
+    assert slot["name"] == "EQ" and slot["enabled"] is True and slot["mix"] == .7
+    assert mix_session.restore("Original")["changes"] == []
+
+
+@pytest.mark.parametrize("mismatch", ["name", "count", "label", "slot"])
+def test_last_moment_replacement_rejected_inside_callback(monkeypatch, mismatch):
+    writes = []
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((1, 0, False), None))
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda *args: True)
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *args: "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *args: 33)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *args: "Master Vol")
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda *args: writes.append(args))
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 0x70001F00, raising=False)
+    monkeypatch.setattr(bridge.general, "processRECEvent", lambda *args: writes.append(args))
+    params = dict(index=1, slot=0, param=32, value=.95, expected_name="Synth",
+                  expected_count=33, expected_label="Master Vol")
+    if mismatch == "slot":
+        action, params = "mixer.setSlot", dict(track=1, slot=0, expected_name="EQ", enabled=False)
+    else:
+        action = "plugins.setParam"
+        params["expected_" + mismatch] = {"name": "Other", "count": 34, "label": ""}[mismatch]
+    with pytest.raises(ValueError, match="changed"):
+        bridge._execute(action, params)
+    assert writes == []
+
+
+@pytest.mark.parametrize("operation", ["restore", "morph", "take", "console"])
+@pytest.mark.parametrize("failure", ["swap", "one_failed", "second_batch"])
+def test_guarded_patch_receipt_counts_only_accepted_writes(tmp_path, monkeypatch, operation, failure):
+    _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure)
+
+
+@pytest.mark.parametrize("operation", ["restore", "morph", "take", "console"])
+@pytest.mark.parametrize("failure", ["display", "display_and_setter"])
+def test_post_set_display_failure(tmp_path, monkeypatch, operation, failure):
+    _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure)
+
+
+@pytest.mark.parametrize("operation", ["restore", "morph", "take", "console"])
+def test_restore_after_display_failure(tmp_path, monkeypatch, operation):
+    _exercise_patch_receipt(tmp_path, monkeypatch, operation, "display_recovery")
+
+
+@pytest.mark.parametrize("fault", ["display", "label", "value", "target"])
+def test_optional_display_does_not_weaken_required_reads(monkeypatch, fault):
+    def broken(*args):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((3, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", broken if fault == "label" else lambda *_: "Gain")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", broken if fault == "value" else lambda *_: .8)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", broken)
+    if fault == "target":
+        with pytest.raises(RuntimeError, match="unavailable"):
+            bridge._execute("plugins.getParam", {"param": 0, "target": "1 dB"})
+        return
+    row, = bridge._execute("plugins.params", {})["params"]
+    if fault != "display":
+        assert row == {"idx": 0, "error": "RuntimeError: unavailable"}
+        return
+    assert row["name"] == "Gain" and row["idx"] == 0
+    for read in (row, bridge._execute("plugins.getParam", {"param": 0})):
+        assert read["value"] == .8 and read["value_string"] is None
+        assert "unavailable" in read["warning"]
+
+
+@pytest.mark.parametrize("fault", ["none", "save", "rollback_label", "rollback_write"])
+def test_variation_display_recovery(tmp_path, monkeypatch, fault):
+    from fl_studio_mcp import sound_design, variations
+
+    values = [.2, .2]
+    writes = []
+    interrupted = False
+
+    def label(i, *_):
+        if interrupted and fault == "rollback_label":
+            raise RuntimeError("lost label")
+        return ("Filter 1 Cutoff", "Filter 1 Resonance")[i]
+
+    def display(i, *_):
+        if values[i] != .2:
+            raise RuntimeError("no text for this value")
+        return "20%"
+
+    def write(value, i, *_):
+        if interrupted and fault == "rollback_write":
+            raise RuntimeError("rollback refused")
+        values[i] = value
+        writes.append((i, value))
+
+    def save(client, name, **kwargs):
+        nonlocal interrupted
+        if fault != "none" and name.endswith("_v2"):
+            interrupted = True
+            raise RuntimeError("disk full")
+        return snapshot(client, name, **kwargs)
+
+    class Host:
+        def call(self, action, **params):
+            return {"ok": True} if action == "project.saveUndo" else bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [bridge._action_response(dict(action=a, params=p), include_traceback=False) for a, p in actions]
+
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: len(values))
+    monkeypatch.setattr(bridge.plugins, "getParamName", label)
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: values[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+    snapshot = sound_design.save_patch_snapshot
+    monkeypatch.setattr(sound_design, "save_patch_snapshot", save)
+    args = dict(call_bridge=Host(), index=0, count=2, store=variations.TakesStore())
+    if fault == "none":
+        result = variations.generate_plugin_variations(**args)
+        assert result["ok"] and any("no text" in w for w in result["warnings"])
+        last = sound_design.load_patch_snapshot(result["takes"][-1]["snapshot_name"])
+        assert last["params"] == {str(i): round(v, 5) for i, v in enumerate(values)}
+        assert values != [.2, .2]
+    elif fault == "save":
+        with pytest.raises(RuntimeError, match="disk full"):
+            variations.generate_plugin_variations(**args)
+        assert interrupted and any(v != .2 for _, v in writes) and values == [.2, .2]
+    else:
+        detail = "lost label" if fault == "rollback_label" else "rollback refused"
+        with pytest.raises(RuntimeError, match=f"disk full.*_base.*{detail}"):
+            variations.generate_plugin_variations(**args)
+        assert interrupted and values != [.2, .2] and len(writes) == 4
+
+
+@pytest.mark.parametrize("operation,value,display", [
+    ("shape", float("nan"), False), ("shape", None, False), ("shape", True, True),
+    ("shape", -1, True), ("shape", 1.01, False), ("shape", .72, False),
+    ("shape", .72, True), ("preview", None, False), ("preview", -1, True),
+    ("snapshot", -1, False), ("snapshot", -1, True), ("snapshot", 1.01, True),
+    ("unnamed", -1, True), ("unnamed", .72, False),
+    ("snapshot", 0, False), ("snapshot", 1, True),
+])
+def test_unreadable_normalized_control(tmp_path, monkeypatch, operation, value, display):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins
+
+    undo, writes = [], []
+
+    class Host:
+        def call(self, action, **params):
+            if action == "project.saveUndo":
+                undo.append(params)
+                return {"ok": True}
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    def format_value(*args):
+        if not display:
+            raise RuntimeError("no text")
+        return "72 %"
+
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "" if operation == "unnamed" else "Fil Cutoff")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *_: writes[-1] if writes else value)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", format_value)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda v, *_: writes.append(v))
+    if operation in ("shape", "preview"):
+        action, args = "shape_sound", dict(channel=0, macro="brighter", intensity=.5, dry_run=operation == "preview")
+    else:
+        action, args = "patch_morph", dict(index=0, action="snapshot", name="Lead")
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            return await client.call_tool("fl_plugins", {"action": action, "args": args})
+
+    reply = run(exercise)
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        assert not writes and not undo, (writes, undo)
+        assert reply.is_error and "parameter 0" in reply.content[0].text.lower(), reply.content
+        assert not list((tmp_path / "patches").glob("*.json"))
+    elif action == "shape_sound":
+        assert not reply.is_error and reply.structured_content["all_verified"]
+        assert writes == pytest.approx([.86]) and len(undo) == 1
+    else:
+        assert not reply.is_error and reply.structured_content["param_count"] == 1
+
+
+@pytest.mark.parametrize("source", ["both", "semantic", "sparse"])
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("change", ["rename", "append", "unmapped", "none"])
+def test_design_pins_unmapped_labels_through_first_audition(tmp_path, monkeypatch, source, display, change):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp import sound_design
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins
+
+    labels = ["Cutoff" if source == "both" else "Fil Cutoff", "Macro 1"]
+    values = [.20, .41]
+    writes, undo, auditions, scans = [], [], [], []
+
+    class Host:
+        def call(self, action, **params):
+            if action == "project.saveUndo":
+                undo.append(params)
+                return {"ok": True}
+            result = bridge._execute(action, params)
+            if action == "plugins.params":
+                scans.append(len(auditions))
+            return result
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": {"params": [], "total": 0}
+                     if source == "sparse" and a == "plugins.params" else self.call(a, **p)}
+                    for a, p in actions]
+
+    def format_value(i, *_):
+        if not display and i == 0:
+            raise RuntimeError("no text")
+        return "20 %"
+
+    def write(value, i, *_):
+        writes.append((i, value))
+        values[i] = value
+
+    def audition(*args, **kwargs):
+        if not auditions:
+            if change == "append":
+                labels.append("Filter 1 Cutoff")
+                values.append(.51)
+            elif change != "none":
+                labels[1] = "Filter 1 Cutoff" if change == "rename" else "Macro 2"
+        auditions.append(True)
+        return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+    if source == "semantic":
+        monkeypatch.setattr(sound_design, "map_plugin_controls", lambda *a, **kw: {"plugin": "Serum", "controls": {}})
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: len(labels))
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: labels[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: values[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", format_value)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            return await client.call_tool("fl_plugins", {"action": "design_to_target", "args": {
+                "channel": 0, "intent": "bright_lead", "max_iterations": 1, "dry_run": False}})
+
+    reply = run(exercise)
+    if change == "none":
+        assert not reply.is_error and reply.structured_content["ok"], reply.content
+        assert writes and len(undo) == 1 and reply.structured_content["backup_snapshot"]
+    else:
+        assert not writes and not undo, (writes, undo, scans)
+        assert reply.is_error and "layout" in reply.content[0].text.lower(), reply.content
+        assert len(auditions) == 1 and values[0] == .2
+        assert not list((tmp_path / "patches").glob("*.json"))
+
+
+@pytest.mark.parametrize("total", [2, None, True])
+def test_semantic_readback_must_match_known_count(monkeypatch, total):
+    from test_fl_windows import Registrar
+    from fl_studio_mcp.tools import plugins
+
+    writes = []
+
+    class Host:
+        def call(self, action, **params):
+            if action == "project.saveUndo":
+                return {"ok": True}
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: total if writes else 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "Fil Cutoff")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *_: .86 if writes else .72)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *_: "")
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda v, *_: writes.append(v))
+    reg = Registrar()
+    plugins.register(reg)
+    result = reg.tools["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+    row, = result["applied"]
+    assert writes == [.86] and row["acknowledged"]
+    assert row["after"] is None and not row["verified"] and not result["all_verified"] and not result["ok"]
+    assert "acknowledged" in row["error"]
+
+
+@pytest.mark.parametrize("fault", [
+    "exact", "quantized", "display", "both", "lost", "swap", "relabel", "failed",
+    "nearest_up", "nearest_down", "adjacent", "off_grid",
+])
+def test_semantic_control_checks_real_value_after_acknowledgement(monkeypatch, fault):
+    from test_fl_windows import Registrar
+
+    from fl_studio_mcp.tools import plugins
+
+    writes, batches = [], []
+
+    def value(*args):
+        return writes[-1] if writes else .2
+
+    def display(*args):
+        if writes and fault in ("display", "both"):
+            raise RuntimeError("no text")
+        return f"{100 * value():g}%"
+
+    def setter(v, *args):
+        if fault == "failed":
+            raise ValueError("setter rejected")
+        writes.append({
+            "quantized": .75, "both": .75, "nearest_up": 52429/65536, "nearest_down": 18204/65536,
+            "adjacent": 52428/65536, "off_grid": .800006,
+        }.get(fault, v))
+
+    class Host:
+        def call(self, action, **params):
+            return {"ok": True} if action == "project.saveUndo" else bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            batches.append(actions)
+            if fault == "lost":
+                raise TimeoutError("bridge lost")
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Other" if writes and fault == "swap" else "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "Vol" if writes and fault == "relabel" else "Fil Cutoff")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", value)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", setter)
+    reg = Registrar()
+    plugins.register(reg)
+    target = .277778 if fault == "nearest_down" else .8
+    result = reg.tools["plugin_shape_sound"](channel=0, controls={"cutoff": target})
+    row, = result["applied"]
+    if fault == "failed":
+        assert not result["all_verified"] and not writes and not batches
+        assert "setter rejected" in row["error"]
+        return
+    expected = fault in ("exact", "display", "nearest_up", "nearest_down")
+    assert result["ok"] is result["all_verified"] is expected
+    if fault == "exact":
+        assert row["after"] == .8 and writes == [.8]
+        return
+    assert len(batches) == 1 and len(writes) == 1 and row["acknowledged"]
+    assert row["verified"] is result["changes"][0]["verified"] is expected
+    assert row["after"] == (None if fault in ("lost", "swap", "relabel") else round(writes[0], 6))
+    if not expected:
+        assert "acknowledged" in result["errors"][0]["error"]
+    if fault in ("display", "both"):
+        assert any("no text" in msg for msg in result["warnings"])
+
+
+@pytest.mark.parametrize("fault", [
+    "swap", "relabel", "count", "mixed", "mixed_relabel", "mid_probe", "upper", "recovery", "valid",
+])
+def test_semantic_probe_identity_and_recovery(monkeypatch, fault):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins
+
+    labels = ["Fil Cutoff", "Fil Reso"]
+    values = [.3, .2]
+    writes, sent = [], []
+    name = "Serum"
+    first = True
+
+    def display(i, *_):
+        nonlocal first, name
+        if i == 1 and first:
+            first = False
+            raise RuntimeError("initial display unavailable")
+        if writes and fault == "mid_probe":
+            name = "Other"
+        if values[i] == 1 and fault in ("upper", "recovery"):
+            raise RuntimeError("lost upper reading")
+        return f"{100 * values[i]:g} %"
+
+    def setter(v, i, *_):
+        writes.append((name, i, v))
+        if v == .2 and fault == "recovery":
+            raise RuntimeError("reset refused")
+        values[i] = v
+
+    class Host:
+        def call(self, action, **params):
+            nonlocal name
+            if action == "project.saveUndo":
+                if fault in ("swap", "mixed"):
+                    name = "Other"
+                if fault == "relabel":
+                    labels[1] = "Master Volume"
+                if fault == "mixed_relabel":
+                    labels[0] = "Master Volume"
+                if fault == "count":
+                    labels.append("Other")
+                return {"ok": True}
+            if action.startswith("plugins.set"):
+                sent.append(action)
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: name)
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: len(labels))
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: labels[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: values[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", setter)
+    controls = {"cutoff": .7} if fault.startswith("mixed") else {}
+    controls["resonance"] = "50 %"
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            result = await mcp.call_tool("fl_plugins", {"action": "shape_sound", "args": {
+                "channel": 0, "controls": controls}})
+            assert not result.is_error, result.content
+            return result.structured_content
+
+    data = run(exercise)
+    if fault == "valid":
+        assert data["ok"] and data["all_verified"] and values == pytest.approx([.3, .5], abs=1e-6)
+        return
+    assert not data["ok"] and not data["all_verified"], (len(writes), values)
+    message = str(data["errors"])
+    if fault in ("upper", "recovery"):
+        assert "lost upper reading" in message and writes[-1] == ("Serum", 1, .2)
+        if fault == "upper":
+            assert values == [.3, .2]
+        else:
+            assert "reset refused" in message and "restore failed" in message.lower()
+    elif fault == "mid_probe":
+        assert writes == [("Serum", 1, 0.)] and "changed" in message
+    else:
+        assert "changed" in message and writes == [] and values == [.3, .2]
+        assert len(sent) == 1
+        if fault.startswith("mixed"):
+            assert "not attempted" in data["changes"][1]["error"].lower()
+
+
+@pytest.mark.parametrize("fault", ["low", "upper", "mid", "setter", "final", "none", "rollback", "bad_start"])
+def test_display_probe_restores_original_on_failure(monkeypatch, fault):
+    writes = []
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    state = _fake_param(monkeypatch, lambda v: f"{v * 100:g}%")
+    args = {"param": 1, "index": 0, "target": "45%"}
+
+    def setter(v, *_):
+        writes.append(v)
+        if fault == "rollback" and v == .2:
+            raise ValueError("reset refused")
+        state["v"] = v
+        if fault == "setter" and len(writes) == 2:
+            raise ValueError("setter interrupted")
+
+    monkeypatch.setattr(bridge.plugins, "setParamValue", setter)
+    if fault == "final":
+        bridge._execute("plugins.setParamValue", args)
+    final = len(writes)
+    writes.clear()
+    state["v"] = float("nan") if fault == "bad_start" else .2
+
+    def read(*_):
+        if fault == "none" and len(writes) == 3:
+            return None
+        if len(writes) == {"low": 1, "upper": 2, "mid": 3, "rollback": 2, "final": final}.get(fault, -1):
+            raise RuntimeError("display interrupted")
+        return f"{state['v'] * 100:g}%"
+
+    monkeypatch.setattr(bridge, "_param_value_string", read)
+    response = bridge._action_response(dict(action="plugins.setParamValue", params=args))
+    result = response.get("result", response)
+    assert result.get("ok") is False
+    if fault == "bad_start":
+        assert not writes
+    elif fault == "rollback":
+        assert "reset refused" in result["error"] and "display interrupted" in result["error"]
+        assert writes == [0., 1., .2]
+    else:
+        assert writes[-1] == state["v"] == .2
+        if fault != "none":
+            assert "interrupted" in result["error"]
+
+
+@pytest.mark.parametrize("fault", ["name", "count", "label", "during_reset", "last_read"])
+def test_direct_probe_cannot_write_a_replacement(monkeypatch, fault):
+    writes = []
+    replaced = False
+
+    def display(value):
+        nonlocal replaced
+        if writes and (fault != "last_read" or len(writes) == last):
+            replaced = True
+            if fault == "during_reset":
+                raise RuntimeError("interrupted display")
+        return f"{100 * value:g}%"
+
+    state = _fake_param(monkeypatch, display)
+    state["v"] = .2
+
+    def write(v, *_):
+        writes.append((replaced, v))
+        state["v"] = v
+
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Other" if replaced and fault != "count"
+                        and fault != "label" else "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "Volume" if replaced and fault == "label" else "Mix")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 3 if replaced and fault == "count" else 2)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+    args = {"param": 1, "index": 0, "target": "45%"}
+    last = -1
+    if fault == "last_read":
+        bridge._execute("plugins.setParamValue", args)
+        last = len(writes)
+        writes.clear()
+        state["v"] = .2
+    with pytest.raises(ValueError, match="changed"):
+        bridge._execute("plugins.setParamValue", args)
+    assert replaced and not any(late for late, _ in writes)
+
+
+def test_recovery_page_requires_bounded_absolute_indices(monkeypatch):
+    seen = []
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((3, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 131)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: f"Label {i}")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: seen.append(i) or .5)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *_: "50%", raising=False)
+    for bad in (False, [True], [128.], [127], [131], [128] * 129):
+        with pytest.raises(ValueError, match="within this page"):
+            bridge._execute("plugins.params", dict(offset=128, limit=3, value_indices=bad))
+    assert not seen
+    page = bridge._execute("plugins.params", dict(offset=128, limit=3, value_indices=[129]))
+    assert seen == [129]
+    assert page == {"total": 131, "params": [
+        {"idx": 128, "name": "Label 128"},
+        {"idx": 129, "name": "Label 129", "value": .5, "value_string": "50%"},
+        {"idx": 130, "name": "Label 130"},
+    ]}
+    bridge._execute("plugins.params", dict(offset=128, limit=3))
+    assert seen == [129, 128, 129, 130]
+
+
+def test_normalized_set_keeps_value_on_display_failure(monkeypatch):
+    writes = []
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((3, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda *args: writes.append(args))
+
+    def broken_display(pid, channel, slot, global_index):
+        raise RuntimeError("no text available")
+
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", broken_display)
+    result = bridge._action_response(dict(action="plugins.setParam", params={"param": 7, "value": .8}))
+    assert writes == [(.8, 7, 3, -1, 0, True)]
+    assert result["ok"] and result["result"]["value"] == .8
+    assert result["result"]["value_string"] is None
+    assert "no text available" in result["result"]["warning"]
+
+
+def _exercise_patch_receipt(tmp_path, monkeypatch, operation, failure):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp import bridge_client, console_server, sound_design, variations
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins as plugin_tools
+
+    written = []
+    name = "Synth"
+    reject_at = {"one_failed": 7, "second_batch": 54, "display_and_setter": 14}.get(failure)
+    count = 33 if failure.startswith("display") else 65
+    values = [.8] * count
+
+    def display(index, *args):
+        if (failure.startswith("display") and index == 7 and index in written
+                and (failure != "display_recovery" or values[index] == .8)):
+            raise RuntimeError("no display text")
+        return str(values[index])
+
+    def write(value, index, *args):
+        if index == reject_at:
+            raise RuntimeError("automation refused")
+        values[index] = value
+        written.append(index)
+
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: name)
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: count)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: f"Macro {i}")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda index, *_: values[index])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", display)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+
+    class Host:
+        def call(self, action, **params):
+            nonlocal name
+            if action == "project.saveUndo":
+                if failure == "swap":
+                    name = "Replacement"
+                return {"ok": True}
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [bridge._action_response(dict(action=a, params=p), include_traceback=False) for a, p in actions]
+
+    host = Host()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: host)
+    monkeypatch.setattr(bridge_client, "get_client", lambda: host)
+    sound_design.save_patch_snapshot(host, "Saved", index=0)
+    values[:] = [.2] * count
+    if failure == "display_recovery":
+        sound_design.save_patch_snapshot(host, "Original", index=0)
+    args = (dict(action="restore", name="Saved") if operation == "restore"
+            else dict(action="morph", snapshot_a="Saved", snapshot_b="Saved"))
+    args.update(index=0, dry_run=False)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            res = await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": args})
+            assert not res.is_error, res.content
+            return res.structured_content
+
+    if operation == "take":
+        receipt = variations.restore_snapshot(host, "Saved", index=0)
+    elif operation == "console":
+        console = console_server.ConsoleServer(port=0)
+        monkeypatch.setattr(console, "_record_console_action", lambda *a, **kw: None)
+        receipt = console.dispatch("plugin_patch_morph", args)
+    else:
+        receipt = run(exercise)
+    if failure == "display_recovery":
+        assert sorted(written) == list(range(count)) and values == [.8] * count
+        restored = variations.restore_snapshot(host, "Original", index=0)
+        assert restored["ok"] and values == [.2] * count
+        assert sorted(written[count:]) == list(range(count))
+        return
+    if failure.startswith("display"):
+        expected_indices = list(range(count)) if failure == "display" else [i for i in range(32) if i != reject_at]
+        assert sorted(written) == expected_indices, (receipt["applied_count"], values)
+        assert values == [.8 if i in expected_indices else .2 for i in range(count)]
+        assert receipt["applied_count"] == len(written)
+        assert len(receipt["warnings"]) == 1 and "no display text" in receipt["warnings"][0]
+        if failure == "display":
+            assert receipt["ok"]
+            return
+    expected = {"swap": (0, 32, 33), "one_failed": (31, 1, 33),
+                "second_batch": (63, 1, 1), "display_and_setter": (31, 1, 1)}[failure]
+    assert not receipt["ok"] and receipt["applied_count"] == len(written) == expected[0]
+    assert (receipt["failed_count"], receipt["unattempted_count"]) == expected[1:]
+    assert ("changed" if failure == "swap" else "automation refused") in receipt["error"]
+    if operation == "take":
+        assert receipt["failed"] == expected[1]
 
 
 # ---- project load, changed flag, browser, snap and step edit ------------------

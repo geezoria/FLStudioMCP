@@ -332,7 +332,14 @@ def _stage_locked(
 
     request_id = uuid4().hex
     clear_state()
-    _write_json(request_path, {"request_id": request_id, "actions": actions})
+    # A generated replacement is logically one operation. import_notes builds
+    # every note before clearing, then restores native clones on insert failure.
+    # Keep the caller's action count and leave other queues in their given order.
+    queued = actions
+    if (len(actions) == 2 and actions[0] == {"action": "clear"}
+            and isinstance(actions[1], dict) and actions[1].get("action") == "add_notes"):
+        queued = [{**actions[1], "action": "import_notes", "clear_first": True}]
+    _write_json(request_path, {"request_id": request_id, "actions": queued})
 
     mac_repeat_blocked = False
     if allow_hotkey_fallback and sys.platform == "darwin":

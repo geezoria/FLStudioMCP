@@ -12,6 +12,7 @@ import tempfile
 from uuid import uuid4
 
 from .bridge_client import get_client
+from .plugin_reads import inventories, require_normalized
 
 
 _RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL",
@@ -74,6 +75,19 @@ def _normalize_tracks(track_indices, count):
     return normalized, True
 
 
+def _validate_fx_controls(track):
+    # Older bridges or existing checkpoints may contain the -1 sentinel.
+    # None denotes an API unavailable on this version and skips that control.
+    for slot, fx in track["slots"].items():
+        mix = fx.get("mix")
+        if (fx.get("enabled") not in (True, False, None)
+                or mix is not None and (type(mix) not in (int, float) or not 0 <= mix <= 1)):
+            raise ValueError(f"Invalid FX control on track {track['index']} slot {slot}. "
+                             "Check the effect and capture a fresh checkpoint with the updated bridge.")
+        for index, param in fx.get("params", {}).items():
+            require_normalized(param.get("value"), index)
+
+
 def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     client = get_client()
     metadata = client.call("project.metadata")
@@ -82,27 +96,21 @@ def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     tracks = {}
     reads = [("mixer.checkpointTrack", {"track": i}) for i in selected]
     for state in _actions(client, reads):
+        _validate_fx_controls(state)
         tracks[str(state["index"])] = state
-        if include_plugin_params:
-            for slot, fx in state["slots"].items():
-                loc = {"index": state["index"], "slot": int(slot), "location": "mixer"}
-                params = {}
-                while True:
-                    result = client.call("plugins.params", **loc, offset=len(params), limit=128)
-                    if result.get("ok") is False:
-                        raise ValueError(result.get("error", "Could not read plugin"))
-                    offset = len(params)
-                    for p in result["params"]:
-                        if "value" not in p:
-                            raise ValueError(f"Could not capture parameter {p['idx']} of {fx['name']}")
-                        params[str(p["idx"])] = {"name": p["name"], "value": p["value"]}
-                    if len(params) == result["total"]:
-                        break
-                    if len(params) <= offset or len(params) > result["total"]:
-                        raise ValueError("Plugin parameter list changed during capture")
-                fx["params"] = params
     if set(tracks) != {str(i) for i in selected}:
         raise ValueError("Mixer layout changed during capture")
+    if include_plugin_params:
+        locations = []
+        effects = []
+        for state in tracks.values():
+            for slot, fx in state["slots"].items():
+                locations.append({"index": state["index"], "slot": int(slot), "location": "mixer"})
+                effects.append(fx)
+        for fx, (name, _, rows, _) in zip(effects, inventories(client, locations), strict=True):
+            if name != fx["name"]:
+                raise ValueError("Plugin changed during capture")
+            fx["params"] = {str(p["idx"]): {"name": p["name"], "value": p["value"]} for p in rows}
     checkpoint = {"schema": 1, "project": metadata.get("title"), "tracks": tracks,
                   "include_plugin_params": include_plugin_params, "mixer_track_count": count}
     if is_scoped:
@@ -114,12 +122,25 @@ def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     return checkpoint
 
 
-def save(name, include_plugin_params=True, notes="", *, channel_indices=(), track_indices=None):
+def _contains_control(data, control):
+    track, slot, param = (control[k] for k in ("index", "slot", "param"))
+    fx = data["tracks"].get(str(track), {}).get("slots", {}).get(str(slot), {})
+    params = fx.get("params", {})
+    layout = control.get("layout")
+    return (data["include_plugin_params"] and fx.get("name") == control["expected_name"]
+            and len(params) == control["expected_count"]
+            and params.get(str(param), {}).get("name") == control["expected_label"]
+            and (layout is None or all(params.get(str(i), {}).get("name") == label for i, label in layout)))
+
+
+def save(name, include_plugin_params=True, notes="", *, channel_indices=(), track_indices=None, expected_control=None):
     path = _path(name)
     if path.exists():
         raise FileExistsError(f"Checkpoint {name!r} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
     data = capture(include_plugin_params, channel_indices, track_indices=track_indices)
+    if expected_control is not None and not _contains_control(data, expected_control):
+        raise ValueError("Plugin layout changed during checkpoint capture")
     total_tracks = data.get("mixer_track_count", len(data["tracks"]))
     for route in data.get("channel_routes", {}).values():
         track = route and route["target_fx_track"]
@@ -199,12 +220,12 @@ _CONTROLS = {"name": ("setName", "name"), "color": ("setColor", "color"),
              "slots_enabled": ("setSlotsEnabled", "enabled")}
 
 
-def _changes(before, after, *, restoring=False):
+def _changes(before, after, *, restoring=False, exact_param=None):
     """Yield live field differences and an optional action to reach 'after'."""
     changes = []
 
-    def add(track_index, field, old, new, action=None, **params):
-        if old == new or (isinstance(old, float) and isinstance(new, float)
+    def add(track_index, field, old, new, action=None, *, exact=False, **params):
+        if old == new or (not exact and isinstance(old, float) and isinstance(new, float)
                           and math.isclose(old, new, abs_tol=1e-6, rel_tol=1e-6)):
             return
         row = {"track": int(track_index), "field": field, "before": old, "after": new}
@@ -244,13 +265,23 @@ def _changes(before, after, *, restoring=False):
                 # plugin still requires FL's UI and remains in the verified diff.
                 if restoring and old and not new and old["enabled"]:
                     add(track, path+".enabled", True, False, "mixer.setSlot",
-                        track=track, slot=int(slot), enabled=False)
+                        track=track, slot=int(slot), enabled=False, expected_name=old["name"])
                 continue
+            have_params = before["include_plugin_params"] and after["include_plugin_params"]
+            changed_layout = False
+            if restoring and have_params:
+                # Even an unchanged label can refer to a different control
+                # after a plugin reload. Leave that slot untouched.
+                a_params, b_params = old["params"], new["params"]
+                changed_layout = a_params.keys() != b_params.keys() or any(
+                    item["name"] != b_params[i]["name"] for i, item in a_params.items()
+                )
             for field in ("enabled", "mix"):
                 value = new[field]
-                add(track, path+"."+field, old[field], value, "mixer.setSlot" if value is not None else None,
-                    track=track, slot=int(slot), **{field: value})
-            if not (before["include_plugin_params"] and after["include_plugin_params"]):
+                action = "mixer.setSlot" if value is not None and not changed_layout else None
+                add(track, path+"."+field, old[field], value, action,
+                    track=track, slot=int(slot), expected_name=old["name"], **{field: value})
+            if not have_params:
                 continue
             for idx in old["params"].keys() | new["params"].keys():
                 left, right = old["params"].get(idx), new["params"].get(idx)
@@ -258,8 +289,11 @@ def _changes(before, after, *, restoring=False):
                 if not left or not right or left["name"] != right["name"]:
                     add(track, field, left, right)
                     continue
-                add(track, field+"."+right["name"], left["value"], right["value"], "plugins.setParam",
-                    index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"])
+                add(track, field+"."+right["name"], left["value"], right["value"],
+                    None if changed_layout else "plugins.setParam",
+                    exact=exact_param == (track, int(slot), int(idx)),
+                    index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"],
+                    expected_name=old["name"], expected_count=len(old["params"]), expected_label=left["name"])
     before_channels, after_channels = before.get("channel_routes"), after.get("channel_routes")
     if before_channels is not None and after_channels is not None:
         for key in sorted(after_channels, key=int):
@@ -294,23 +328,98 @@ def diff(name, other=None):
     return {"from": name, "to": other or "live", "changes": [r for r, _ in _changes(before, after)]}
 
 
-def restore(name, dry_run=False):
+def _recovery_state(scoped, fields, control):
+    """Read only dispatched controls. An older bridge may still return a full track."""
+    client = get_client()
+    metadata = client.call("project.metadata")
+    selected, _ = _normalize_tracks(scoped, metadata["mixer_tracks"] - 1)
+    reads = []
+    for track in selected:
+        keys = sorted(key for index, key in fields if index == track)
+        if not keys:
+            continue
+        params = dict(track=track, recovery_fields=keys)
+        if "ceiling" in keys and control and track == control["index"]:
+            params["recovery_slot"] = control["slot"]
+        reads.append(("mixer.checkpointTrack", params))
+    tracks = {}
+    for (_, params), state in zip(reads, _actions(client, reads), strict=True):
+        if state["index"] != params["track"]:
+            raise ValueError("Mixer layout changed during recovery")
+        tracks[str(state["index"])] = state
+    return {"project": metadata.get("title"), "tracks": tracks, "include_plugin_params": False}
+
+
+def _control_reset(client, live, saved, control):
+    """Read the entire label map, but only the value we can actually reset."""
+    track, slot, param = (control[k] for k in ("index", "slot", "param"))
+    loc = dict(index=track, slot=slot, location="mixer")
+    fx = saved["tracks"][str(track)]["slots"][str(slot)]
+    state = live["tracks"][str(track)]
+    if state.get("recovery_error"):
+        raise ValueError(state["recovery_error"])
+    current = state["slots"].get(str(slot))
+    if not current or current["name"] != fx["name"]:
+        raise ValueError("Master limiter slot changed before recovery")
+    order = tuple(i for i, _ in control["layout"])
+    sparse = any(i != pos for pos, i in enumerate(order))
+    name, count, rows, _ = next(inventories(client, [loc], resetting={param}, order=order, direct=sparse))
+    if (name != fx["name"] or count != len(fx["params"])
+            or tuple((p["idx"], p["name"]) for p in rows) != control["layout"]):
+        raise ValueError("Master limiter layout changed before recovery")
+    old = next(p["value"] for p in rows if p["idx"] == param)
+    new = fx["params"][str(param)]["value"]
+    if old == new:
+        return []
+    label = control["expected_label"]
+    row = dict(track=track, field=f"slots.{slot}.params.{param}.{label}", before=old, after=new)
+    params = dict(**loc, param=param, value=new, expected_name=name, expected_count=count, expected_label=label)
+    return [(row, ("plugins.setParam", params))]
+
+
+def restore(name, dry_run=False, *, exact_control=None, only_fields=None):
+    """Limit automatic writes to dispatched controls. Always verify the full checkpoint."""
     saved = _load(name)
+    for track in saved["tracks"].values():
+        _validate_fx_controls(track)
+    exact_param = None
+    if exact_control is not None:
+        if not _contains_control(saved, exact_control):
+            return {"ok": False, "error": "Checkpoint does not contain the expected plugin control"}
+        exact_param = tuple(exact_control[k] for k in ("index", "slot", "param"))
     channel_indices = saved.get("channel_routes", ())
     scoped = saved.get("scoped_tracks")
 
     def read_live():
         return capture(saved["include_plugin_params"], channel_indices, track_indices=scoped)
 
-    live = read_live()
+    def compare(current):
+        return _changes(current, saved, restoring=True, exact_param=exact_param)
+
+    live = read_live() if only_fields is None else _recovery_state(scoped, only_fields, exact_control)
     if saved["project"] and live["project"] and saved["project"] != live["project"]:
         return {"ok": False, "error": "The current project title differs from the checkpoint"}
-    plan = _changes(live, saved, restoring=True)
+    plan = compare(live)
+    control_error = None
+    if only_fields is not None:
+        # A full-mix EQ action sets all three knobs of one band. Never admit
+        # slot switches, routes or other producers' changes to this plan.
+        plan = [(row, action) for row, action in plan if action and
+                (row.get("track"), row["field"].rsplit(".", 1)[0]) in only_fields]
+        if exact_control is not None and (exact_control["index"], "ceiling") in only_fields:
+            try:
+                plan.extend(_control_reset(get_client(), live, saved, exact_control))
+            except Exception as exc:
+                # Still undo earlier mixer edits when a plugin becomes unreadable.
+                control_error = str(exc)
     response = {"name": name, "dry_run": dry_run, "changes": [r for r, _ in plan]}
+    if control_error is not None:
+        response["error"] = control_error
     if dry_run:
         mismatches = [row for row, _ in plan if row.get("error")]
-        return {**response, "ok": not mismatches, **({"remaining": mismatches} if mismatches else {})}
-    if not plan:
+        return {**response, "ok": not mismatches and control_error is None,
+                **({"remaining": mismatches} if mismatches else {})}
+    if not plan and only_fields is None:
         return {**response, "ok": True}
     client = get_client()
     # Solo changes can alter mutes on other tracks. Re-read those after soloing.
@@ -318,7 +427,7 @@ def restore(name, dry_run=False):
     try:
         if solos:
             list(_actions(client, solos))
-            plan = _changes(read_live(), saved, restoring=True)
+            plan = compare(read_live())
         actions = [action for _, action in plan if action and action[0] != "mixer.solo"]
         # Remove obsolete sends before enabling new routes to avoid transient feedback.
         actions.sort(key=lambda a: 0 if a[0] == "mixer.route" and not a[1]["enabled"] else 1)
@@ -326,7 +435,7 @@ def restore(name, dry_run=False):
     except Exception as exc:
         response["error"] = str(exc)
     try:
-        remaining = [r for r, _ in _changes(read_live(), saved, restoring=True)]
+        remaining = [r for r, _ in compare(read_live())]
     except Exception as exc:
         return {**response, "ok": False, "verification_error": str(exc)}
     return {**response, "ok": not remaining and "error" not in response, "remaining": remaining}

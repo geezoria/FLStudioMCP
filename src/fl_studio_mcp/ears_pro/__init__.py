@@ -188,30 +188,6 @@ def converge_eq2_master(
     def _cp_name(tag: str) -> str:
         return f"eq2-conv-{tag}-{uuid4().hex[:8]}"
 
-    def _read_limiter_gain_live(state: dict[str, Any] | None) -> float | None:
-        if isinstance(state, dict) and state.get("current_limiter_gain_db") is not None:
-            raw = state["current_limiter_gain_db"]
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
-                return float(raw)
-        readback = state.get("readback") if isinstance(state, dict) else None
-        limiter_slot = readback.get("limiter_slot") if isinstance(readback, dict) else None
-        if limiter_slot is None:
-            return None
-        try:
-            bridge_call = _attr("_bridge_call", _bridge_call)
-            loc = {"index": master_track, "slot": limiter_slot, "location": "mixer"}
-            found = bridge_call(bridge, "plugins.findParam", **loc, name_contains="Gain")
-            for match in (found or {}).get("matches") or ():
-                mname = str(match.get("name", "")).casefold()
-                if mname in ("gain", "limiter gain"):
-                    got = bridge_call(bridge, "plugins.getParam", **loc, param=match["idx"])
-                    parsed = _parse_plugin_display((got or {}).get("value_string"), "db")
-                    if parsed is not None:
-                        return parsed
-        except Exception:  # noqa: BLE001 - best-effort live gain readback
-            return None
-        return None
-
     def _measure_step() -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
         cap = capture_fn()
         temp_wav: Path | None = None
@@ -239,7 +215,7 @@ def converge_eq2_master(
                 "tolerance_db": tolerance_db,
                 "report_fn": report_fn,
             }
-            cur_lim_gain = _read_limiter_gain_live(state)
+            cur_lim_gain = _profiles._live_limiter_gain(bridge, master_track, state)
             if cur_lim_gain is not None:
                 plan_kwargs["current_limiter_gain_db"] = cur_lim_gain
             if target_lufs is not None:
@@ -380,6 +356,7 @@ def converge_eq2_master(
     best_score = baseline_score
     best_iteration = 0
     cur_plan = baseline_plan
+    cur_state = baseline_state
     iterations: list[dict[str, Any]] = []
     rolled_back = False
     rollback_reason: str | None = None
@@ -406,6 +383,7 @@ def converge_eq2_master(
                 auto_load_plugins=auto_load_plugins and step == 1,
                 load_effect=load_effect,
                 save_undo=(step == 1),
+                expected_slots=cur_state.get("readback"),
             )
             if not apply_res.get("ok"):
                 rolled_back, loop_rollback_error = _rollback(best_cp)
@@ -467,6 +445,7 @@ def converge_eq2_master(
                 entry["checkpoint"] = step_cp
                 iterations.append(entry)
                 cur_plan = next_plan
+                cur_state = next_state
                 if _is_measured_converged(next_plan, after_rms, next_has_limiter):
                     converged = True
                     break
@@ -487,7 +466,10 @@ def converge_eq2_master(
                 iterations.append(entry)
                 break
     except Exception as exc:  # noqa: BLE001
-        rollback_ok, rollback_error = _rollback(best_cp)
+        # A changed slot was rejected before this step wrote anything.
+        # Restoring the previous checkpoint could undo the producer's edit.
+        refused = isinstance(exc, _profiles._SlotCheckFailed)
+        rollback_ok, rollback_error = (False, None) if refused else _rollback(best_cp)
         err_out: dict[str, Any] = {
             "ok": False,
             "master_track": master_track,
@@ -497,7 +479,7 @@ def converge_eq2_master(
             "best_checkpoint": best_cp,
             "best_iteration": best_iteration,
             "rolled_back": rollback_ok,
-            "rollback_reason": "exception",
+            "rollback_reason": "slot_check_failed" if refused else "exception",
             "error": str(exc),
             "iterations": iterations,
             "last_provenance": last_provenance,

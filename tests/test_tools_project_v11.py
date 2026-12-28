@@ -417,6 +417,120 @@ def test_tx_commit_asks_and_honours_a_decline(tools, tmp_path, monkeypatch, offl
     assert flp_parser.inspect_flp(sketch)["tempo"] == pytest.approx(140.0)
 
 
+@pytest.mark.parametrize("when", ["confirm", "changed_flag"])
+def test_peer_cannot_append_unapproved_edits(tools, tmp_path, monkeypatch, offline_fl, when):
+    from fl_studio_mcp.flp_transaction import FlpTransactionManager
+
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "1")
+    state = tmp_path / "state"
+    first = FlpTransactionManager(state_dir=state, persist_pending=True)
+    monkeypatch.setattr(project, "_TX_MANAGER", first)
+    path = _make_sketch(tmp_path / "Shared.flp")
+    original = path.read_bytes()
+    tx = first.begin(path)["tx_id"]
+    first.queue(tx, "set_tempo", tempo=137)
+    peer = FlpTransactionManager(state_dir=state, persist_pending=True)
+
+    def append():
+        peer.queue(tx, "set_metadata", title="Unexpected")
+
+    def confirm(ctx, *, message, summary):
+        assert summary["ops"] == {"set_tempo": 1}
+        if when == "confirm":
+            append()
+        return {"approved": True}
+
+    def changed():
+        if when == "changed_flag" and peer.summary(tx)["op_count"] == 1:
+            append()
+        return False
+
+    monkeypatch.setattr(project, "_confirm", confirm)
+    monkeypatch.setattr(project, "_changed_flag_check", lambda: changed)
+    res = tools["project_tx_commit"](tx_id=tx, ctx=object())
+    assert not res["ok"] and res["reason"] == "transaction_modified" and res["tx_open"]
+    assert path.read_bytes() == original and first.summary(tx)["op_count"] == 2
+    assert first.preview(tx)["ok"]
+
+
+@pytest.mark.parametrize("rehydrate", [False, True])
+@pytest.mark.parametrize("refusal", ["project", "sample", "patch", "direct", "declined", "after_prompt", "allowed"])
+def test_tx_confirmation_preserves_pending_history(tools, tmp_path, monkeypatch, offline_fl, rehydrate, refusal):
+    """A rejected request cannot finish a previous interrupted manifest update."""
+    import json
+    from fl_studio_mcp import flp_transaction, path_guard
+
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "1")
+    state = tmp_path / "state"
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    mgr = flp_transaction.FlpTransactionManager(state_dir=state, persist_pending=True)
+    path = _make_sketch((tmp_path if refusal in ("project", "direct") else allowed) / "Shared.flp")
+    for tempo in (128, 132):
+        tx = mgr.begin(path)["tx_id"]
+        mgr.queue(tx, "set_tempo", tempo=tempo)
+        with monkeypatch.context() as mp:
+            save = mgr._save_manifest
+
+            def interrupted(root, manifest):
+                if manifest["head"] == "v0003":
+                    raise PermissionError("interrupted final manifest write")
+                save(root, manifest)
+
+            mp.setattr(mgr, "_save_manifest", interrupted)
+            assert mgr.commit(tx, check_changed_fn=lambda: False)["ok"]
+
+    manifest = flp_transaction.store_dir(path) / "manifest.json"
+    before = manifest.read_bytes()
+    saved = json.loads(before)
+    assert saved["head"] == "v0002" and saved["versions"][-1]["pending"]
+    original = path.read_bytes()
+    tx = mgr.begin(path)["tx_id"]
+    if refusal == "sample":
+        sample = tmp_path / "outside.wav"
+        sample.write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+        mgr.queue(tx, "add_channels", channels=[{"name": "Kick", "kind": "sampler", "sample_path": str(sample)}])
+    elif refusal == "patch":
+        patch = tmp_path / "outside.fst"
+        patch.write_bytes(b"fst")
+        mgr.queue(tx, "graft_channel", patch_path=str(patch))
+    else:
+        mgr.queue(tx, "set_tempo", tempo=140)
+    if rehydrate:
+        mgr = flp_transaction.FlpTransactionManager(state_dir=state, persist_pending=True)
+    assert tx in {t["tx_id"] for t in mgr.pending()}
+    monkeypatch.setattr(project, "_TX_MANAGER", mgr)
+    seen = []
+
+    def confirm(ctx, *, message, summary):
+        seen.append(summary["current_head"])
+        if refusal == "after_prompt":
+            mp.setenv(path_guard.ALLOWED_DIRS_ENV, str(state))
+        return {"approved": refusal != "declined"}
+
+    monkeypatch.setattr(project, "_confirm", confirm)
+    with monkeypatch.context() as mp:
+        mp.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+        if refusal in ("declined", "allowed"):
+            result = tools["project_tx_commit"](tx_id=tx, ctx=object())
+            if refusal == "allowed":
+                assert result["ok"] and result["parent_version_id"] == "v0003"
+                assert flp_parser.inspect_flp(path)["tempo"] == pytest.approx(140.)
+                assert seen == ["v0003"]
+                return
+            assert result["error"] == "not_confirmed"
+        else:
+            with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+                tools["project_tx_commit"](tx_id=tx, ctx=None if refusal == "direct" else object())
+    assert seen == (["v0003"] if refusal in ("declined", "after_prompt") else [])
+    assert path.read_bytes() == original
+    assert manifest.read_bytes() == before
+    assert tx in {t["tx_id"] for t in mgr.pending()}
+    recovered = mgr.list_versions(path)
+    assert recovered["head"] == "v0003"
+    assert [r["type"] for r in recovered["recovered_pending"]] == ["commit_recovered"]
+
+
 def test_tx_commit_without_ctx_never_elicits(tools, tmp_path, monkeypatch, offline_fl):
     sketch = _make_sketch(tmp_path / "sketch.flp")
     tx_id = tools["project_tx_begin"](project_path=str(sketch))["tx_id"]

@@ -417,7 +417,108 @@ See [`FL_API_2026.md`](FL_API_2026.md) for the API changes between FL 2025 and
 `mix_session.py` stores named mixer checkpoints in the user's cache,
 configurable with `FLMCP_CHECKPOINT_DIR`. Capture batches track reads and pages
 plugin parameters; organizer checkpoints also capture affected channel names and
-insert assignments. Restore verifies the resulting mixer and channel state.
+insert assignments. A checkpoint requires a reliable FX slot inventory.
+Unlike the display listing, a failed read of slot occupancy, identity, or an
+available slot control aborts the checkpoint. An empty slot has a specific
+meaning on restore, which may bypass an effect added since the checkpoint.
+Restore verifies the resulting mixer and channel state.
+The existing `plugins.setParam` and `mixer.setSlot` actions accept optional
+expected plugin names. Parameter writes can also check the control count and
+label inside the FL callback. The protocol 2 envelope is unchanged. Refresh
+the installed bridge to enable these checks and strict checkpoint reads.
+Master fits request the same strict rack scan with `mixer.fxSlots`.
+When a single-step fit reads live settings, the two selected slots must
+match on the existing second scan before any checkpoint or auto-load.
+Older bridges ignore the strict option. Repeated identical omissions
+can defeat the two-scan check on those versions.
+
+Patch restores check the full layout once for new snapshots. For writes
+beyond the first 32 controls the server reads the next target addresses again
+before dispatch. On a mismatch, check the original instance and its undo
+history before retrying. Previous batches can already have taken effect.
+Two instances exposing the same name and layout cannot be distinguished
+by these checks. Older snapshots have only the name to check.
+
+Native FL uses consecutive parameter indices. Some adapters paginate by
+position but address setters by a different ID. If the batch inventory is
+empty or contains nonordinal IDs, the server verifies direct pages against
+the reported plugin and any batch layout. These snapshots record the IDs
+in the layout digest and preserve unmapped controls. Later write batches
+recheck the positions of the affected IDs. Mixer checkpoints use the
+same checks. Recovery passes the IDs to read in `value_indices` for each
+page, using the full backup order to locate them. An adapter translating
+IDs must translate this list as well as setters. Final verification reads
+all values. Semantic edits use the position from the original scan and
+verify the returned ID. Single-call clients can inspect and save via
+direct pages. No failed batch is replayed as individual writes.
+The inventory accepts integer IDs under `idx` or `index`. Without a
+page `total` the server asks `plugins.paramCount` and also checks a
+legacy page `count` if present. If the count method is explicitly
+unsupported, a valid inline count and complete page suffice. This includes
+the dispatcher's unknown-action response for `plugins.paramCount`, whether
+received directly or wrapped by the protocol 2 client. Timeouts,
+other errors, contradictions and short pages fail. Normalized edits
+use the verified row's `value_string` or `display`. The checkpoint keeps
+the exact FX slot name, including whitespace, on both read paths.
+Master limiter discovery still searches 512 controls for the ceiling.
+Full layout checks also compare the remaining IDs and labels with the
+checkpoint, using page offsets only to locate rows.
+
+Full mix convergence records each attempted write and saves a position in
+that list with each checkpoint. Automatic rollback considers only the
+faders, pans, stereo controls, complete EQ bands and limiter ceiling
+dispatched since the selected checkpoint. A cancelled readback leaves the
+write in the list. A verified rollback discards that suffix. The server
+can restore earlier faders even if the ceiling's value or layout becomes
+unreadable. It verifies all saved controls and reports residual differences
+without writing to unrelated controls. Explicit checkpoint restores retain
+their full scope. A manual edit to the very same dispatched control is
+indistinguishable from an unconfirmed write.
+
+Automatic recovery passes the dispatched `recovery_fields` and optional
+limiter `recovery_slot` on the existing `mixer.checkpointTrack` read.
+Unrelated FX getters cannot block the reset. A missing limiter identity
+blocks the ceiling reset while allowing independent fader recovery.
+Initial capture and final verification still read the complete checkpoint.
+An older bridge ignores the options and can fail recovery on a broken FX
+read. Updating both sides enables the narrower read and refusal reporting.
+
+Automatic design and variation recovery tracks the controls in each published
+batch. Accepting a better audition starts a new record for recovery to that
+sound. The outer tool retains a separate record for exceptional recovery to
+the initial patch. The server raises `CommandNotRun`, a local `RPCError` subtype, if it
+could not publish the file or confirmed that FL acknowledged a replacement
+no-op. A missing reply alone leaves execution uncertain. Recovery includes
+those uncertain controls and excludes commands known never to have run.
+For automated recovery the server also requests `report_rejection` on
+`plugins.setParam` and the full mix's `plugins.setParamValue`, `mixer.setEQBand`,
+`mixer.setVolumeDb`, `mixer.setPan` and `mixer.setStereoSep`.
+The EQ preflight ends before the first setter, including a frequency
+probe on older versions of FL. Ordinary EQ requests keep their error handling.
+The bridge returns an application error with `not_run`
+only if the read-only guard refused the edit before entering the setter.
+Refusals never erase earlier writes to the same address. An exception in
+the setter leaves execution uncertain, even if the message looks identical.
+It checks every label and requires valid readings for all reset targets.
+Unrelated values can be temporarily unreadable, including between targets
+on the same page. During recovery only, `plugins.params` accepts
+`value_indices` (up to 128 absolute addresses in the requested page).
+It returns only the index and label for the other controls. A separate
+unfiltered read verifies the entire saved state afterward. Both options
+are action parameters within protocol 2. Refresh the installed bridge for
+both safeguards. Older bridges ignore them and can still fail recovery.
+
+Both master fit readers use the same physical controls. A targeted lookup
+can skip a row if its getter fails. Verify the required labels before
+planning, including all seven frequency and level pairs, even on fallback.
+Legacy adapters can leave both displays unset for a flat band. The 0 dB
+default requires the stock normalized centre of 0.5. The same restriction
+applies to an absent display for the Limiter gain and ceiling.
+The one-step fit and every iteration recheck both measured slot choices
+before applying edits. An iterative fit that cannot confirm the slots
+stops before writing and reports the last good checkpoint. Restoring it
+automatically at that point could overwrite a manual adjustment.
+
 Higher-level mixing engines (`mix_doctor.py`, `mix_balance.py`,
 `mix_converge.py`, `vocal_engine.py`, `ears_pro.py`) build checkpointed
 preview-then-apply workflows for diagnosis, role-based balancing, live stem

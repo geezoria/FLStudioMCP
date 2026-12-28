@@ -79,7 +79,8 @@ class FlpTransactionManager:
         self._persist_pending = bool(persist_pending)
         self._load_failed = False
         if self._persist_pending and _pkg().state_store.is_persistence_enabled():
-            self._load_pending()
+            with self._lock:
+                self._sync_pending_from_disk_locked(initial=True)
 
     def _safe_rehydrate_row(self, row: Any, *, now: float) -> tuple[str, _Transaction | None]:
         if not isinstance(row, dict):
@@ -226,10 +227,6 @@ class FlpTransactionManager:
             revision=revision, clock_schema_version=clock_ver, needs_repreview=needs_repreview,
             asset_missing=bool(missing_assets), missing_assets=missing_assets,
         )
-
-    def _load_pending(self) -> None:
-        with self._lock:
-            self._sync_pending_from_disk_locked(initial=True)
 
     def _store_lock(self, root: Path) -> Iterator[None]:
         return _persistence._store_lock(root, self._lock_timeout)
@@ -386,24 +383,24 @@ class FlpTransactionManager:
                     self._txs[tx_id] = tx = tx_m
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
 
-    def summary(self, tx_id: str) -> dict[str, Any]:
+    def summary(self, tx_id: str, *, validate_for_commit: Callable[[], None] | None = None) -> dict[str, Any]:
         with self._lock:
             self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
-            counts, op_names = _pkg()._summarize_ops(tx.ops)
+            if validate_for_commit is not None:
+                validate_for_commit()
+            out = _pkg()._tx_summary(tx)
             path = tx.path
-            out: dict[str, Any] = {
-                "ok": True, "tx_id": tx.tx_id, "path": str(path), "project_path": str(path),
-                "label": tx.label, "created": tx.created, "beats_per_bar": tx.beats_per_bar,
-                "base_sha256": tx.base_sha256, "op_count": len(op_names),
-                "ops": counts, "op_sequence": op_names, "clock_schema_version": tx.clock_schema_version,
-            }
-            if tx.asset_missing:
-                out["asset_missing"], out["missing_assets"] = True, list(tx.missing_assets)
-            if tx.needs_repreview:
-                out["needs_repreview"] = True
         with contextlib.suppress(Exception):
-            out["current_head"] = self.list_versions(path).get("head")
+            if validate_for_commit is None:
+                out["current_head"] = self.list_versions(path).get("head")
+            else:
+                # Show the same projected head, but leave interrupted writes
+                # pending on disk until the user actually approves the commit.
+                root = _pkg().store_dir(path)
+                manifest = self._load_manifest(root, path)
+                _persistence._reconcile_pending(root, manifest, path, preview=True)
+                out["current_head"] = manifest.get("head")
         return out
 
     def abort(self, tx_id: str) -> dict[str, Any]:
@@ -461,12 +458,14 @@ class FlpTransactionManager:
     def commit(
         self, tx_id: str, *, check_changed_fn: Callable[[], Any] | None = None,
         reopen_fn: Callable[[str], Any] | None = None, allow_inplace_update: bool = True,
-        verbose_diff: bool = False,
+        verbose_diff: bool = False, expected_op_ids: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         pkg = _pkg()
         with self._lock:
             self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
+            if expected_op_ids is not None and pkg._tx_op_ids(tx.ops) != expected_op_ids:
+                return pkg._tx_modified_response(tx_id, tx.path, "transaction_modified")
             if tx.needs_repreview:
                 return {"ok": False, "error": "repreview_required", "tx_id": tx_id, "tx_open": True, "path": str(tx.path),
                         "clock_schema_version": tx.clock_schema_version,
@@ -490,6 +489,8 @@ class FlpTransactionManager:
             self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
             compiled_op_ids = pkg._tx_op_ids(tx.ops)
+            if expected_op_ids is not None and compiled_op_ids != expected_op_ids:
+                return pkg._tx_modified_response(tx_id, tx.path, "transaction_modified")
             with tempfile.TemporaryDirectory(prefix="flmcp-tx-commit-") as td:
                 new_bytes, built, _base, _staged = self._compile(tx, Path(td))
             if pkg.flp_parser._inspect(new_bytes).get("ok") is not True:

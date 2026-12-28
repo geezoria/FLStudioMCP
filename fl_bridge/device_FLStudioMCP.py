@@ -1521,14 +1521,35 @@ def h_mixer_all_tracks(p):
                                                for name, value in _NAMED_COLORS.items()}} if layout else {})}
 
 
+def _set_mixer_level(p, field, method):
+    try:
+        tr = _mixer_track(p["track"])
+        setter = getattr(mixer, method)
+        value = float(p[field])
+        if field == "db":
+            want = value
+            if math.isnan(want):
+                raise ValueError("db must be a number")
+            top = _fader_db(1.0)
+            value = 0.0 if want == float("-inf") else min(1.0, _fader_position(min(want, top)))
+    except Exception as exc:
+        if p.get("report_rejection") is not True:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
+    # Neither a setter exception nor a failed readback proves the control stayed put.
+    setter(tr, value)
+    if field == "db":
+        return {"track": tr, "volume": value, "expected_db": round(_fader_db(value), 2) if value > 0 else None,
+                "clamped": want > top + 0.005}
+    return _mx_info(_mixer_track(tr))
+
+
 def h_mixer_set_volume(p):
-    mixer.setTrackVolume(_mixer_track(p["track"]), float(p["volume"]))
-    return _mx_info(_mixer_track(p["track"]))
+    return _set_mixer_level(p, "volume", "setTrackVolume")
 
 
 def h_mixer_set_pan(p):
-    mixer.setTrackPan(_mixer_track(p["track"]), float(p["pan"]))
-    return _mx_info(_mixer_track(p["track"]))
+    return _set_mixer_level(p, "pan", "setTrackPan")
 
 
 def h_mixer_mute(p):
@@ -1575,8 +1596,7 @@ def h_mixer_color_value(p):
 
 
 def h_mixer_set_stereo_sep(p):
-    mixer.setTrackStereoSep(_mixer_track(p["track"]), float(p["separation"]))
-    return _mx_info(_mixer_track(p["track"]))
+    return _set_mixer_level(p, "separation", "setTrackStereoSep")
 
 
 def h_mixer_set_send_level(p):
@@ -1602,7 +1622,7 @@ def h_mixer_route(p):
 MIXER_SLOT_COUNT = 10
 
 
-def _slot_count(tr):
+def _slot_count(tr, strict=False):
     """Current FX slot capacity of mixer track `tr` (10 when mixer.getSlotCount is absent).
 
     FL Studio 2026.2 adds dynamic per-track FX racks (up to 25 slots) and
@@ -1610,9 +1630,11 @@ def _slot_count(tr):
     """
     getter = getattr(mixer, "getSlotCount", None)
     if callable(getter):
-        count = _safe(getter, tr)
+        count = getter(tr) if strict else _safe(getter, tr)
         if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
             return count
+        if strict:
+            raise ValueError("Invalid FX slot count on track %d" % tr)
     return MIXER_SLOT_COUNT
 
 
@@ -1629,23 +1651,34 @@ def _slot_event(tr, slot, name):
     return mixer.getTrackPluginId(tr, slot) + offset
 
 
-def _slot_enabled(tr, slot):
+def _slot_enabled(tr, slot, strict=False):
     # The slot's "mute" control is really its on/off switch: 1 = on.
     ev = _slot_event(tr, slot, "REC_Plug_Mute")
     if ev is None or not hasattr(device, "getLinkedValue"):
         return None
+    if strict:
+        value = device.getLinkedValue(ev)
+        # getLinkedValue returns -1 for an unlinked control. It does not
+        # mean bypassed and must never be persisted as a switch position.
+        if not 0 <= value <= 1:
+            raise ValueError("invalid FX switch value")
+        return value >= 0.5
     value = _safe(device.getLinkedValue, ev)
     return None if value is None else value >= 0.5
 
 
-def _slot_mix(tr, slot):
+def _slot_mix(tr, slot, strict=False):
     if hasattr(mixer, "getPluginMixLevel"):  # API 37+
+        if strict:
+            return float(mixer.getPluginMixLevel(tr, slot))
         value = _safe(mixer.getPluginMixLevel, tr, slot)
         if value is not None:
             return float(value)
     ev = _slot_event(tr, slot, "REC_Plug_MixLevel")
     if ev is None or not hasattr(device, "getLinkedValue"):
         return None
+    if strict:
+        return float(device.getLinkedValue(ev))
     value = _safe(device.getLinkedValue, ev)
     return None if value is None else float(value)
 
@@ -1683,29 +1716,50 @@ def h_mixer_slot_count(p):
 
 
 def h_mixer_fx_slots(p):
-    tr = _mixer_track(p["track"])
-    count = _slot_count(tr)
+    return _fx_slots(_mixer_track(p["track"]), strict=p.get("strict") is True)
+
+
+def _fx_slots(tr, strict=False):
+    # A display can tolerate unavailable rows. A checkpoint or EQ fit
+    # must distinguish an unreadable effect from an unoccupied slot.
+    count = _slot_count(tr, strict)
     slots = []
     for s in range(count):
         try:
             pid = mixer.getTrackPluginId(tr, s)
-            valid = _plugin_is_valid(tr, s, False)
+            valid = plugins.isValid(tr, s, False) if strict else _plugin_is_valid(tr, s, False)
+            if strict and valid not in (0, 1):
+                raise ValueError("unknown occupancy")
             slot = {"slot": s, "plugin_id": pid, "valid": valid,
                     "name": plugins.getPluginName(tr, s, 0, False) if valid else None}
             if valid:
-                slot["enabled"] = _slot_enabled(tr, s)
-                slot["mix"] = _slot_mix(tr, s)
+                if strict and (not isinstance(slot["name"], str) or not slot["name"].strip()):
+                    raise ValueError("missing plugin name")
+                slot["enabled"] = _slot_enabled(tr, s, strict)
+                slot["mix"] = _slot_mix(tr, s, strict)
+                if strict and slot["mix"] is not None and not 0 <= slot["mix"] <= 1:
+                    raise ValueError("invalid FX mix")
             slots.append(slot)
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise ValueError("Cannot checkpoint track %d slot %d: %s" % (tr, s, exc)) from exc
             slots.append({"slot": s, "plugin_id": -1, "valid": False, "name": None})
-    return {"slot_count": count, "slots": slots,
-            "slots_enabled": _is_track_slots_enabled(tr)}
+    if strict and callable(getattr(mixer, "isTrackSlotsEnabled", None)):
+        enabled = mixer.isTrackSlotsEnabled(tr)
+        if enabled not in (0, 1):
+            raise ValueError("Unknown FX rack state on track %d" % tr)
+        enabled = bool(enabled)
+    else:
+        enabled = _is_track_slots_enabled(tr)
+    return {"slot_count": count, "slots": slots, "slots_enabled": enabled}
 
 
 def h_mixer_set_slot(p):
     """Turn one FX slot on or off and/or set its Mix (dry/wet) knob, 0..1."""
     tr = _mixer_track(p["track"])
     slot = _check_slot(tr, p["slot"])
+    if "expected_name" in p and plugins.getPluginName(tr, slot, 0, False) != p["expected_name"]:
+        raise ValueError("FX changed before restore on track %d slot %d" % (tr, slot))
     enabled = p.get("enabled")
     mix = p.get("mix")
     mute_ev = None
@@ -1858,15 +1912,7 @@ def _fader_position(db):
 def h_mixer_set_volume_db(p):
     """Set a fader to a level in dB. FL's dB readback lags within a callback, so the
     position comes from the fader law and the server reads the result back."""
-    tr = _mixer_track(p["track"])
-    want = float(p["db"])
-    if math.isnan(want):
-        raise ValueError("db must be a number")
-    top = _fader_db(1.0)
-    v = 0.0 if want == float("-inf") else min(1.0, _fader_position(min(want, top)))
-    mixer.setTrackVolume(tr, v)
-    return {"track": tr, "volume": v, "expected_db": round(_fader_db(v), 2) if v > 0 else None,
-            "clamped": want > top + 0.005}
+    return _set_mixer_level(p, "db", "setTrackVolume")
 
 
 def _mx_routing_and_slots(info, top, can_route):
@@ -1930,12 +1976,39 @@ def h_mixer_snapshot(p):
             "routing_known": can_route and all(t["sends"] is not None for t in tracks if t["index"])}
 
 
+def _recovery_controls(tr, fields, slot):
+    """Partial read for automatic rollback only. Never used to save or verify a checkpoint."""
+    state = {"index": tr, "eq": {}, "routes": None, "slots": {}}
+    for field, getter in (("volume", "getTrackVolume"), ("pan", "getTrackPan"),
+                          ("stereo_separation", "getTrackStereoSep")):
+        if field in fields:
+            state[field] = getattr(mixer, getter)(tr)
+    if any(field.startswith("eq.") for field in fields):
+        state["eq"] = {str(b["band"]): {key: b[key] for key in ("gain", "frequency", "bandwidth")}
+                       for b in h_mixer_get_eq({"track": tr}).get("bands", [])
+                       if "eq.%d" % b["band"] in fields}
+    if slot is not None:
+        # A failed limiter identity check must not prevent independent fader recovery.
+        try:
+            if not 0 <= slot < _slot_count(tr, strict=True) or plugins.isValid(tr, slot, False) != 1:
+                raise ValueError("Master limiter slot no longer occupied")
+            name = plugins.getPluginName(tr, slot, 0, False)
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Missing Master limiter name")
+            state["slots"][str(slot)] = {"name": name, "enabled": None, "mix": None}
+        except Exception as exc:
+            state["recovery_error"] = "Cannot check Master limiter slot: %s" % exc
+    return state
+
+
 def h_mixer_checkpoint_track(p):
     tr = _mixer_track(p["track"])
+    if "recovery_fields" in p:
+        return _recovery_controls(tr, p["recovery_fields"], p.get("recovery_slot"))
     state = _mx_info(tr)
     if state["volume_db"] is not None and not math.isfinite(state["volume_db"]):
         state["volume_db"] = None
-    fx = h_mixer_fx_slots({"track": tr})
+    fx = _fx_slots(tr, strict=True)
     state["slots_enabled"] = fx["slots_enabled"]
     state["slots"] = {str(s["slot"]): {"name": s["name"], "enabled": s["enabled"], "mix": s["mix"]}
                       for s in fx["slots"] if s["valid"]}
@@ -1986,7 +2059,18 @@ def _eq_freq_position(hz):
     return math.log(1.0 + (hz - 10.0) / 159.9) / math.log(101.0)
 
 
-def h_mixer_set_eq_band(p):
+def _lagged_eq_frequency():
+    # 26.2.0 still reports API 45, like 26.1.7 with synchronous readback.
+    api = _safe(lambda: general.getVersion())
+    if isinstance(api, int) and api >= 46:
+        return True
+    version = _safe(lambda: ui.getVersion())
+    match = re.search(r"(?<!\d)26\.(\d+)", version) if isinstance(version, str) else None
+    return bool(match and int(match.group(1)) >= 2)
+
+
+def _prepare_eq_band(p):
+    """Only read here. Recovery relies on knowing whether FL saw a setter."""
     tr = _mixer_track(p["track"])
     band = int(p["band"])
     missing = _missing_eq_reader()
@@ -2009,8 +2093,37 @@ def h_mixer_set_eq_band(p):
                           ("bandwidth", "setEqBandwidth")):
         if p.get(field) is not None and not hasattr(mixer, setter):
             return _unsupported("Writing mixer EQ", "mixer." + setter)
-    if p.get("freq_hz") is not None:
+    lagged = p.get("freq_hz") is not None and _lagged_eq_frequency()
+    original_freq = None
+    if lagged:
+        # A partial refresh during bisection can leave FL at 10 or 16000 Hz.
+        # The server reads the applied result on the next callback.
+        try:
+            hz = mixer.getEqFrequency(tr, band, 1)
+        except TypeError:
+            hz = None
+        if hz is None:
+            return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
+    elif p.get("freq_hz") is not None:
         original_freq = mixer.getEqFrequency(tr, band)
+    return tr, band, lagged, original_freq
+
+
+def h_mixer_set_eq_band(p):
+    report = p.get("report_rejection") is True
+    try:
+        prepared = _prepare_eq_band(p)
+    except Exception as exc:
+        if not report:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
+    if isinstance(prepared, dict):
+        return dict(prepared, not_run=True) if report else prepared
+    # Even a failed synchronous probe may have already moved the knob.
+    tr, band, lagged, original_freq = prepared
+    if lagged:
+        mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
+    elif p.get("freq_hz") is not None:
 
         def frequency_at(value):
             mixer.setEqFrequency(tr, band, value)
@@ -2031,8 +2144,7 @@ def h_mixer_set_eq_band(p):
                 return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
             mixer.setEqFrequency(tr, band, found[0])
         else:
-            # FL Studio 26.2+ lags mixer.getEqFrequency until after the callback ends,
-            # so probing 0.0 and 1.0 returns the same pre-edit Hz. Use FL's exact law.
+            # Keep the fallback for a host without a recognizable version.
             mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
     elif p.get("frequency") is not None:
         mixer.setEqFrequency(tr, band, float(p["frequency"]))
@@ -2251,6 +2363,19 @@ def h_plugins_param_count(p):
     return {"count": plugins.getParamCount(idx, slot, ug)}
 
 
+def _normalized_param(value, pid, idx, slot, ug, written=False):
+    # A plugin may expose a working control but throw while formatting one
+    # particular position. Its numeric value is still needed for rollback.
+    result = {"value": value}
+    try:
+        result["value_string"] = _param_value_string(pid, idx, slot, ug)
+    except Exception as exc:
+        result["value_string"] = None
+        result["warning"] = "Parameter %d %s, display unavailable (%s: %s)" % (
+            pid, "set" if written else "read", type(exc).__name__, exc)
+    return result
+
+
 def h_plugins_params(p):
     target, error = _plugin_target(p)
     if error:
@@ -2258,18 +2383,28 @@ def h_plugins_params(p):
     idx, slot, ug = target
     limit = int(p.get("limit", 128))
     offset = int(p.get("offset", 0))
+    # Recovery needs every address but only the values it is about to
+    # reset. A broken getter on a different control must not erase its
+    # readable label. Default captures and final verification read it all.
+    required = p.get("value_indices")
+    if required is not None:
+        if (not isinstance(required, list) or len(required) > 128
+                or any(type(i) is not int or not offset <= i < offset + limit for i in required)):
+            raise ValueError("Expected up to 128 parameter indices within this page")
+        required = set(required)
     n = plugins.getParamCount(idx, slot, ug)
     out = []
     for i in range(offset, min(offset + limit, n)):
         try:
-            out.append({
-                "idx": i,
-                "name": plugins.getParamName(i, idx, slot, ug),
-                "value": plugins.getParamValue(i, idx, slot, ug),
-                "value_string": _param_value_string(i, idx, slot, ug),
-            })
+            name = plugins.getParamName(i, idx, slot, ug)
+            if required is not None and i not in required:
+                out.append({"idx": i, "name": name})
+                continue
+            value = plugins.getParamValue(i, idx, slot, ug)
         except Exception as e:
             out.append({"idx": i, "error": "%s: %s" % (type(e).__name__, e)})
+        else:
+            out.append({"idx": i, "name": name, **_normalized_param(value, i, idx, slot, ug)})
     return {"total": n, "params": out}
 
 
@@ -2279,40 +2414,73 @@ def h_plugins_get_param(p):
         return error
     idx, slot, ug = target
     pid = int(p["param"])
-    result = {
-        "value": plugins.getParamValue(pid, idx, slot, ug),
-        "value_string": _param_value_string(pid, idx, slot, ug),
-    }
-    if p.get("target") is not None:
-        target = _parse_amount(p["target"])
-        if target is None:
-            raise ValueError("Expected a numeric parameter target with optional units")
-        reading = _param_amount(result["value_string"], target[1], _param_display_unit(pid, idx, slot, ug))
-        result["verified"] = _close_enough(reading, *target)
+    _check_param_target(p, pid, idx, slot, ug, operation="reading")
+    value = plugins.getParamValue(pid, idx, slot, ug)
+    if p.get("target") is None:
+        return _normalized_param(value, pid, idx, slot, ug)
+    # Verification in real units requires the display, unlike a numeric read.
+    result = {"value": value, "value_string": _param_value_string(pid, idx, slot, ug)}
+    target = _parse_amount(p["target"])
+    if target is None:
+        raise ValueError("Expected a numeric parameter target with optional units")
+    reading = _param_amount(result["value_string"], target[1], _param_display_unit(pid, idx, slot, ug))
+    result["verified"] = _close_enough(reading, *target)
     return result
 
 
+def _check_param_target(p, pid, idx, slot, ug, operation="writing"):
+    # FL's UI can replace an effect after the last server read, even during
+    # a real-unit search. Never restore a probe onto a different control.
+    if "expected_name" in p:
+        if plugins.getPluginName(idx, slot, 0, ug).strip() != p["expected_name"].strip():
+            raise ValueError("Plugin changed before %s parameter %d" % (operation, pid))
+        if "expected_count" in p and plugins.getParamCount(idx, slot, ug) != p["expected_count"]:
+            raise ValueError("Plugin parameter count changed before %s parameter %d" % (operation, pid))
+        if "expected_label" in p and plugins.getParamName(pid, idx, slot, ug).strip() != p["expected_label"].strip():
+            raise ValueError("Plugin layout changed before %s parameter %d" % (operation, pid))
+
+
 def h_plugins_set_param(p):
-    target, error = _plugin_target(p)
-    if error:
-        return error
-    idx, slot, ug = target
-    pid = int(p["param"]); v = float(p["value"])
+    # Only the read-only preflight can certify that a compensating write
+    # would be the first edit. A setter can change FL and then raise.
+    report = p.get("report_rejection") is True
+    try:
+        target, error = _plugin_target(p)
+        if error:
+            return dict(error, not_run=True) if report else error
+        idx, slot, ug = target
+        pid = int(p["param"]); v = float(p["value"])
+        _check_param_target(p, pid, idx, slot, ug)
+    except Exception as exc:
+        if not report:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
     # setParamValue(value, paramIndex, index, slotIndex, pickupMode, useGlobalIndex)
     # — pickupMode comes BEFORE useGlobalIndex; keep pickup off (0).
     plugins.setParamValue(v, pid, idx, slot, 0, ug)
     # Mixer effects report the old getParamValue until the next callback, while
     # the value string is already current (FL 26.1.7), so echo the value set.
-    return {
-        "value": v,
-        "value_string": _param_value_string(pid, idx, slot, ug),
-    }
+    return _normalized_param(v, pid, idx, slot, ug, written=True)
 
 
 def h_plugins_set_param_value(p):
     """Set a parameter to a real-unit value ("-6 dB", "2.5 kHz", "30%") by searching the
     normalized value whose display text matches. FL's display string updates inside the
     callback, so the whole search runs in this one call."""
+    attempted = [False]
+    report = p.get("report_rejection") is True
+    try:
+        result = _set_param_value(p, attempted)
+    except Exception as exc:
+        if attempted[0] or not report:
+            raise
+        return {"ok": False, "not_run": True, "error": "%s: %s" % (type(exc).__name__, exc)}
+    if report and not attempted[0] and result.get("ok") is False:
+        return dict(result, not_run=True)
+    return result
+
+
+def _set_param_value(p, attempted):
     target, error = _plugin_target(p)
     if error:
         return error
@@ -2327,7 +2495,17 @@ def h_plugins_set_param_value(p):
     if want is None or want[0] in (float("inf"), float("-inf")):
         raise ValueError("target must be a number with an optional unit, e.g. '-6 dB', '2.5 kHz', "
                          "'120 ms' or '30%%' (got %r)" % (p.get("target"),))
+    if "expected_name" not in p:
+        # Direct real-unit calls have no earlier mapping. Pin the address
+        # observed here for the lifetime of the search and any recovery.
+        p = dict(p, expected_name=plugins.getPluginName(idx, slot, 0, ug),
+                 expected_count=plugins.getParamCount(idx, slot, ug),
+                 expected_label=plugins.getParamName(pid, idx, slot, ug))
+    else:
+        _check_param_target(p, pid, idx, slot, ug)
     original = plugins.getParamValue(pid, idx, slot, ug)
+    if type(original) not in (int, float) or not 0 <= original <= 1:
+        raise ValueError("Cannot safely restore the original value of parameter %d" % pid)
     display_unit = _param_display_unit(pid, idx, slot, ug)
     current_display = _param_value_string(pid, idx, slot, ug)
     current_amount = _parse_amount(current_display)
@@ -2337,24 +2515,48 @@ def h_plugins_set_param_value(p):
                 "hint": "Use a parameter with a recognized unit or set a normalized value with plugin_set_param."}
     shown = {}
 
-    def read(v):
+    def write(v):
+        _check_param_target(p, pid, idx, slot, ug)
+        attempted[0] = True
         plugins.setParamValue(v, pid, idx, slot, 0, ug)
+
+    def read(v):
+        write(v)
         text = _param_value_string(pid, idx, slot, ug)
         shown[v] = text
-        return _param_amount(text, want[1], display_unit)
+        reading = _param_amount(text, want[1], display_unit)
+        if reading is None and v not in (0., 1.):
+            raise ValueError("Unreadable parameter display during search: %r" % text)
+        return reading
 
-    found = _bisect_control(read, want[0])
-    if found is None or (shown.get(0.0) == shown.get(1.0) and not _close_enough(found[1], *want)):
-        plugins.setParamValue(original, pid, idx, slot, 0, ug)
-        return {"ok": False, "error": "parameter shows %r and %r at its ends, not a number in %r"
-                % (shown.get(0.0), shown.get(1.0), want[1] or "any unit"),
-                "hint": "Read it with plugin_get_param and set a normalized value with plugin_set_param."}
-    value, reading, clamped = found
-    plugins.setParamValue(value, pid, idx, slot, 0, ug)
-    return {"value": value, "value_string": _param_value_string(pid, idx, slot, ug),
-            "target": p.get("target"), "clamped": clamped,
-            "verified": _close_enough(reading, *want),
-            "range": [shown.get(0.0), shown.get(1.0)]}
+    def restore(reason):
+        try:
+            write(original)
+        except Exception as rollback:
+            raise ValueError("%s. Parameter %d restore failed (%s). Check the plugin and undo if needed."
+                             % (reason, pid, rollback)) from rollback
+
+    try:
+        found = _bisect_control(read, want[0])
+        if found is not None and (shown[0.] != shown[1.] or _close_enough(found[1], *want)):
+            value, _, clamped = found
+            reading = read(value)
+            _check_param_target(p, pid, idx, slot, ug)
+            if reading is None:
+                raise ValueError("Unreadable final parameter display")
+            return {"value": value, "value_string": shown[value],
+                    "target": p.get("target"), "clamped": clamped,
+                    "verified": _close_enough(reading, *want),
+                    "range": [shown[0.], shown[1.]]}
+    except Exception as exc:
+        if attempted[0]:
+            restore(exc)
+        raise
+    reason = "parameter shows %r and %r at its ends, not a number in %r" % (
+        shown.get(0.0), shown.get(1.0), want[1] or "any unit")
+    restore(reason)
+    return {"ok": False, "error": reason,
+            "hint": "Read it with plugin_get_param and set a normalized value with plugin_set_param."}
 
 
 def h_plugins_find_param(p):
@@ -2373,6 +2575,8 @@ def h_plugins_find_param(p):
                              "value": plugins.getParamValue(i, idx, slot, ug)})
         except Exception:
             pass
+    if p.get("include_count"):
+        return {"matches": hits, "total": n}
     return {"matches": hits}
 
 

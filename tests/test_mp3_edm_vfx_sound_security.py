@@ -623,11 +623,11 @@ class _MiniBridge:
         if action == "plugins.paramCount":
             return {"count": 1}
         if action == "plugins.params":
-            return {"params": [{"idx": 0, "name": "Filter 1 Cutoff", "value": 0.5, "value_string": "1 kHz"}]}
+            return {"total": 1, "params": [{"idx": 0, "name": "Filter 1 Cutoff", "value": 0.5, "value_string": "1 kHz"}]}
         return {"ok": True}
 
     def call_batch(self, actions: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
-        return [{"ok": True, "result": {"value": 0.5, "value_string": "1 kHz"}} for _ in actions]
+        return [{"ok": True, "result": self.call(action, **p)} for action, p in actions]
 
 
 def test_mp2_sec1_patch_snapshot_rejects_traversal_and_path_guard_violations(

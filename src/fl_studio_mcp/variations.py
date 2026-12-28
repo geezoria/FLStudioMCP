@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from . import state_store
+from .protocol import CommandNotRun
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +167,8 @@ class _CallableClient:
         for method, params in calls:
             try:
                 rows.append({"ok": True, "result": self._fn(method, **params)})
+            except CommandNotRun as exc:
+                rows.append({"ok": False, "error": str(exc), "not_run": True})
             except Exception as exc:  # noqa: BLE001 - mirror BridgeClient.call_batch rows
                 rows.append({"ok": False, "error": str(exc)})
         return rows
@@ -1017,6 +1020,14 @@ class TakesStore:
                         row["kind"] = batch["kind"]
                         out.append(row)
             return out
+
+    def registered_audio_paths(self) -> set[Path]:
+        """Check recording ownership without copying unrelated take and note data."""
+        with self._lock:
+            return {
+                Path(take["audio_path"]) for batch in self._batches.values() for take in batch["takes"]
+                if isinstance(take.get("audio_path"), str) and take["audio_path"]
+            }
 
     def clear(self) -> None:
         with self._lock:
@@ -1941,17 +1952,13 @@ def restore_snapshot(client: Any, name: str, *, index: int, slot: int = -1, loca
     from . import sound_design
 
     snap = sound_design.load_patch_snapshot(name)
-    live = client.call("plugins.name", index=index, slot=slot, location=location)
-    live_name = str(live.get("name") or "").strip() if isinstance(live, dict) else ""
-    if not live_name:
-        raise ValueError(f"No plugin loaded at {location} index={index} slot={slot}")
-    if snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
-        raise ValueError(f"Snapshot {snap.get('name')!r} is for {snap['plugin']!r}, but the target hosts {live_name!r}")
+    target = sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
     changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
     client.call("project.saveUndo", name=undo_name or f"fLMCP restore patch {snap.get('name')}")
-    applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
-    failed = [r for r in applied if not r.get("ok")]
-    return {"ok": not failed, "name": snap.get("name"), "applied_count": len(applied), "failed": len(failed)}
+    applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
+                                               changes=changes, target=target)
+    receipt = sound_design.write_receipt(applied, len(changes))
+    return {**receipt, "name": snap.get("name"), "failed": len(applied) - receipt["applied_count"]}
 
 
 def generate_plugin_variations(
@@ -1989,7 +1996,7 @@ def generate_plugin_variations(
     if location not in ("channel", "mixer"):
         raise ValueError("location must be 'channel' or 'mixer'")
 
-    mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
+    mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location, for_edit=not dry_run)
     plugin = str(mapped["plugin"])
     if not mapped.get("controls"):
         raise ValueError(f"No mappable sound-design controls found on {plugin!r}")
@@ -2002,7 +2009,7 @@ def generate_plugin_variations(
         return sound_design._sanitize_patch_name(f"{clean_plugin[:max_prefix]}{suffix}")
 
     out_dir = Path(output_dir).expanduser() if output_dir is not None else None
-    warnings: list[str] = []
+    warnings: list[str] = list(mapped.get("warnings", []))
     touched: set[int] = set()
     takes: list[dict[str, Any]] = []
 
@@ -2054,39 +2061,54 @@ def generate_plugin_variations(
         }
 
     base_name = _tagged_snap_name(f"_{tag}_base")
-    sound_design.save_patch_snapshot(client, base_name, index=index, slot=slot, location=location)
+    loc = dict(index=index, slot=slot, location=location)
+    saved = sound_design.save_patch_snapshot(client, base_name, **loc, expected_map=mapped)
+    warnings.extend(saved.get("warnings", []))
+    baseline = sound_design.load_patch_snapshot(base_name)
+    base_values = {i: float(baseline["params"][str(i)]) for i in base_values}
     client.call("project.saveUndo", name=f"fLMCP variations {plugin}")
 
-    def _restore_baseline() -> int:
+    def _restore_baseline() -> None:
         if not touched:
-            return 0
+            return
+        from .closed_loop_sound import verify_restoration
+
+        target = sound_design.check_patch_target(client, baseline, **loc, resetting=touched)
         reset = [{"param": p, "after": base_values[p]} for p in sorted(touched)]
         applied_reset = sound_design.apply_param_changes(
-            client, index=index, slot=slot, location=location, changes=reset,
+            client, **loc, changes=reset, target=target,
         )
-        failed_reset = [r for r in applied_reset if not r.get("ok")]
-        if failed_reset:
-            msg = f"Restoring baseline failed on {len(failed_reset)}/{len(reset)} parameter(s)"
-            warnings.append(msg)
-            log.warning("%s", msg)
-        return len(reset) - len(failed_reset)
+        receipt = sound_design.write_receipt(applied_reset, len(reset))
+        if not receipt["ok"]:
+            raise ValueError(receipt["error"])
+        # A linked parameter may move even if every reset was acknowledged.
+        # Verify the full patch, without granting permission to write siblings.
+        observed: dict[int, float] = {}
+        sound_design.check_patch_target(client, baseline, **loc, readback=observed)
+        verify_restoration({int(i): v for i, v in baseline["params"].items()}, observed)
 
+    acknowledged = 0
     try:
         for i in range(1, count + 1):
+            if i > 1:
+                sound_design.check_patch_target(client, baseline, **loc)
             seed = int(seed_base) + i
             plan = sound_design.plan_mutate_patch(mapped, amount=float(amount), seed=seed, lock_groups=lock_groups)
             changes = plan["changes"]
             planned = {int(c["param"]) for c in changes}
             resets = [{"param": p, "after": base_values[p]} for p in sorted(touched - planned)]
-            touched |= planned
             applied = sound_design.apply_param_changes(
-                client, index=index, slot=slot, location=location,
+                client, **loc, target=sound_design.PluginTarget.from_map(mapped),
+                dispatched=touched,
                 changes=[{"param": c["param"], "after": c["after"]} for c in changes] + resets)
-            failed = [r for r in applied if not r.get("ok")]
-            if failed:
-                warnings.append(f"v{i}: {len(failed)} parameter writes failed")
+            receipt = sound_design.write_receipt(applied, len(changes) + len(resets))
+            acknowledged += receipt["applied_count"]
+            if not receipt["ok"]:
+                raise ValueError(f"v{i}: {receipt['error']}")
             snap_name = _tagged_snap_name(f"_{tag}_v{i}")
-            sound_design.save_patch_snapshot(client, snap_name, index=index, slot=slot, location=location)
+            warnings.extend(r["warning"] for r in applied if r.get("warning"))
+            saved = sound_design.save_patch_snapshot(client, snap_name, **loc, expected_patch=baseline)
+            warnings.extend(saved.get("warnings", []))
             top = sorted(changes, key=lambda c: abs(c["delta"]), reverse=True)[:6]
             take = {
                 "label": f"{plugin} v{i}",
@@ -2103,21 +2125,34 @@ def generate_plugin_variations(
                 },
             }
             take["audio_path"] = _capture(capture_fn, take, out_dir, warnings)
+            if i == count and capture_fn is not None:
+                sound_design.check_patch_target(client, baseline, **loc)
             takes.append(take)
-    except Exception:
+    except Exception as failure:
+        status = sound_design.patch_progress(base_name, acknowledged)
+        error = ValueError if isinstance(failure, ValueError) else RuntimeError
         try:
             _restore_baseline()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Restoring the baseline after a failed variation run failed: %s", exc)
+        except Exception as rollback:
+            raise error(f"{failure} {status} Could not restore baseline. {rollback}") from failure
+        if touched:
+            raise error(f"{failure} {status} Baseline reset writes were acknowledged "
+                        "and all saved values verified.") from failure
         raise
 
-    st = store if store is not None else get_takes_store()
-    batch_ownership = _capture_client_ownership(client)
-    batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
-                              meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
-                                    "baseline_snapshot": base_name, "touched_params": sorted(touched),
-                                    "amount": float(amount)},
-                              ownership=batch_ownership)
+    # Registration can have succeeded when the Console response fails. Keep
+    # the active take and its files, and tell the caller where to recover.
+    try:
+        st = store if store is not None else get_takes_store()
+        batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
+                                  meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
+                                        "baseline_snapshot": base_name, "touched_params": sorted(touched),
+                                        "amount": float(amount)},
+                                  ownership=_capture_client_ownership(client))
+        console_takes = st.console_takes_payload()
+    except Exception as exc:
+        status = sound_design.patch_progress(base_name, acknowledged)
+        raise RuntimeError(f"{exc} {status} Check the Takes panel before generating more takes.") from exc
     result: dict[str, Any] = {
         "ok": True,
         "batch_id": batch["batch_id"],
@@ -2130,15 +2165,15 @@ def generate_plugin_variations(
         "restored_params": 0,
         "active_take_id": batch["takes"][-1]["take_id"],
         "takes": batch["takes"],
-        "console_takes": st.console_takes_payload(),
+        "console_takes": console_takes,
         "console": _console_meta(),
-        "warnings": warnings,
         "next_steps": [
             "Keep a take with keep_take(take_id) to restore its snapshot onto the plugin, "
             f"or restore '{base_name}' to go back to where you started."
         ],
     }
     media = _media_for(batch["takes"], warnings)
+    result["warnings"] = list(dict.fromkeys(warnings))
     if media:
         result["_media"] = media
     return result
