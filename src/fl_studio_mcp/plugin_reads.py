@@ -37,15 +37,38 @@ def matches_normalized(actual, target):
     return actual == round(target * 65536) / 65536 or math.isclose(actual, target, abs_tol=1e-6)
 
 
+def _count_unsupported(reply):
+    """Recognize an absent method, never a transport or device failure."""
+    error = reply.get("error")
+    if isinstance(error, dict):
+        return error.get("code") == -32601
+    if reply.get("code") == -32601:
+        return True
+    return isinstance(error, str) and error.strip().casefold().replace("_", " ") in {
+        "unsupported", "unsupported operation", "unsupported action", "unknown action",
+        "unknown action: plugins.paramcount", "unsupported action: plugins.paramcount",
+        "method not found", "not implemented",
+    }
+
+
 def page_total(client, loc, page):
     """Use a page's declared size, or the legacy count RPC. Never infer it from a prefix."""
     if "total" in page:
         total = page["total"]
     else:
-        count = client.call("plugins.paramCount", **loc)
-        if not isinstance(count, dict) or count.get("ok") is False:
+        # Some adapters only supply an inline count. Cross-check both
+        # declarations when available, even on a single-control readback.
+        try:
+            count = client.call("plugins.paramCount", **loc)
+        except NotImplementedError:
+            if "count" not in page:
+                raise
+            count = {}
+        if not isinstance(count, dict):
             raise ValueError(f"Could not read plugin parameter count: {count}")
-        # Some direct-only adapters report count on the page itself.
+        if count.get("ok") is False or count.get("error"):
+            if "count" not in page or "count" in count or not _count_unsupported(count):
+                raise ValueError(f"Could not read plugin parameter count: {count}")
         total = count.get("count", page.get("count"))
     if "count" in page and (type(page["count"]) is not int or page["count"] != total):
         raise ValueError("Conflicting plugin parameter counts")
@@ -124,7 +147,7 @@ class PluginTarget:
                 name, total, page = _direct_page(
                     client, loc, offset, 128, requested if self.resetting is not None else None,
                 )
-                if name != self.name or total != self.total:
+                if name.strip() != self.name or total != self.total:
                     raise ValueError("Plugin changed during restore")
                 for pos, item in enumerate(page, offset):
                     i = parameter_id(item)
@@ -218,7 +241,8 @@ def _direct_page(client, loc, offset, limit, value_indices=None):
     if (not isinstance(name, str) or not name.strip()
             or not isinstance(rows, list) or len(rows) != min(total - offset, limit)):
         raise ValueError("Incomplete direct plugin layout")
-    return name.strip(), total, rows
+    # Checkpoints retain the exact slot name. Normalize only for patch matching.
+    return name, total, rows
 
 
 def _direct_inventory(client, loc, limit, max_total, resetting, order):
@@ -264,7 +288,7 @@ def inventories(client, locations, *, limit=None, max_total=None, resetting=None
         if len(set(i for i, _ in expected)) != len(expected):
             raise ValueError("Duplicate parameter in plugin layout")
         confirmed = _direct_inventory(client, loc, limit, max_total, resetting, order)
-        if name.strip() != confirmed[0] or total and (
+        if name.strip() != confirmed[0].strip() or total and (
             total != confirmed[1] or expected != [(p["idx"], p["name"]) for p in confirmed[2]]
         ):
             raise ValueError("Batch and direct plugin layouts disagree")

@@ -843,17 +843,33 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
     send, batch = bridge.call, bridge.call_batch
     ids = {int(i) * 2 + 10: int(i) for i in baseline["params"]}
     expected = {str(i): baseline["params"][str(j)] for i, j in ids.items()}
-    legacy = False
+    format_ = "native"
 
-    def translate(page):
-        if legacy:
-            page.pop("total")
-        for row in page["params"]:
-            row["index" if legacy else "idx"] = row.pop("idx") * 2 + 10
-        return page
+    def translate(action, reply):
+        if action == "plugins.params":
+            if format_ == "inline":
+                reply["count"] = reply.pop("total")
+            elif format_ == "split":
+                reply.pop("total")
+            for row in reply["params"]:
+                row["idx" if format_ == "native" else "index"] = row.pop("idx") * 2 + 10
+                if format_ == "inline" and "value_string" in row:
+                    row["display"] = row.pop("value_string")
+        if format_ == "inline":
+            if action == "plugins.name":
+                reply["name"] += " "
+            if action == "mixer.checkpointTrack":
+                for fx in reply["slots"].values():
+                    fx["name"] += " "
+            if action == "plugins.setParam":
+                reply.pop("value_string", None)
+                reply["display"] = "stale echo"
+        return reply
 
     def read(action, **p):
         scratch(pid)
+        if format_ == "inline" and action == "plugins.paramCount":
+            raise NotImplementedError(action)
         if action in ("plugins.setParam", "plugins.getParam"):
             p["param"] = ids[p["param"]]
         if "value_indices" in p:
@@ -863,15 +879,17 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
             values = {r["idx"] for r in reply["params"] if "value" in r}
             assert values == set(p["value_indices"]) and all("name" in r for r in reply["params"])
             filtered.append(values)
-        return translate(reply) if action == "plugins.params" else reply
+        return translate(action, reply)
 
     def exchange(actions):
         scratch(pid)
         native = [(a, dict(p, param=ids[p["param"]]) if a == "plugins.setParam" else p) for a, p in actions]
         replies = batch(native)
         for (a, _), reply in zip(actions, replies, strict=True):
-            if a == "plugins.params":
-                reply["result"] = translate(reply["result"]) if forward else {"params": [], "total": 0}
+            if a == "plugins.params" and not forward:
+                reply["result"] = {"params": [], "total": 0}
+            elif reply.get("ok"):
+                translate(a, reply["result"])
         if interrupt and actions[0][0] == "plugins.setParam":
             writes.append({p["param"] for _, p in native})
             if len(writes) == 1:
@@ -882,11 +900,12 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
     assert sound_design.map_plugin_controls(direct, index=synth, refresh=True)["controls"]
     sound_design.save_patch_snapshot(direct, "Direct", index=synth)
     assert sound_design.load_patch_snapshot("Direct")["params"] == expected
-    for forward, legacy in ((False, False), (True, False), (False, True), (True, True)):
+    for forward, format_ in ((False, "native"), (True, "native"), (False, "split"), (True, "split"),
+                             (True, "inline")):
         interrupt = False
         filtered, writes = [], []
         with replace.object(bridge, "call", read), replace.object(bridge, "call_batch", exchange):
-            name = f"Sparse{int(forward)}{int(legacy)}"
+            name = f"Sparse{int(forward)}{format_}"
             await call("plugin_patch_morph", action="snapshot", name=name, index=synth)
             assert sound_design.load_patch_snapshot(name)["params"] == expected
             out = await call("plugin_patch_morph", action="restore", name=name, index=synth, dry_run=False)
@@ -895,6 +914,12 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
             try:
                 shape = await call("plugin_shape_sound", track=1, slot=0, controls={"cutoff": .75})
                 assert shape["all_verified"] and shape["applied"][0]["after"] == .75
+                if format_ == "inline":
+                    scratch(pid)
+                    row, = shape["applied"]
+                    actual = send("plugins.getParam", index=1, slot=0, location="mixer", param=ids[row["index"]])
+                    assert row["after_display"] == actual["value_string"] and actual["value_string"]
+                    print("PASS inline count, padded slot and native display", row["after_display"], flush=True)
                 assert len(mix_session.diff(name)["changes"]) == 1
             finally:
                 assert mix_session.restore(name)["ok"]
@@ -918,7 +943,7 @@ async def check_sparse_adapter(pid, synth, bridge, call, baseline):
             await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
         await call("plugin_patch_morph", action="snapshot", name="AfterSparse", index=synth)
         assert sound_design.load_patch_snapshot("AfterSparse")["params"] == baseline["params"]
-        print("PASS sparse ID adapter forward", forward, "legacy", legacy, "real controls", len(ids), flush=True)
+        print("PASS sparse ID adapter forward", forward, format_, "real controls", len(ids), flush=True)
 
 
 async def check(pid, synth=None, mix=False):

@@ -231,7 +231,7 @@ def _verify_normalized_changes(client, loc, name, expected_count, applied, chang
                 if actual["name"].strip() != row["name"].strip():
                     raise ValueError("Parameter label changed before readback")
                 row["after"] = round(actual["value"], 6)
-                row["after_display"] = actual.get("value_string") or ""
+                row["after_display"] = str(actual.get("value_string") or actual.get("display") or "")
                 if actual.get("warning"):
                     warnings.append(actual["warning"])
                 # FL 26.2.3 EQ 2 rounds normalized frequency to the nearest

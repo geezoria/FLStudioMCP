@@ -278,8 +278,8 @@ def _find_master_limiter_ceiling(
         if raw_slot is None or isinstance(raw_slot, bool):
             continue
         slot_idx = int(raw_slot)
-        slot_name = str(slot_entry.get("name") or "").strip()
-        if not slot_name:
+        slot_name = str(slot_entry.get("name") or "")
+        if not slot_name.strip():
             continue
         raw_params: list[dict[str, Any]] = []
         offset = 0
@@ -322,7 +322,7 @@ def _find_master_limiter_ceiling(
 
         if not raw_params:
             continue
-        sem = plugin_semantics.map_plugin_parameters(slot_name, raw_params)
+        sem = plugin_semantics.map_plugin_parameters(slot_name.strip(), raw_params)
         ceil_ctrl = (sem.get("controls") or {}).get("ceiling")
         if not isinstance(ceil_ctrl, dict) or ceil_ctrl.get("index") is None:
             continue
@@ -361,7 +361,7 @@ def _find_master_limiter_ceiling(
                 raise ValueError("Duplicate Master limiter parameter")
         return {
             "slot": slot_idx,
-            "plugin": slot_name,
+            "plugin": slot_name.strip(),
             "param": index,
             "layout": tuple(layout),
             "guard": {"expected_name": slot_name, "expected_count": total, "expected_label": raw["name"]},
