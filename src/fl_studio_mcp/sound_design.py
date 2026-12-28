@@ -576,6 +576,12 @@ def write_receipt(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
     }
 
 
+def patch_progress(backup: str, acknowledged: int) -> str:
+    """Report completed writes without inferring the current state from a failed read."""
+    count = f"{acknowledged} acknowledged parameter writes. " if acknowledged else ""
+    return f"{count}Recovery snapshot {backup!r}. Check the original plugin and undo history before retrying."
+
+
 def apply_param_changes(
     client: Any,
     *,
@@ -758,7 +764,7 @@ def load_patch_snapshot(name: str) -> dict[str, Any]:
 
 
 def check_patch_target(client, *snapshots, index: int, slot: int, location: str) -> PluginTarget:
-    """Validate both morph endpoints against one live inventory before preview or undo."""
+    """Check a live inventory. Only the caller knows if earlier writes have run."""
     loc = dict(index=index, slot=slot, location=location)
     expected = [s["layout_sha256"] for s in snapshots if "layout_sha256" in s]
     rows = []
@@ -784,14 +790,13 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
                 f"but {location} index={index} slot={slot} hosts {live_name!r}."
             )
     if expected and (not layout or any(value != layout for value in expected)):
-        raise ValueError("Plugin parameter layout differs from the saved patch. "
-                         "No edits applied. Select the original plugin layout or capture a new snapshot.")
+        raise ValueError("Plugin parameter layout differs from the saved patch. Check the original plugin layout.")
     labels = {p["idx"]: p["name"] for p in rows} if expected else {}
     for snap in snapshots:
         if extra := snap.get("extra_labels"):
             live = _supplemental_targets(client, loc, {int(i) for i in extra})
             if any(live[int(i)]["name"] != label for i, label in extra.items()):
-                raise ValueError("Supplemental plugin control layout changed. No edits applied.")
+                raise ValueError("Supplemental plugin control layout changed. Check the original plugin layout.")
             labels.update({int(i): label.strip() for i, label in extra.items()})
     return PluginTarget(live_name, len(rows) if expected else None, labels)
 

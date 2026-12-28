@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- A failed audition or plugin layout check after an edit now reports acknowledged writes and the recovery snapshot. The client can distinguish a rejected reset from a completed one.
 - Plugin snapshots and rollback keep working when a control's numeric value is readable but its display text fails. If a failed variation cannot be rolled back, the error identifies the saved baseline and both failures.
 - A normalized parameter write now keeps its acknowledgement if the plugin fails to format the display text. Patch restores report a warning and continue. Actual write or identity failures still stop later batches.
 - Patch writes count only confirmed changes. Failed batches distinguish rejected, unconfirmed and unsent controls.

@@ -1522,21 +1522,29 @@ def register(tools: ToolRegistrar) -> None:
                 expected_map=mapped,
             )
             client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
-            applied_legacy = sound_design.apply_param_changes(
-                client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"],
-                target=sound_design.PluginTarget.from_map(mapped),
-            )
-            after_audio = capture("after")
-            if audition and eff_location == "channel":
-                sound_design.check_patch_target(
-                    client, sound_design.load_patch_snapshot(backup["name"]),
-                    index=eff_index, slot=eff_slot, location=eff_location,
+            receipt = {}
+            try:
+                applied_legacy = sound_design.apply_param_changes(
+                    client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"],
+                    target=sound_design.PluginTarget.from_map(mapped),
                 )
+                receipt = sound_design.write_receipt(applied_legacy, len(plan["changes"]))
+                after_audio = capture("after")
+                if audition and eff_location == "channel":
+                    sound_design.check_patch_target(
+                        client, sound_design.load_patch_snapshot(backup["name"]),
+                        index=eff_index, slot=eff_slot, location=eff_location,
+                    )
+            except Exception as exc:
+                status = sound_design.patch_progress(backup["name"], receipt.get("applied_count", 0))
+                detail = f" {receipt['error']}" if "error" in receipt else ""
+                error = ValueError if isinstance(exc, ValueError) else RuntimeError
+                raise error(f"{exc} {status}{detail}") from exc
             cleanup.pop_all()  # Successful calls return the media paths.
 
         result: dict[str, Any] = {
             **plan,
-            "ok": all(r["ok"] for r in applied_legacy),
+            **receipt,
             "dry_run": False,
             "backup_snapshot": backup["name"],
             "applied": applied_legacy,
@@ -2226,14 +2234,19 @@ def register(tools: ToolRegistrar) -> None:
                     if raw_sem_g and raw_sem_g in norm_locks and ctrl_key not in norm_locks:
                         eff_lock_groups.append(ctrl_key)
 
+        acknowledged = 0
+
         def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal acknowledged
             # Auditions may take seconds. Never use an old control index on
             # a different layout, even to roll back a failed iteration.
             target = None
             if baseline_patch is not None:
                 target = sound_design.check_patch_target(client, baseline_patch, **loc)
             applied = sound_design.apply_param_changes(client, **loc, changes=changes, target=target)
-            return {"ok": all(r.get("ok", True) for r in applied), "applied": applied}
+            receipt = sound_design.write_receipt(applied, len(changes))
+            acknowledged += receipt["applied_count"]
+            return {**receipt, "applied": applied}
 
         try:
             res = closed_loop_sound.converge_sound_design(
@@ -2247,11 +2260,17 @@ def register(tools: ToolRegistrar) -> None:
             )
         except Exception as exc:
             rollback_ok = False
+            detail = str(exc)
             if not dry_run and baseline:
                 try:
-                    rollback_ok = _apply_fn([{"param": i, "after": v} for i, v in baseline.items()])["ok"]
-                except Exception:
-                    log.debug("Baseline restore after closed-loop failure failed", exc_info=True)
+                    reset = _apply_fn([{"param": i, "after": v} for i, v in baseline.items()])
+                    rollback_ok = reset["ok"]
+                    if not rollback_ok:
+                        detail += f" Baseline restore failed. {reset['error']}"
+                except Exception as rollback:
+                    detail += f" Baseline restore failed. {rollback}"
+            if backup_name:
+                detail += " " + sound_design.patch_progress(backup_name, acknowledged)
             return {
                 "ok": False,
                 "dry_run": dry_run,
@@ -2263,7 +2282,7 @@ def register(tools: ToolRegistrar) -> None:
                 "track": eff_index if eff_location == "mixer" else None,
                 "backup_snapshot": backup_name,
                 "rolled_back_to_best": rollback_ok,
-                "error": str(exc),
+                "error": detail,
             }
 
         out: dict[str, Any] = {
@@ -2285,4 +2304,6 @@ def register(tools: ToolRegistrar) -> None:
         }
         if backup_name is not None:
             out["backup_snapshot"] = backup_name
+            if out.get("error") and acknowledged:
+                out["error"] += " " + sound_design.patch_progress(backup_name, acknowledged)
         return out

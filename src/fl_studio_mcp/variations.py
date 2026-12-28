@@ -2077,6 +2077,7 @@ def generate_plugin_variations(
         if not receipt["ok"]:
             raise ValueError(receipt["error"])
 
+    acknowledged = 0
     try:
         for i in range(1, count + 1):
             if i > 1:
@@ -2090,10 +2091,10 @@ def generate_plugin_variations(
             applied = sound_design.apply_param_changes(
                 client, **loc, target=sound_design.PluginTarget.from_map(mapped),
                 changes=[{"param": c["param"], "after": c["after"]} for c in changes] + resets)
-            failed = [r for r in applied if not r.get("ok")]
-            if failed:
-                raise ValueError(f"v{i}: {len(failed)} parameter writes failed. "
-                                 f"Check baseline {base_name!r}. {failed[0].get('error')}")
+            receipt = sound_design.write_receipt(applied, len(changes) + len(resets))
+            acknowledged += receipt["applied_count"]
+            if not receipt["ok"]:
+                raise ValueError(f"v{i}: {receipt['error']}")
             snap_name = _tagged_snap_name(f"_{tag}_v{i}")
             warnings.extend(r["warning"] for r in applied if r.get("warning"))
             saved = sound_design.save_patch_snapshot(client, snap_name, **loc, expected_patch=baseline)
@@ -2118,22 +2119,29 @@ def generate_plugin_variations(
                 sound_design.check_patch_target(client, baseline, **loc)
             takes.append(take)
     except Exception as failure:
+        status = sound_design.patch_progress(base_name, acknowledged)
+        error = ValueError if isinstance(failure, ValueError) else RuntimeError
         try:
             _restore_baseline()
         except Exception as rollback:
-            # Keep validation failures distinct from unconfirmed bridge writes.
-            error = ValueError if isinstance(failure, ValueError) else RuntimeError
-            raise error(f"{failure}. Could not restore baseline {base_name!r}. "
-                        f"Check the original plugin and undo history. {rollback}") from failure
+            raise error(f"{failure} {status} Could not restore baseline. {rollback}") from failure
+        if touched:
+            raise error(f"{failure} {status} Baseline reset writes were acknowledged.") from failure
         raise
 
-    st = store if store is not None else get_takes_store()
-    batch_ownership = _capture_client_ownership(client)
-    batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
-                              meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
-                                    "baseline_snapshot": base_name, "touched_params": sorted(touched),
-                                    "amount": float(amount)},
-                              ownership=batch_ownership)
+    # Registration can have succeeded when the Console response fails. Keep
+    # the active take and its files, and tell the caller where to recover.
+    try:
+        st = store if store is not None else get_takes_store()
+        batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
+                                  meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
+                                        "baseline_snapshot": base_name, "touched_params": sorted(touched),
+                                        "amount": float(amount)},
+                                  ownership=_capture_client_ownership(client))
+        console_takes = st.console_takes_payload()
+    except Exception as exc:
+        status = sound_design.patch_progress(base_name, acknowledged)
+        raise RuntimeError(f"{exc} {status} Check the Takes panel before generating more takes.") from exc
     result: dict[str, Any] = {
         "ok": True,
         "batch_id": batch["batch_id"],
@@ -2146,7 +2154,7 @@ def generate_plugin_variations(
         "restored_params": 0,
         "active_take_id": batch["takes"][-1]["take_id"],
         "takes": batch["takes"],
-        "console_takes": st.console_takes_payload(),
+        "console_takes": console_takes,
         "console": _console_meta(),
         "warnings": list(dict.fromkeys(warnings)),
         "next_steps": [

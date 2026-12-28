@@ -96,6 +96,7 @@ if __name__ == "__main__":
     group.add_argument("--recovery", action="store_true", help="Exercise unavailable controls and partial operations")
     group.add_argument("--display", action="store_true", help="Distinguish accepted writes from display failures")
     group.add_argument("--readback", action="store_true", help="Restore after display and variation failures")
+    group.add_argument("--progress", action="store_true", help="Check post-edit receipts and recovery snapshots")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -121,6 +122,10 @@ if __name__ == "__main__":
                  "test_bridge_handlers.py::test_variation_display_recovery",
                  "test_r4_render_kit_var_fixes.py::test_plugin_variations_dry_run_is_pure_and_real_run_tags_baseline_and_restores")
         refs = [BASE, "ecef5bc", "835c70c", args.head]
+    if args.progress:
+        cases = ("test_sound_design.py::test_post_edit_recovery_names_backup_and_writes",
+                 "test_sound_design.py::test_interrupted_edit_recovery")
+        refs = [BASE, "d4c0266", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

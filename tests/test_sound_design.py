@@ -675,3 +675,114 @@ def test_missing_setter_confirmations_are_not_retried(failure):
         assert receipt["failed_count"] == int(failure == "inner")
         assert receipt["unconfirmed_count"] == int(failure == "truncated")
     assert client.call_batch.call_count == 2
+
+
+def _session_synth(tmp_path, monkeypatch):
+    class TrackedSynth(FakeSynthClient):
+        def __init__(self):
+            super().__init__()
+            self.writes = []
+            self.params = [dict(idx=i, name=n, value=.2, value_string="0.2")
+                           for i, n in enumerate(("Filter 1 Cutoff", "Filter 1 Resonance"))]
+
+        def call_batch(self, actions):
+            replies = super().call_batch(actions)
+            self.writes.extend(p for a, p in actions if a == "plugins.setParam")
+            return replies
+
+    client = TrackedSynth()
+    store = variations.TakesStore()
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setattr(variations, "get_takes_store", lambda: store)
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    monkeypatch.setattr(plugin_tools.tempfile, "gettempdir", lambda: str(tmp_path))
+    return client, store
+
+
+def _session_action(action, **kwargs):
+    args = {
+        "shape_sound": dict(index=0, intent="brighter"),
+        "design_to_target": dict(channel=0, intent="bright_lead", max_iterations=1),
+        "variations": dict(index=0, count=2),
+    }[action]
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            return await mcp.call_tool("fl_plugins", {"action": action, "args": {**args, "dry_run": False, **kwargs}})
+
+    return run(exercise)
+
+
+@pytest.mark.parametrize("action", ["shape_sound", "variations", "design_to_target"])
+@pytest.mark.parametrize("fault", ["label", "name"])
+def test_post_edit_recovery_names_backup_and_writes(tmp_path, monkeypatch, action, fault):
+    from fl_studio_mcp import live_audio
+
+    client, store = _session_synth(tmp_path, monkeypatch)
+    if action == "design_to_target":
+        client.params = _serum_inventory()
+    auditions = []
+
+    def audition(*args, **kwargs):
+        auditions.append(len(client.writes))
+        if len(auditions) == 2:
+            if fault == "label":
+                client.params[1]["name"] = "Master Gain"
+            else:
+                client.plugin_name = "Different"
+        return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90., sub_ratio=.35,
+                    high_ratio=.12, crest_db=7., stereo_width=.2, spectral_peakiness=.1)
+
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+    monkeypatch.setattr(live_audio, "capture_live", audition)
+    reply = _session_action(action, **({} if action == "design_to_target" else {"audition": True}))
+    assert len(auditions) == 2 and len(client.writes) == auditions[-1] > 0
+    if action != "design_to_target":
+        assert len(client.writes) == (2 if action == "shape_sound" else 4)
+    assert reply.is_error or not reply.structured_content["ok"]
+    assert not store.list_takes()
+    pattern = {"shape_sound": "pre-shape-*", "variations": "*_base", "design_to_target": "pre-design-*"}[action]
+    path, = (tmp_path / "patches").glob(pattern + ".json")
+    text = reply.content[0].text
+    assert "no edits applied" not in text.lower()
+    assert path.stem in text and f"{len(client.writes)} acknowledged" in text, text
+    assert ("layout" if fault == "label" else "Different") in text
+    assert sound_design.load_patch_snapshot(path.stem)["plugin"] == "Serum"
+
+
+@pytest.mark.parametrize("stage", ["audition", "second_snapshot", "registered"])
+def test_interrupted_edit_recovery(tmp_path, monkeypatch, stage):
+    client, store = _session_synth(tmp_path, monkeypatch)
+    if stage == "audition":
+        def listen(*args, **kwargs):
+            if client.writes:
+                raise RuntimeError("interruption")
+            return {"ok": True}
+
+        monkeypatch.setattr(sound_design, "audition_channel_sound", listen)
+        reply = _session_action("shape_sound", audition=True)
+    else:
+        original = sound_design.save_patch_snapshot
+
+        def save(client, name, **kwargs):
+            if stage == "second_snapshot" and name.endswith("_v2"):
+                raise RuntimeError("interruption")
+            return original(client, name, **kwargs)
+
+        monkeypatch.setattr(sound_design, "save_patch_snapshot", save)
+        if stage == "registered":
+            monkeypatch.setattr(store, "console_takes_payload", Mock(side_effect=RuntimeError("interruption")))
+        reply = _session_action("variations", audition=False)
+    assert reply.is_error
+    text = reply.content[0].text
+    assert "interruption" in text and "no edits applied" not in text.lower()
+    pattern = "pre-shape-*" if stage == "audition" else "*_base"
+    path, = (tmp_path / "patches").glob(pattern + ".json")
+    assert path.stem in text and f"{2 if stage == 'audition' else 4} acknowledged" in text
+    if stage == "second_snapshot":
+        assert [p["value"] for p in client.params] == [.2, .2]
+        assert "reset writes were acknowledged" in text
+    else:
+        assert client.params[0]["value"] != .2
+    assert len(store.list_takes()) == (2 if stage == "registered" else 0)
