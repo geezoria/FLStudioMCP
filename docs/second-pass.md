@@ -104,6 +104,10 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --readback
 .venv/Scripts/python.exe scripts/check_session_regressions.py --progress
 .venv/Scripts/python.exe scripts/check_session_regressions.py --presentation
+.venv/Scripts/python.exe scripts/check_session_regressions.py --units
+.venv/Scripts/python.exe scripts/check_session_regressions.py --semantic
+.venv/Scripts/python.exe scripts/check_session_regressions.py --capture
+.venv/Scripts/python.exe scripts/check_session_regressions.py --builtin-eq
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -134,6 +138,7 @@ Measure-Session patch --held --previous 8c1fd97
 Measure-Session checkpoint --previous 8c1fd97
 Measure-Session checkpoint --held --previous 8c1fd97
 $owned = Get-Process FL64
+.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --builtin-eq
 .venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --synth 4
 Measure-Session checkpoint --previous 6af2de7
 Measure-Session checkpoint --held --previous 6af2de7
@@ -241,10 +246,10 @@ work. The unchanged values of omitted controls do not prove they were restored.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These nine modes pass 18/142 on #44 and 142/142 on 4003e8a. The default 29 are already part of
+These thirteen modes pass 24/185 on #44 and 185/185 on e4b1162. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -362,6 +367,47 @@ Use them to verify behavior, not to predict real-world failure rates.
   produce two warnings. On live FL we simulated a display failure during
   backup and a missing file during each attachment attempt. Both edits
   succeeded, both warnings reached the caller and both takes remained.
+* `--units` passed 4/16 on #44, 2/16 on 37ed74a and 16/16 on 6077b5e.
+  A failed display on a readable normalized control could make an EQ fit
+  assume zero dB. With a 2.5 dB limit, Band 7 moved from +6 to −2.5 dB.
+  A flagged unit failure now costs one extra read of that slot. A persistent
+  failure or transport exception stops the edit. The old defaults for
+  absent controls or unrecognized displays without an error remain. With
+  real stock effects, suppressing the first displayed level in the returned
+  data led to +3.5 dB and suppressing both left +6 dB, with and without
+  calibrated widths. Each trial restored and compared the mixer checkpoint.
+* `--semantic` passed 2/12 on #44 and 37ed74a, 10/12 on 278f3cc and
+  12/12 on 43edcc5. Semantic shaping now spends an extra exchange per
+  31 acknowledged normalized controls to verify the result. A write echo
+  of 0.8 with a simulated stepped control settling at 0.75 was correctly
+  reported as unverified. A first live run also reported a false negative.
+  EQ 2 stored 0.8000030517578125 for 0.8. Five other frequencies all landed
+  on the nearest 1/65536 step. The check now accepts that exact step or an
+  absolute difference within 0.000001. Adjacent steps and larger off-grid
+  drift still fail. The caller receives the observed value to six decimals.
+  This tolerance applies only to post-write verification. Pre-edit checks
+  still compare original values at full precision.
+* `--capture` passed 0/6 on #44 and 37ed74a and 6/6 on 278f3cc.
+  With the second WAV held open under Windows, the actual MCP response
+  preserved the interrupted capture, both writes and the recovery patch.
+  A cleanup failure logs the filename. A locked file can remain on disk.
+  The test releases the handle and removes its file. Losing both recordings
+  at note-off now produces two warnings even before attachment construction.
+* The full live suite at 43edcc5 returned 10 Hz for an 880 Hz built-in EQ
+  edit (185 passed, one failed, one inapplicable). The handler was unchanged
+  since #44. The separate `--builtin-eq` live check repeats ten targets twelve
+  times on insert 1 and verifies the original band after restoration. Three
+  writes stayed wrong on both subsequent reads. At zero-based positions
+  61, 80 and 119 the requested frequencies were 50, 880 and 620 Hz.
+  The observed values were 10, 16,000 and 16,000 Hz respectively.
+  With the e4b1162 bridge in a fresh copy, all 120 reads were within 1 Hz
+  (maximum error 0.342 Hz). These are repeated observations in two sessions,
+  not independent failure rates. To repeat, deploy each bridge separately
+  with FL closed and run the live command above on its own scratch project.
+  A simulated partial refresh during the old frequency probes also left
+  endpoint values, 0/9 passes on #44 and 43edcc5 against 9/9 on e4b1162.
+  FL 26.2 now uses the calibrated inverse directly. The old synchronous
+  curve search and normalized writes remain available on older versions.
 * In three real wake-only trials per version, resolving the channel after idle
   succeeded 0 → 3 times and numeric lookup succeeded 3 → 3. A subsequent lookup
   of the default insert also improved 0 → 3. Only the channel is the first idle
@@ -386,7 +432,8 @@ Use them to verify behavior, not to predict real-world failure rates.
   the disposable instance we restored and verified the original bridge and
   Piano Roll state byte-for-byte. No MIDI or client configuration was changed.
   Refresh the bridge with `fl_setup(action="update_bridge")` for strict slot
-  reads and in-callback guards. Older bridges ignore optional setter arguments.
+  reads, in-callback guards and the FL 26.2 built-in EQ fix. Older bridges
+  ignore optional setter arguments.
   No live macOS or FL 2024/25 validation.
 
 
@@ -637,6 +684,17 @@ exchange counts in all twelve live triples vs d4c0266. A separate evaluator
 confirmed all 300 suggestions, the 18-call replay and 6/10 trial outcomes
 at d4c0266.
 
+A ninth review at 37ed74a independently checked all 16 archived primary
+comparisons, 142 safety checks, 599 selected tests and 116 extra audio
+comparisons. It reproduced editing at 639 [638–655] → 162 [159–187] ms
+and the house sketch at 2,883 [2,798–2,995] → 2,210 [2,130–2,251] ms
+(7/7 both). Creation alone missed at −13.7%. It blocked on the EQ step
+limit, unverified semantic writes and locked files and found a preexisting
+warning gap at note-off. The three new modes above cover these cases.
+An independent evaluator matched all 300 search suggestions, response
+sizes, tokens, errors and ten original decisions across three triples
+per scenario against #44 and the first implementation freeze.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -703,13 +761,13 @@ implementation, test and synthetic corpus generator are unchanged from #44.
 The same test passed on Windows. The log does not establish a cause. No
 threshold or test was changed in response.
 
-With the dev environment active and FL closed, the final local split was
-4,502 passed and five skipped, then 24 timing tests passed with the original
-budgets. The unpacked source distribution collected 4,531 tests and passed
+With the dev environment active and FL closed, the local non-timing suite
+passed 4,545 tests and skipped five. All 24 timing tests passed with the
+original budgets. The unpacked source distribution collected 4,574 tests and passed
 its five measurement tests. Both Windows shard filters and timing splits
-combined produced the same 4,531 distinct, case-sensitive test IDs once each.
+combined produced the same 4,574 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 107 new regression tests were added. The first run with
+cases moved and 150 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.

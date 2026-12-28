@@ -22,6 +22,179 @@ def scratch(pid):
         raise RuntimeError("Expected the supplied scratch PID with PassTwoBench.flp open")
 
 
+def check_builtin_eq(pid):
+    """Distinguish late readback from a persistent write to the wrong frequency."""
+    from fl_studio_mcp.bridge_client import get_client
+
+    scratch(pid)
+    client = get_client()
+    before = client.call("mixer.getEQ", track=1)["bands"][0]
+    failures = []
+    errors = []
+    try:
+        for i, hz in enumerate((880, 50, 350, 10, 13400, 16000, 75, 1200, 3200, 620) * 12):
+            scratch(pid)
+            client.call("mixer.setEQBand", track=1, band=0, gain_db=-2.5, freq_hz=hz, bandwidth=.62)
+            band = client.call("mixer.getEQ", track=1)["bands"][0]
+            errors.append(abs(band["freq_hz"] - hz))
+            if errors[-1] >= 1 or abs(band["gain_db"] + 2.5) >= .01 or abs(band["bandwidth"] - .62) >= .01:
+                again = client.call("mixer.getEQ", track=1)["bands"][0]
+                failures.append((i, hz, band["freq_hz"], again["freq_hz"]))
+    finally:
+        scratch(pid)
+        client.call("mixer.setEQBand", track=1, band=0, gain=before["gain"],
+                    frequency=before["frequency"], bandwidth=before["bandwidth"])
+        assert client.call("mixer.getEQ", track=1)["bands"][0] == before
+    print("built-in EQ", len(errors), "writes, max Hz error", max(errors), "failures", failures)
+    assert not failures
+
+
+async def check_fit_and_shape(pid, client, bridge, call):
+    """Run actual stock setters and readbacks. Simulate only unavailable displays and a stepped knob."""
+    import numpy as np
+    import soundfile as sf
+    from fl_studio_mcp import ears_pro, mix_session
+
+    loc = dict(location="mixer", index=1, slot=0)
+    tone = Path(tempfile.gettempdir()) / "fit.wav"
+    sf.write(tone, .2 * np.sin(2 * np.pi * 12500 * np.arange(44100) / 44100), 44100)
+    scratch(pid)
+    mix_session.save("BeforeFit", track_indices=[1])
+    match, = bridge.call("plugins.findParam", **loc, name_contains="Band 7 level")["matches"]
+    send, batch = bridge.call, bridge.call_batch
+
+    def restore():
+        scratch(pid)
+        assert mix_session.restore("BeforeFit")["ok"]
+        assert not mix_session.diff("BeforeFit")["changes"]
+
+    for width in (False, True):
+        scans = []
+
+        def display_failure(actions):
+            scratch(pid)
+            results = batch(actions)
+            for (method, p), reply in zip(actions, results, strict=True):
+                if method == "plugins.params" and p["slot"] == 0 and p.get("limit") == 64:
+                    level = reply["result"]["params"][match["idx"]]
+                    scans.append(level["value_string"])
+                    if len(scans) == 1 or persistent:
+                        level.update(value_string=None, warning="simulated EQ display failure")
+            return results
+
+        try:
+            await call("plugin_set_param_value", **loc, param=match["idx"], target="6 dB")
+            args = dict(audio_path=str(tone), target="house_club", apply=True, master_track=1,
+                        max_step_db=2.5, apply_width=width)
+            for persistent in (True, False):
+                scans.clear()
+                with replace.object(bridge, "call_batch", display_failure):
+                    scratch(pid)
+                    result = await client.call_tool("mixer_fit_eq2_master", args)
+                assert len(scans) == 2 and scans[0] == scans[1], (scans, str(result.content)[:180])
+                actual = ears_pro.read_eq2_limiter_state_live(bridge, 1)["current_bands"][6]["gain_db"]
+                if persistent:
+                    assert result.is_error and "simulated EQ display failure" in result.content[0].text
+                    assert actual == 6.
+                else:
+                    data = result.structured_content
+                    assert not result.is_error and data["ok"], str(result.content)[:300]
+                    assert data["eq"]["bands"][6]["before"]["gain_db"] == 6.
+                    assert actual == 3.5, actual
+                print("PASS EQ width", width, "persistent", persistent, "readback dB", actual, flush=True)
+        finally:
+            restore()
+
+    try:
+        for value in (.134755, .277778, .511125, .713816, .947521):
+            output = await call("plugin_shape_sound", track=1, slot=0, controls={"cutoff": value})
+            change, = output["applied"]
+            actual = (await call("plugin_get_param", **loc, param=change["index"]))["value"]
+            assert actual == round(value * 65536) / 65536 and change["after"] == round(actual, 6)
+        print("PASS five EQ 2 frequency readbacks on the nearest 1/65536 step", flush=True)
+    finally:
+        restore()
+    for stepped in (False, True):
+        writes = []
+
+        def adjust(action, **p):
+            scratch(pid)
+            if action != "plugins.setParam":
+                return send(action, **p)
+            writes.append(p["param"])
+            reply = send(action, **{**p, "value": .75 if stepped else p["value"]})
+            reply.update(value=p["value"], value_string=None, warning="simulated semantic display failure")
+            return reply
+
+        try:
+            with replace.object(bridge, "call", adjust):
+                result = await call("plugin_shape_sound", track=1, slot=0, controls={"cutoff": .8}, failure=stepped)
+            pid_written, = writes
+            actual = (await call("plugin_get_param", **loc, param=pid_written))["value"]
+            row, = result["applied"]
+            assert row["acknowledged"] and row["verified"] == result["all_verified"] == (not stepped)
+            assert actual == (.75 if stepped else round(.8 * 65536) / 65536)
+            assert row["after"] == round(actual, 6)
+            assert "simulated semantic display failure" in result["warnings"]
+            print("PASS semantic cutoff, requested .8, actual", row["after"], "verified", row["verified"], flush=True)
+        finally:
+            restore()
+
+
+async def check_locked_capture(pid, synth, client, call):
+    from fl_studio_mcp import live_audio, sound_design
+
+    capture = live_audio.capture_live
+    locked = []
+    paths = []
+
+    def interrupt(*args, **kwargs):
+        scratch(pid)
+        result = capture(*args, **kwargs)
+        paths.append(kwargs["output_path"])
+        if len(paths) == 2:
+            locked.append(paths[-1].open("rb"))
+            raise RuntimeError("interrupted during second recording")
+        return result
+
+    try:
+        with replace.object(live_audio, "capture_live", interrupt):
+            scratch(pid)
+            reply = await client.call_tool("plugin_shape_sound", dict(
+                index=synth, intent="brighter", audition=True, dry_run=False,
+            ))
+        text = reply.content[0].text
+        assert reply.is_error and "interrupted during second recording" in text, text
+        assert "pre-shape-brighter-" in text and "2 acknowledged" in text
+        assert locked and not paths[0].exists() and paths[1].is_file()
+    finally:
+        for handle in locked:
+            handle.close()
+        for path in paths:
+            path.unlink(missing_ok=True)
+        await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
+    await call("plugin_patch_morph", action="snapshot", name="AfterLock", index=synth)
+    assert sound_design.load_patch_snapshot("AfterLock")["params"] == sound_design.load_patch_snapshot("Osc")["params"]
+    print("PASS recovery from interrupted recording under a real Windows file lock", flush=True)
+
+    def disappear(*args, **kwargs):
+        scratch(pid)
+        result = capture(*args, **kwargs)
+        path = kwargs["output_path"]
+        assert path.is_file() and path.stat().st_size
+        path.unlink()
+        return result
+
+    try:
+        with replace.object(live_audio, "capture_live", disappear):
+            output = await call("plugin_shape_sound", index=synth, intent="brighter", audition=True, dry_run=False)
+        assert output["applied_count"] == 2 and len(output["warnings"]) == 2
+        assert not output["audition_before"]["ok"] and not output["audition_after"]["ok"]
+    finally:
+        await call("plugin_patch_morph", action="restore", name="Osc", index=synth, dry_run=False)
+    print("PASS both missing recordings reported after real FL captures", flush=True)
+
+
 async def check_shape_recovery(pid, synth, client, bridge, call, baseline):
     """Keep actual FL reads, edits and undo. Inject faults only in returned metadata."""
     from fl_studio_mcp import sound_design
@@ -118,6 +291,7 @@ async def check(pid, synth=None):
             assert restored["ok"], restored
         assert before == await call("mixer_track_info", track=1)
         print("PASS unknown arguments, checkpoint, diff and verified restore", flush=True)
+        await check_fit_and_shape(pid, client, bridge, call)
 
         sound_design.save_patch_snapshot(bridge, "EQ2", **loc)
         patch = sound_design.load_patch_snapshot("EQ2")
@@ -229,6 +403,7 @@ async def check(pid, synth=None):
             saved = await call(patch_tool, action="snapshot", name="Osc", **target)
             assert saved["plugin"].lower() == "3x osc"
             baseline = sound_design.load_patch_snapshot("Osc")
+            await check_locked_capture(pid, synth, client, call)
             await check_shape_recovery(pid, synth, client, bridge, call, baseline)
             # Fail the second save after real writes. Ask FL to reject rollback
             # by passing a stale expectation, then restore the verified original.
@@ -340,6 +515,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch-pid", type=int, required=True)
     parser.add_argument("--synth", type=int, help="3x Osc index to exercise with FL-only capture")
+    parser.add_argument("--builtin-eq", action="store_true", help="Only repeat 120 built-in EQ writes and restore")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Use normal Python mode to keep all assertions")
@@ -348,4 +524,7 @@ if __name__ == "__main__":
         for key in ("STATE_DIR", "CHECKPOINT_DIR", "PATCH_STORE_DIR", "PLUGIN_MAP_CACHE"):
             os.environ["FLMCP_" + key] = str(Path(folder) / key)
         os.environ["FLMCP_JOURNAL_PERSIST"] = "0"
-        asyncio.run(check(args.scratch_pid, args.synth))
+        if args.builtin_eq:
+            check_builtin_eq(args.scratch_pid)
+        else:
+            asyncio.run(check(args.scratch_pid, args.synth))
