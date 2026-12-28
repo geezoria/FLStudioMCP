@@ -114,6 +114,8 @@ if __name__ == "__main__":
     group.add_argument("--design-rollback", action="store_true", help="Verify automatic rollback before cleanup")
     group.add_argument("--coupled", action="store_true", help="Check all controls after a coupled plugin rollback")
     group.add_argument("--ceiling", action="store_true", help="Require exact Master ceiling rollback")
+    group.add_argument("--dispatch", action="store_true", help="Separate failed design checks from sent writes")
+    group.add_argument("--master-layout", action="store_true", help="Check all limiter addresses before probing")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -201,6 +203,10 @@ if __name__ == "__main__":
     if args.ceiling:
         cases = ("test_mix_plugin_recovery.py::test_exact_ceiling",)
         refs = [BASE, "77b125f", args.head]
+    if args.dispatch or args.master_layout:
+        case = "test_design_dispatch" if args.dispatch else "test_master_layout"
+        cases = ("test_mix_plugin_recovery.py::" + case,)
+        refs = [BASE, "6433d8e", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

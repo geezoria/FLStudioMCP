@@ -455,3 +455,129 @@ def test_exact_ceiling(monkeypatch, rack, case, route):
         assert rack.values == [initial], (resets, result)
         assert result["rolled_back_to_best"] and result["ok"] == (route != "exception"), result
     assert resets == [initial]
+
+
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("case", [
+    "invalid", "timeout", "manual", "sibling", "after-best", "lost-ack", "missing-ack",
+    "invalid-after", "persistent", "changed-after",
+])
+def test_design_dispatch(monkeypatch, tmp_path, rack, display, case):
+    """Only setters sent to the bridge can require a compensating write."""
+    rack.name, rack.display = "Serum", display
+    rack.labels = ["Filter 1 Cutoff", "Unmapped Widget"]
+    rack.values = [.25, .41]
+    original, batch = rack.call, rack.call_batch
+    armed = False
+    heard_reads = 0
+    faults, heard = [], []
+
+    def call(action, **p):
+        nonlocal armed, heard_reads
+        if action == "project.saveUndo":
+            armed = True
+        reply = original(action, **p)
+        if action != "plugins.params" or not armed:
+            return reply
+        if len(heard) == 2:
+            heard_reads += 1  # first readback, then preflight of the next edit
+        if case in ("invalid-after", "persistent", "changed-after") and rack.writes:
+            if case == "persistent" or rack.values[0] != .25:
+                reply["params"][1]["value"] = -1
+                if case == "changed-after":
+                    reply["params"][1]["name"] = "Different"
+                faults.append(case)
+        elif not faults and (case in ("timeout", "manual", "invalid", "sibling")
+                             or case == "after-best" and heard_reads == 2):
+            faults.append(case)
+            if case in ("manual", "after-best"):
+                rack.values[0] = .33
+            if case == "timeout":
+                raise TimeoutError("no response to preflight")
+            if case == "sibling":
+                reply["params"][1]["name"] = "Different"
+            else:
+                reply["params"][1]["value"] = -1
+        return reply
+
+    def send(actions):
+        response = batch(actions)
+        if not faults and actions[0][0] == "plugins.setParam" and case in ("lost-ack", "missing-ack"):
+            faults.append(case)
+            if case == "lost-ack":
+                raise TimeoutError("no response to dispatched write")
+            return []
+        return response
+
+    def write(v, i, *args):
+        rack.writes.append((i, v))
+        rack.values[i] = v
+        if case in ("invalid", "timeout", "sibling"):
+            rack.values[1] = 1 - v
+
+    def audition(*args, **kwargs):
+        heard.append(rack.values.copy())
+        better = case == "after-best" and len(heard) == 2
+        return dict(ok=True, silent=False, centroid_hz=1500. if better else 500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(rack, "call_batch", send)
+    result = run_design(monkeypatch, tmp_path, rack, write, audition, 2 if case == "after-best" else 1)
+    assert faults, (case, result)
+    if case in ("lost-ack", "missing-ack", "invalid-after", "persistent", "changed-after"):
+        assert not result["ok"] and result["backup_snapshot"]
+        if case == "changed-after":
+            assert len(rack.writes) == 1 and not result["rolled_back_to_best"]
+            return
+        assert len(rack.writes) == 2 and rack.writes[-1] == (0, .25)
+        assert rack.values == heard[0]
+        assert result["rolled_back_to_best"] == (case != "persistent")
+        if case == "persistent":
+            assert result["rollback_error"]
+    else:
+        assert len(rack.writes) == int(case == "after-best"), (rack.writes, rack.values, result)
+        assert rack.values == ([.33, .41] if case in ("manual", "after-best") else heard[0])
+        assert not result["ok"] and result["apply_error"] and not result["rolled_back_to_best"]
+        assert not result["history"][-1]["applied_changes"]
+
+
+@pytest.mark.parametrize("peak", [.9, -1.5])
+@pytest.mark.parametrize("case", ["first", "preflight", "renamed-back", "tail", "stable", "stable-tail"])
+def test_master_layout(monkeypatch, rack, peak, case):
+    """A full mix must not probe a slot its own checkpoint would refuse to restore."""
+    rack.track = 0
+    rack.labels = ["Limiter ceiling"] + [""] * (511 if case.endswith("tail") else 0) + ["Drive"]
+    rack.values = [.5] + [.4] * (len(rack.labels) - 1)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *_: f"{rack.values[0]*10-5:.3f} dB")
+    measured, probes = [], []
+    original = rack.call
+
+    def call(action, **p):
+        if action == "plugins.setParamValue":
+            probes.append(p)
+        if case == "preflight" and action == "plugins.params" and len(measured) == 1:
+            if measured[0]:
+                rack.labels[-1] = "Gain"
+            measured[0] = True
+        if case == "renamed-back" and action == "mixer.checkpointTrack" and not measured:
+            rack.labels[-1] = "Gain"
+        return original(action, **p)
+
+    def report(*args):
+        measured.append(False)
+        if case in ("first", "tail"):
+            rack.labels[-1] = "Gain"
+        if case == "renamed-back":
+            rack.labels[-1] = "Drive"
+        return {"integrated_lufs": -9., "true_peak_dbtp": .5 if len(measured) == 1 else peak}
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(loudness, "report", report)
+    result = rack.tools["mixer_converge_mix"](mode="full", max_iterations=1, dry_run=False)
+    if case.startswith("stable"):
+        assert probes and rack.writes and len(measured) == 2
+        assert rack.values[0] == .5 if peak > 0 else rack.values[0] < .45
+    else:
+        assert not probes and not rack.writes, (case, rack.values[0], len(rack.writes), result)
+        assert rack.values[0] == .5 and not result["ok"] and result["error"]
