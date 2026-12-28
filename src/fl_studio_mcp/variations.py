@@ -1941,10 +1941,11 @@ def restore_snapshot(client: Any, name: str, *, index: int, slot: int = -1, loca
     from . import sound_design
 
     snap = sound_design.load_patch_snapshot(name)
-    sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
+    target = sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
     changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
     client.call("project.saveUndo", name=undo_name or f"fLMCP restore patch {snap.get('name')}")
-    applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
+    applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
+                                               changes=changes, target=target)
     failed = [r for r in applied if not r.get("ok")]
     return {"ok": not failed, "name": snap.get("name"), "applied_count": len(applied), "failed": len(failed)}
 
@@ -2058,10 +2059,10 @@ def generate_plugin_variations(
     def _restore_baseline() -> int:
         if not touched:
             return 0
-        sound_design.check_patch_target(client, baseline, **loc)
+        target = sound_design.check_patch_target(client, baseline, **loc)
         reset = [{"param": p, "after": base_values[p]} for p in sorted(touched)]
         applied_reset = sound_design.apply_param_changes(
-            client, index=index, slot=slot, location=location, changes=reset,
+            client, **loc, changes=reset, target=target,
         )
         failed_reset = [r for r in applied_reset if not r.get("ok")]
         if failed_reset:
@@ -2081,13 +2082,14 @@ def generate_plugin_variations(
             resets = [{"param": p, "after": base_values[p]} for p in sorted(touched - planned)]
             touched |= planned
             applied = sound_design.apply_param_changes(
-                client, index=index, slot=slot, location=location,
+                client, **loc, target=sound_design.PluginTarget.from_map(mapped),
                 changes=[{"param": c["param"], "after": c["after"]} for c in changes] + resets)
             failed = [r for r in applied if not r.get("ok")]
             if failed:
-                warnings.append(f"v{i}: {len(failed)} parameter writes failed")
+                raise ValueError(f"v{i}: {len(failed)} parameter writes failed. "
+                                 f"Check baseline {base_name!r}. {failed[0].get('error')}")
             snap_name = _tagged_snap_name(f"_{tag}_v{i}")
-            sound_design.save_patch_snapshot(client, snap_name, index=index, slot=slot, location=location)
+            sound_design.save_patch_snapshot(client, snap_name, **loc, expected_patch=baseline)
             top = sorted(changes, key=lambda c: abs(c["delta"]), reverse=True)[:6]
             take = {
                 "label": f"{plugin} v{i}",
@@ -2104,6 +2106,8 @@ def generate_plugin_variations(
                 },
             }
             take["audio_path"] = _capture(capture_fn, take, out_dir, warnings)
+            if i == count and capture_fn is not None:
+                sound_design.check_patch_target(client, baseline, **loc)
             takes.append(take)
     except Exception:
         try:

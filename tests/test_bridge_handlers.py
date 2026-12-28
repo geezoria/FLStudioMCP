@@ -1410,6 +1410,29 @@ def test_unreadable_slot_never_becomes_an_empty_checkpoint(tmp_path, monkeypatch
     assert mix_session.restore("Original")["changes"] == []
 
 
+@pytest.mark.parametrize("mismatch", ["name", "count", "label", "slot"])
+def test_last_moment_replacement_rejected_inside_callback(monkeypatch, mismatch):
+    writes = []
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((1, 0, False), None))
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda *args: True)
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *args: "Synth")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *args: 33)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *args: "Master Vol")
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda *args: writes.append(args))
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 0x70001F00, raising=False)
+    monkeypatch.setattr(bridge.general, "processRECEvent", lambda *args: writes.append(args))
+    params = dict(index=1, slot=0, param=32, value=.95, expected_name="Synth",
+                  expected_count=33, expected_label="Master Vol")
+    if mismatch == "slot":
+        action, params = "mixer.setSlot", dict(track=1, slot=0, expected_name="EQ", enabled=False)
+    else:
+        action = "plugins.setParam"
+        params["expected_" + mismatch] = {"name": "Other", "count": 34, "label": ""}[mismatch]
+    with pytest.raises(ValueError, match="changed"):
+        bridge._execute(action, params)
+    assert writes == []
+
+
 # ---- project load, changed flag, browser, snap and step edit ------------------
 
 @pytest.mark.parametrize("action,params", [

@@ -3666,13 +3666,13 @@ class ConsoleServer:
                 sa = sound_design.load_patch_snapshot(str(snapshot_a))
                 sb = sound_design.load_patch_snapshot(str(snapshot_b))
                 client = get_client()
-                sound_design.check_patch_target(client, sa, sb, index=index, slot=slot, location=location)
+                target = sound_design.check_patch_target(client, sa, sb, index=index, slot=slot, location=location)
                 plan = sound_design.plan_morph_patches(sa, sb, t=t_val, lock_groups=lock_groups)
                 if dry_run or not plan["changes"]:
                     return {**plan, "dry_run": dry_run, "action": "morph"}
                 client.call("project.saveUndo", name=f"fLMCP morph {snapshot_a}->{snapshot_b} ({t_val:.2f})")
                 applied = sound_design.apply_param_changes(
-                    client, index=index, slot=slot, location=location, changes=plan["changes"],
+                    client, index=index, slot=slot, location=location, changes=plan["changes"], target=target,
                 )
                 out = {
                     **plan,

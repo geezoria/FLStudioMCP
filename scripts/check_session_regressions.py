@@ -38,6 +38,11 @@ BOUNDS = (
     "test_sound_design.py::test_patch_requires_identity_before_any_undo_or_write",
 )
 SLOTS = ("test_bridge_handlers.py::test_unreadable_slot_never_becomes_an_empty_checkpoint",)
+WRITES = (
+    "test_sound_design.py::test_swap_between_write_batches_stops_before_replacement",
+    "test_sound_design.py::test_terminal_capture_cannot_claim_a_replacement_plugin",
+    "test_bridge_handlers.py::test_last_moment_replacement_rejected_inside_callback",
+)
 
 
 def run(ref, folder, cases):
@@ -79,6 +84,7 @@ if __name__ == "__main__":
     group.add_argument("--followup", action="store_true", help="Include the second review and its intermediate commits")
     group.add_argument("--bounds", action="store_true", help="Check callback work and blank plugin identity")
     group.add_argument("--slots", action="store_true", help="Reject incomplete FX racks in the actual bridge")
+    group.add_argument("--writes", action="store_true", help="Exercise mid-restore and final audition changes")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -87,6 +93,9 @@ if __name__ == "__main__":
         refs = [BASE, "8c1fd97", args.head]
     if args.slots:
         cases = SLOTS
+        refs = [BASE, "6af2de7", args.head]
+    if args.writes:
+        cases = WRITES
         refs = [BASE, "6af2de7", args.head]
     results = []
     for ref in refs:

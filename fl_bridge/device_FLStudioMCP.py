@@ -1736,6 +1736,8 @@ def h_mixer_set_slot(p):
     """Turn one FX slot on or off and/or set its Mix (dry/wet) knob, 0..1."""
     tr = _mixer_track(p["track"])
     slot = _check_slot(tr, p["slot"])
+    if "expected_name" in p and plugins.getPluginName(tr, slot, 0, False) != p["expected_name"]:
+        raise ValueError("FX changed before restore on track %d slot %d" % (tr, slot))
     enabled = p.get("enabled")
     mix = p.get("mix")
     mute_ev = None
@@ -2328,6 +2330,15 @@ def h_plugins_set_param(p):
         return error
     idx, slot, ug = target
     pid = int(p["param"]); v = float(p["value"])
+    # Optional action arguments for checked restores. Recheck on FL's MIDI
+    # callback, since the UI can replace an effect after the last server read.
+    if "expected_name" in p:
+        if plugins.getPluginName(idx, slot, 0, ug).strip() != p["expected_name"].strip():
+            raise ValueError("Plugin changed before writing parameter %d" % pid)
+        if "expected_count" in p and plugins.getParamCount(idx, slot, ug) != p["expected_count"]:
+            raise ValueError("Plugin parameter count changed before writing parameter %d" % pid)
+        if "expected_label" in p and plugins.getParamName(pid, idx, slot, ug).strip() != p["expected_label"].strip():
+            raise ValueError("Plugin layout changed before writing parameter %d" % pid)
     # setParamValue(value, paramIndex, index, slotIndex, pickupMode, useGlobalIndex)
     # — pickupMode comes BEFORE useGlobalIndex; keep pickup off (0).
     plugins.setParamValue(v, pid, idx, slot, 0, ug)

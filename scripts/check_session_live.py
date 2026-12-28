@@ -47,10 +47,22 @@ async def check(pid, synth=None):
         before = await call("mixer_track_info", track=1)
         await call("mixer_mute", track=1, mute=not before["is_muted"], failure=True)
         assert before == await call("mixer_track_info", track=1)
+        bridge = bridge_client.get_client()
+        loc = dict(index=1, slot=0, location="mixer")
         mix_session.save("Scratch", track_indices=[1, 2, 3, 4])
         try:
+            scratch(pid)
+            rejected = bridge.call_batch([
+                ("plugins.setParam", dict(**loc, param=0, value=.345, expected_name="wrong plugin")),
+                ("mixer.setSlot", dict(track=1, slot=1, enabled=False, expected_name="wrong FX")),
+            ])
+            assert len(rejected) == 2 and all(not row["ok"] and "changed" in row["error"] for row in rejected)
+            assert not mix_session.diff("Scratch")["changes"]
+            await call("mixer_set_slot", track=1, slot=1, enabled=False)
+            await call("plugin_set_param", **loc, param=0, value=.345)
             await call("mixer_mute", track=1, muted=not before["is_muted"])
-            assert mix_session.diff("Scratch")["changes"]
+            fields = [r["field"] for r in mix_session.diff("Scratch")["changes"]]
+            assert "slots.1.enabled" in fields and any(f.startswith("slots.0.params.0.") for f in fields), fields
         finally:
             scratch(pid)
             restored = mix_session.restore("Scratch")
@@ -58,8 +70,6 @@ async def check(pid, synth=None):
         assert before == await call("mixer_track_info", track=1)
         print("PASS unknown arguments, checkpoint, diff and verified restore", flush=True)
 
-        bridge = bridge_client.get_client()
-        loc = dict(index=1, slot=0, location="mixer")
         sound_design.save_patch_snapshot(bridge, "EQ2", **loc)
         patch = sound_design.load_patch_snapshot("EQ2")
         mapped = sound_design.map_plugin_controls(bridge, **loc)
@@ -82,6 +92,13 @@ async def check(pid, synth=None):
         assert other["layout_sha256"] == patch["layout_sha256"]
         args = dict(action="morph", snapshot_a="EQ2", snapshot_b="EQ2-copy", **loc)
         assert (await call(patch_tool, **args))["dry_run"]
+        morphed = await call(patch_tool, dry_run=False, **args)
+        assert morphed["applied_count"] == patch["param_count"]
+        # A morph rounds even identical endpoints to four decimal places.
+        await call(patch_tool, action="snapshot", name="EQ2-morph", **loc)
+        actual = sound_design.load_patch_snapshot("EQ2-morph")["params"]
+        assert all(abs(actual[str(c["param"])] - c["after"]) < .0001 for c in morphed["changes"])
+        await call(patch_tool, action="restore", name="EQ2", dry_run=False, **loc)
         other["layout_sha256"] = "0" * 64
         path.write_text(json.dumps(other), encoding="utf-8")
         await call(patch_tool, dry_run=False, failure=True, **args)

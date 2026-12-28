@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 
 def checked_batch(client, actions):
@@ -24,6 +25,58 @@ def validate_param(item, expected):
     if (item.get("idx") != expected or not isinstance(item.get("name"), str)
             or type(value) not in (int, float) or not math.isfinite(value)):
         raise ValueError(f"Could not capture parameter {expected}: {item.get('error') or 'invalid row'}")
+
+
+@dataclass(frozen=True)
+class PluginTarget:
+    """Identity for one operation. Never reuse labels or values across tool calls."""
+
+    name: str
+    total: int | None
+    labels: dict[int, str]
+
+    @classmethod
+    def from_map(cls, mapped):
+        return cls(mapped["plugin"], mapped["param_count"],
+                   {p["idx"]: p["name"] for p in mapped["controls"].values()})
+
+    def guard(self, index):
+        if self.total is None:
+            return {"expected_name": self.name}
+        if index not in self.labels:
+            raise ValueError(f"Unknown parameter {index} in saved plugin layout")
+        return {"expected_name": self.name, "expected_count": self.total,
+                "expected_label": self.labels[index]}
+
+    def recheck_chunk(self, client, loc, chunk):
+        # A long restore spans many FL callbacks. Check the addresses in the
+        # next batch, not the entire synth for every group of 32 writes.
+        if self.total is None:
+            if client.call("plugins.name", **loc).get("name", "").strip() != self.name:
+                raise ValueError("Plugin changed during restore")
+            return
+        indices = sorted({int(c["param"]) for c in chunk})
+        spans = []
+        for i in indices:
+            if not spans or i - spans[-1][0] >= 128:
+                spans.append([i, i])
+            else:
+                spans[-1][1] = i
+        for start in range(0, len(spans), 4):
+            group = spans[start:start + 4]
+            actions = [("plugins.name", loc)]
+            actions.extend(("plugins.params", dict(loc, offset=a, limit=b-a+1)) for a, b in group)
+            identity, *pages = checked_batch(client, actions)
+            if identity.get("name", "").strip() != self.name:
+                raise ValueError("Plugin changed during restore")
+            for (a, b), page in zip(group, pages, strict=True):
+                rows = page.get("params") or []
+                if page.get("total") != self.total or len(rows) != b-a+1:
+                    raise ValueError("Plugin layout changed or read was incomplete")
+                for i, row in enumerate(rows, a):
+                    validate_param(row, i)
+                    if i in self.labels and row["name"].strip() != self.labels[i]:
+                        raise ValueError(f"Plugin layout changed at parameter {i}")
 
 
 def inventories(client, locations, *, limit=None, max_total=None):

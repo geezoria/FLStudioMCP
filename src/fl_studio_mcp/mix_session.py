@@ -238,12 +238,12 @@ def _changes(before, after, *, restoring=False):
                 # plugin still requires FL's UI and remains in the verified diff.
                 if restoring and old and not new and old["enabled"]:
                     add(track, path+".enabled", True, False, "mixer.setSlot",
-                        track=track, slot=int(slot), enabled=False)
+                        track=track, slot=int(slot), enabled=False, expected_name=old["name"])
                 continue
             for field in ("enabled", "mix"):
                 value = new[field]
                 add(track, path+"."+field, old[field], value, "mixer.setSlot" if value is not None else None,
-                    track=track, slot=int(slot), **{field: value})
+                    track=track, slot=int(slot), expected_name=old["name"], **{field: value})
             if not (before["include_plugin_params"] and after["include_plugin_params"]):
                 continue
             for idx in old["params"].keys() | new["params"].keys():
@@ -253,7 +253,8 @@ def _changes(before, after, *, restoring=False):
                     add(track, field, left, right)
                     continue
                 add(track, field+"."+right["name"], left["value"], right["value"], "plugins.setParam",
-                    index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"])
+                    index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"],
+                    expected_name=old["name"], expected_count=len(old["params"]), expected_label=left["name"])
     before_channels, after_channels = before.get("channel_routes"), after.get("channel_routes")
     if before_channels is not None and after_channels is not None:
         for key in sorted(after_channels, key=int):

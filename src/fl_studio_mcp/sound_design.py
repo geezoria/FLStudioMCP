@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import path_guard, paths
-from .plugin_reads import inventories, validate_param
+from .plugin_reads import PluginTarget, inventories, validate_param
 
 # ---------------------------------------------------------------------------
 # Canonical 24-control synth/FX ontology + prioritized matching rules
@@ -559,11 +559,22 @@ def apply_param_changes(
     slot: int,
     location: str,
     changes: list[dict[str, Any]],
+    target: PluginTarget | None = None,
 ) -> list[dict[str, Any]]:
     """Apply normalized plugin parameter edits in chunks of 32 via `call_batch`."""
     results: list[dict[str, Any]] = []
+    loc = dict(index=index, slot=slot, location=location)
+    if target:
+        for change in changes:
+            target.guard(int(change["param"]))  # Validate the whole plan before dispatch.
     for offset in range(0, len(changes), 32):
         chunk = changes[offset : offset + 32]
+        if offset and target:
+            try:
+                target.recheck_chunk(client, loc, chunk)
+            except Exception as exc:
+                raise ValueError(f"Stopped after {offset} of {len(changes)} parameter writes. "
+                                 f"Check the original plugin and undo before retrying. {exc}") from exc
         batch = [
             ("plugins.setParam", {
                 "index": index,
@@ -571,6 +582,7 @@ def apply_param_changes(
                 "value": float(c["after"]),
                 "slot": slot,
                 "location": location,
+                **(target.guard(int(c["param"])) if target else {}),
             })
             for c in chunk
         ]
@@ -585,6 +597,8 @@ def apply_param_changes(
                 "ok": bool(res.get("ok")) and inner_ok,
                 "error": res.get("error") or inner_err,
             })
+        if any(not r["ok"] for r in results[offset:]):
+            break
     return results
 
 
@@ -624,12 +638,17 @@ def save_patch_snapshot(
     mapped_only: bool = False,
     extra_params: dict[int | str, float] | None = None,
     expected_map: dict[str, Any] | None = None,
+    expected_patch: dict[str, Any] | None = None,
     expected_targets: tuple[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe, path = _resolve_confined_patch_path(name, mode="write")
     loc = dict(index=index, slot=slot, location=location)
     plugin_name, total, inventory = _inventory(client, loc)
+    if expected_patch is not None and (
+        plugin_name != expected_patch["plugin"] or _layout(inventory) != expected_patch["layout_sha256"]
+    ):
+        raise ValueError("The plugin layout changed while applying the variation. Check the baseline snapshot.")
     mapped = _control_map(loc, plugin_name, total, inventory)
     if expected_map is not None and any(
         mapped[key] != expected_map[key] for key in ("plugin", "param_count", "controls")
@@ -702,10 +721,11 @@ def load_patch_snapshot(name: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def check_patch_target(client, *snapshots, index: int, slot: int, location: str) -> None:
+def check_patch_target(client, *snapshots, index: int, slot: int, location: str) -> PluginTarget:
     """Validate both morph endpoints against one live inventory before preview or undo."""
     loc = dict(index=index, slot=slot, location=location)
     expected = [s["layout_sha256"] for s in snapshots if "layout_sha256" in s]
+    rows = []
     if expected and hasattr(client, "call_batch"):
         live_name, _, rows = _inventory(client, loc)
         layout = _layout(rows)
@@ -730,11 +750,14 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
     if expected and (not layout or any(value != layout for value in expected)):
         raise ValueError("Plugin parameter layout differs from the saved patch. "
                          "No edits applied. Select the original plugin layout or capture a new snapshot.")
+    labels = {p["idx"]: p["name"] for p in rows} if expected else {}
     for snap in snapshots:
         if extra := snap.get("extra_labels"):
             live = _supplemental_targets(client, loc, {int(i) for i in extra})
             if any(live[int(i)]["name"] != label for i, label in extra.items()):
                 raise ValueError("Supplemental plugin control layout changed. No edits applied.")
+            labels.update({int(i): label.strip() for i, label in extra.items()})
+    return PluginTarget(live_name, len(rows) if expected else None, labels)
 
 
 def list_patch_snapshots(plugin: str | None = None) -> dict[str, Any]:

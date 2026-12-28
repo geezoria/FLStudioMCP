@@ -422,6 +422,17 @@ Unlike the display listing, a failed read of slot occupancy, identity, or an
 available slot control aborts the checkpoint. An empty slot has a specific
 meaning on restore, which may bypass an effect added since the checkpoint.
 Restore verifies the resulting mixer and channel state.
+The existing `plugins.setParam` and `mixer.setSlot` actions accept optional
+expected plugin names. Parameter writes can also check the control count and
+label inside the FL callback. The protocol 2 envelope is unchanged. Refresh
+the installed bridge to enable these checks and strict checkpoint reads.
+
+Patch restores check the full layout once for new snapshots. For writes
+beyond the first 32 controls the server reads the next target addresses again
+before dispatch. On a mismatch, check the original instance and its undo
+history before retrying. Previous batches can already have taken effect.
+Two instances exposing the same name and layout cannot be distinguished
+by these checks. Older snapshots have only the name to check.
 Higher-level mixing engines (`mix_doctor.py`, `mix_balance.py`,
 `mix_converge.py`, `vocal_engine.py`, `ears_pro.py`) build checkpointed
 preview-then-apply workflows for diagnosis, role-based balancing, live stem

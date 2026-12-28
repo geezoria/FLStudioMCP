@@ -1523,9 +1523,15 @@ def register(tools: ToolRegistrar) -> None:
             )
             client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
             applied_legacy = sound_design.apply_param_changes(
-                client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"]
+                client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"],
+                target=sound_design.PluginTarget.from_map(mapped),
             )
             after_audio = capture("after")
+            if audition and eff_location == "channel":
+                sound_design.check_patch_target(
+                    client, sound_design.load_patch_snapshot(backup["name"]),
+                    index=eff_index, slot=eff_slot, location=eff_location,
+                )
             cleanup.pop_all()  # Successful calls return the media paths.
 
         result: dict[str, Any] = {
@@ -1640,12 +1646,13 @@ def register(tools: ToolRegistrar) -> None:
             if not name:
                 raise ValueError("Provide `name` when action='restore'")
             snap = sound_design.load_patch_snapshot(name)
-            sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
+            target = sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
             changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
             if dry_run:
                 return {"ok": True, "dry_run": True, "action": "restore", "name": snap["name"], "plugin": snap["plugin"], "param_count": len(changes)}
             client.call("project.saveUndo", name=f"fLMCP restore patch {snap['name']}")
-            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
+            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
+                                                       changes=changes, target=target)
             return {"ok": all(r["ok"] for r in applied), "dry_run": False, "action": "restore", "name": snap["name"], "applied_count": len(applied), "applied": applied}
 
         if action == "mutate":
@@ -1654,7 +1661,10 @@ def register(tools: ToolRegistrar) -> None:
             if dry_run or not plan["changes"]:
                 return {**plan, "dry_run": dry_run, "action": "mutate"}
             client.call("project.saveUndo", name=f"fLMCP mutate {mapped['plugin']} (seed={seed})")
-            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
+            applied = sound_design.apply_param_changes(
+                client, index=index, slot=slot, location=location, changes=plan["changes"],
+                target=sound_design.PluginTarget.from_map(mapped),
+            )
             return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "mutate", "applied": applied}
 
         if action == "morph":
@@ -1662,12 +1672,13 @@ def register(tools: ToolRegistrar) -> None:
                 raise ValueError("Provide both `snapshot_a` and `snapshot_b` when action='morph'")
             sa = sound_design.load_patch_snapshot(snapshot_a)
             sb = sound_design.load_patch_snapshot(snapshot_b)
-            sound_design.check_patch_target(client, sa, sb, index=index, slot=slot, location=location)
+            target = sound_design.check_patch_target(client, sa, sb, index=index, slot=slot, location=location)
             plan = sound_design.plan_morph_patches(sa, sb, t=t, lock_groups=lock_groups)
             if dry_run or not plan["changes"]:
                 return {**plan, "dry_run": dry_run, "action": "morph"}
             client.call("project.saveUndo", name=f"fLMCP morph {snapshot_a}->{snapshot_b} ({t:.2f})")
-            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
+            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
+                                                       changes=plan["changes"], target=target)
             return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "morph", "applied_count": len(applied), "applied": applied}
 
         raise ValueError(f"Unknown action {action!r}")
@@ -2145,7 +2156,12 @@ def register(tools: ToolRegistrar) -> None:
         def _audition_fn() -> dict[str, Any]:
             if cached_first:
                 return cached_first.pop(0)
-            return _live_audition()
+            measured = _live_audition()
+            if baseline_patch is not None:
+                # The best iteration can also be the last one. No further
+                # write or rollback is guaranteed to validate its identity.
+                sound_design.check_patch_target(client, baseline_patch, **loc)
+            return measured
 
         backup_name: str | None = None
         baseline_patch = None
@@ -2190,9 +2206,10 @@ def register(tools: ToolRegistrar) -> None:
         def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
             # Auditions may take seconds. Never use an old control index on
             # a different layout, even to roll back a failed iteration.
+            target = None
             if baseline_patch is not None:
-                sound_design.check_patch_target(client, baseline_patch, **loc)
-            applied = sound_design.apply_param_changes(client, **loc, changes=changes)
+                target = sound_design.check_patch_target(client, baseline_patch, **loc)
+            applied = sound_design.apply_param_changes(client, **loc, changes=changes, target=target)
             return {"ok": all(r.get("ok", True) for r in applied), "applied": applied}
 
         try:

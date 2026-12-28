@@ -505,3 +505,89 @@ def test_failed_backup_cleans_only_its_own_audition(tmp_path, monkeypatch):
     run(exercise)
     assert other.read_bytes() == b"keep"
     assert list(other.parent.rglob("*.wav")) == [other]
+
+
+@pytest.mark.parametrize("operation", ["restore", "morph", "variation"])
+@pytest.mark.parametrize("replace", ["name", "layout"])
+def test_swap_between_write_batches_stops_before_replacement(tmp_path, monkeypatch, operation, replace):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    count = 2049 if operation == "variation" else 33
+    written = []
+
+    class ClientWithSwap(FakeSynthClient):
+        def call_batch(self, actions):
+            result = super().call_batch(actions)
+            written.extend(p["param"] for a, p in actions if a == "plugins.setParam")
+            if len(written) == 32 and any(a == "plugins.setParam" for a, _ in actions):
+                if replace == "name":
+                    self.plugin_name = "Different"
+                else:
+                    self.params[32]["name"] = "Master Volume"
+                self.params[32]["value"] = .12
+            return result
+
+    client = ClientWithSwap()
+    client.params = [dict(idx=i, value=.95, name=f"Macro {i}") for i in range(count)]
+    client.params[32]["name"] = ""
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    sound_design.save_patch_snapshot(client, "old", index=0)
+
+    async def exercise():
+        args = (dict(action="morph", snapshot_a="old", snapshot_b="old")
+                if operation == "morph" else dict(action="restore", name="old"))
+        async with Client(build_app(toolsets="compact")) as mcp:
+            reply = await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": {
+                "index": 0, "dry_run": False, **args}})
+            assert reply.is_error and "32" in reply.content[0].text
+
+    if operation == "variation":
+        with pytest.raises(ValueError, match="32"):
+            variations.restore_snapshot(client, "old", index=0)
+    else:
+        run(exercise)
+    assert written == list(range(32))
+    assert client.params[32]["value"] == .12
+
+
+@pytest.mark.parametrize("operation", ["shape", "design", "variation"])
+def test_terminal_capture_cannot_claim_a_replacement_plugin(tmp_path, monkeypatch, operation):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    calls = []
+
+    def audition(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 2:
+            client.plugin_name = "Different"
+            for param in client.params:
+                param["value"] = .12
+            return dict(ok=True, silent=False, centroid_hz=3600., attack_ms=10., sub_ratio=.10,
+                        high_ratio=.52, crest_db=10.5, stereo_width=.65, spectral_peakiness=.28)
+        return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90., sub_ratio=.35,
+                    high_ratio=.12, crest_db=7., stereo_width=.2, spectral_peakiness=.1)
+
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+
+    async def exercise():
+        if operation == "shape":
+            action, args = "shape_sound", dict(index=0, intent="brighter", audition=True)
+        else:
+            action, args = "design_to_target", dict(channel=0, intent="bright_lead", max_iterations=1)
+        async with Client(build_app(toolsets="compact")) as mcp:
+            reply = await mcp.call_tool("fl_plugins", {"action": action, "args": {**args, "dry_run": False}})
+            assert reply.is_error or not reply.structured_content["ok"]
+            assert not (reply.structured_content or {}).get("converged")
+            assert "plugin" in str(reply.content).lower()
+
+    if operation == "variation":
+        with pytest.raises(ValueError, match="plugin"):
+            variations.generate_plugin_variations(
+                call_bridge=client, index=0, count=2, store=variations.TakesStore(), capture_fn=audition,
+            )
+    else:
+        run(exercise)
+    assert len(calls) == 2
+    assert all(p["value"] == .12 for p in client.params)

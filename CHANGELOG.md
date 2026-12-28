@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Long patch restores recheck controls between batches. The refreshed bridge also checks the intended FX slot or parameter just before writing. Auditions and variations reject a plugin change during the final capture.
 - The updated FL bridge refuses to save a mixer checkpoint when it cannot read the FX rack reliably. A temporary slot read failure can no longer make an existing effect look like a new one to bypass on restore.
 
 - Bridge installation keeps the file-copy receipt and reports incomplete MIDI setup with recovery steps when a port or controller assignment fails.
