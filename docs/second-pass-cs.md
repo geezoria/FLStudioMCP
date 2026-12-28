@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 280 kontrol prošlo na výchozí verzi 31, po úpravách všech 280.
+Z celkem 355 kontrol prošlo na výchozí verzi 50, po úpravách všech 355.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -116,6 +116,18 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Ruční posun během poslechu | 2/8 | 8/8 | 6 | `Test-Session --precision` |
 | Neplatná normalizovaná hodnota | 2/34 | 34/34 | 32 | `Test-Session --normalized` |
 | Změna dosud nepoužitého ovladače a počet čtení | 3/31 | 31/31 | 28 | `Test-Session --layout` |
+| Obnova mixu při změně efektu nebo chybě čtení | 13/27 | 27/27 | 14 | `Test-Session --limiter` |
+| Ověření hodnoty v Pitcheru a hlášení chyby | 1/28 | 28/28 | 27 | `Test-Session --pitcher` |
+| Rozlišení skutečného kroku Pitcheru od sousedních hodnot | 5/20 | 20/20 | 15 | `Test-Session --speed` |
+
+Na závěr v jednorázovém projektu s prázdným Masterem a insertem 5 spusťte
+`.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix`.
+Test načte Fruity Limiter a Pitcher a ponechá je v projektu. Při vynuceném
+návratu stropu z −1 na 0 dB stačil jediný zápis. Pitcher na FL 26.2.3
+zaokrouhlil rychlost dolů po 1/256 ve všech 31 měřeních. První oprava
+proto chybně zamítla všech pět předvoleb. Po úpravě prošly všechny a
+simulovaný ztracený zápis server rozpoznal. Ověření porovnává skutečnou
+hodnotu s požadavkem, kontrola celé vokální sestavy zde neproběhla.
 
 ## Cena změn a další priority
 

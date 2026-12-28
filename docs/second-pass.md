@@ -114,6 +114,9 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --precision
 .venv/Scripts/python.exe scripts/check_session_regressions.py --normalized
 .venv/Scripts/python.exe scripts/check_session_regressions.py --layout
+.venv/Scripts/python.exe scripts/check_session_regressions.py --limiter
+.venv/Scripts/python.exe scripts/check_session_regressions.py --pitcher
+.venv/Scripts/python.exe scripts/check_session_regressions.py --speed
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
 ```
@@ -125,6 +128,10 @@ track 1 named Insert 1, use the commands below. Both live check scripts and
 checks the title and PID before acting. Add a stock 3x Osc as channel 4 to the
 Basic template for the synth checks. These trigger test notes and request
 FL-only process capture. The suite leaves empty pattern slots. Never run on a working song.
+Run `--mix` last, with the Master and insert 5 empty. It loads Fruity Limiter
+and Pitcher, modifies and restores controls and leaves those effects loaded.
+Discard the scratch session after testing. No Pitcher license or plugin is
+installed by the script.
 
 ```powershell
 Measure-Session idle --pairs 3
@@ -177,6 +184,7 @@ Measure-Session map --held --pairs 13 --previous 22e7d32
 Measure-Session roundtrip --scratch-pid $owned.Id --previous 22e7d32 --pairs 13
 Measure-Session roundtrip --scratch-pid $owned.Id --previous 22e7d32 --held --pairs 3
 .venv/Scripts/python.exe scripts/live_check.py --write --v11 --flp $pathToDisposableFlp
+.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix
 ```
 
 For fresh raw observations add `--json new.json` to a measurement. Use
@@ -260,10 +268,10 @@ work. The unchanged values of omitted controls do not prove they were restored.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These seventeen modes pass 31/280 on #44 and 280/280 on bcd628e. The default 29 are already part of
+These twenty modes pass 50/355 on #44 and 355/355 on f71a08d. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -484,6 +492,35 @@ Use them to verify behavior, not to predict real-world failure rates.
   addition only in the second reply, with simulated audition features.
   Both tests stopped before saving or writing. The two valid design
   iterations with real FL controls restored all 114 parameters.
+* `--limiter` passed 13/27 on #44, 0/27 on 1d4a237 and 27/27 on 413b817.
+  A successful checkpoint restore used to be followed by a second write
+  from the rounded discovery result, even if the display or the original
+  reading had failed. That write also ran on failed restores, including
+  after a swap. Nine scenarios exercise the decision loop, an exception
+  and the final safety rollback with the real checkpoint code. A changed
+  layout now leaves the slot untouched and visible in the remaining diff.
+  Comparing labels adds a linear pass during restore. The live `--mix`
+  check forced the decision to lower the real Master ceiling from 0 to
+  −1 dB and roll back. One guarded parameter write restored the checkpoint.
+* `--pitcher` passed 1/28 on #44 and 413b817, then 28/28 on 4d10280.
+  A successful display fallback used to let an ignored write pass as
+  verified. Check the actual normalized value after the callback, including
+  when the display fails. A failed matched control now fails the stage
+  even if a sibling succeeded. Missing or ambiguous controls remain skipped.
+  The checks include new receipt fields, invalid values and slot identity,
+  so the difference does not count distinct ignored writes.
+* The first strict comparison incorrectly rejected all five genuine
+  Pitcher presets on FL 26.2.3. `--speed` passed 5/20 on #44, 15/20 on
+  4d10280 and 20/20 on f71a08d. Pitcher's Correction Speed truncates
+  to a multiple of 1/256 on that build. All 31 live readings matched,
+  including both endpoints and 24 probes around six step boundaries.
+  At targets 0.78, 0.55, 0.30, 0.12 and 0.03 the actual values were
+  0.77734375, 0.546875, 0.296875, 0.1171875 and 0.02734375. The check
+  accepts the exact step only on this control. The original targets are
+  unchanged. The live script isolates this stage and control in the plan.
+  All five calls verified. A suppressed setter left the actual value at
+  1.0 instead of 0.55 and failed verification. Each run restored the
+  insert and checked for remaining differences.
 
 The three `--layout` count checks stop at the first audition. Each cell
 shows exchanges / rows read on a cold map, then the two warm observations.
@@ -810,6 +847,14 @@ A separate evaluator checked all ten original decisions and arguments,
 all 18 calls and four unchanged input files including modification times.
 Reversing the prompt order preserved all 300 ranked suggestions.
 
+The thirteenth reviewer checked all 81 files at 1d4a237, confirmed the
+layout fix with 16 further changes and eight valid cases and found the
+limiter and Pitcher failures described above. All 16 archived timing
+claims recalculated correctly, 280 targeted checks and 897 selected
+tests passed, and 36 more audio reports matched. The independent blind
+replay reproduced the 18 calls and all ten decisions. Original, reversed
+and shuffled orders kept all 300 ranked suggestions.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -881,13 +926,20 @@ implementation, test and synthetic corpus generator are unchanged from #44.
 The same test passed on Windows. The log does not establish a cause. No
 threshold or test was changed in response.
 
+The [Windows 3.13 second shard at 1d4a237](https://github.com/geezoria/FLStudioMCP/actions/runs/52230348922/job/161516497301)
+timed out after 15 s starting PowerShell in the CLI argument quoting test.
+The test, quoting code and CI invocation match #44. The isolated test
+passed on local Windows with Python 3.13.12 against both source revisions
+and on 3.12.10 against 1d4a237. CI used 3.13.17. The cause remains unknown.
+The test and deadline are unchanged.
+
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,640 tests and skipped five. All 24 timing tests passed with the
-original budgets. The unpacked source distribution collected 4,669 tests and passed
+passed 4,715 tests and skipped five. All 24 timing tests passed with the
+original budgets. The unpacked source distribution collected 4,744 tests and passed
 its five measurement tests. Both Windows shard filters and timing splits
-combined produced the same 4,669 distinct, case-sensitive test IDs once each.
+combined produced the same 4,744 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 245 new regression tests were added. The first run with
+cases moved and 320 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
