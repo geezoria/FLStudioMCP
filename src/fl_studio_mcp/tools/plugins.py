@@ -194,7 +194,7 @@ def _audition_channel_with_wav(
     return out
 
 
-def _verify_normalized_changes(client, loc, name, applied, changes, errors, warnings):
+def _verify_normalized_changes(client, loc, name, expected_count, applied, changes, errors, warnings):
     """A setter echoes its input. Read the actual controls on a later FL callback."""
     from ..plugin_reads import checked_batch, validate_param
 
@@ -215,6 +215,10 @@ def _verify_normalized_changes(client, loc, name, applied, changes, errors, warn
             try:
                 if page.get("error"):
                     raise ValueError(page["error"])
+                if expected_count is not None and (
+                    type(page.get("total")) is not int or page["total"] != expected_count
+                ):
+                    raise ValueError("Plugin parameter count changed before readback")
                 actual, = page["params"]
                 validate_param(actual, row["index"])
                 if actual["name"].strip() != row["name"].strip():
@@ -293,7 +297,9 @@ def _fetch_live_plugin_params(
     max_params: int = 2048,
     guard: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Fetch live plugin display name and paginated parameter inventory via the FL bridge."""
+    """Fetch live parameters. Guarded callers require real values, including for previews."""
+    from ..plugin_reads import require_normalized
+
     name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
     live_name = str(name_resp.get("name") or "").strip() if isinstance(name_resp, dict) else ""
     if (isinstance(name_resp, dict) and name_resp.get("ok") is False) or not live_name:
@@ -317,11 +323,12 @@ def _fetch_live_plugin_params(
         if not isinstance(resp, dict) or resp.get("ok") is False:
             err = resp.get("error") if isinstance(resp, dict) else None
             raise ValueError(err or f"Failed to read parameters for {live_name!r}")
+        if guard is not None and ("total" in resp or "expected_count" in guard):
+            # The inventory can be capped or sparse. Use FL's actual count.
+            count = resp.get("total")
+            if type(count) is not int or count < 0 or guard.setdefault("expected_count", count) != count:
+                raise ValueError("Plugin parameter count changed during mapping. Preview again.")
         if resp.get("total") is not None:
-            if guard is not None and type(resp["total"]) is int:
-                # The inventory can be capped or sparse. Use FL's actual count.
-                if guard.setdefault("expected_count", resp["total"]) != resp["total"]:
-                    raise ValueError("Plugin parameter count changed during mapping. Preview again.")
             try:
                 total_cap = min(max_params, max(0, int(resp["total"])))
             except (TypeError, ValueError):
@@ -339,15 +346,20 @@ def _fetch_live_plugin_params(
                 param_idx = int(raw_idx)
             except (TypeError, ValueError):
                 continue
-            raw_val = it.get("value", 0.0)
-            if raw_val is None or isinstance(raw_val, bool):
-                param_val = 0.0
+            raw_val = it.get("value")
+            if guard is not None:
+                if it.get("error"):
+                    raise ValueError(f"Could not read parameter {param_idx}: {it['error']}")
+                require_normalized(raw_val, param_idx)
+                param_val = float(raw_val)
             else:
+                # Legacy inspection callers tolerate missing values. Never
+                # use this fallback to build a live plan or learned profile.
                 try:
-                    param_val = float(raw_val)
+                    param_val = 0.0 if isinstance(raw_val, bool) else float(raw_val)
                     if not math.isfinite(param_val):
                         param_val = 0.0
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     param_val = 0.0
             all_params.append({
                 "index": param_idx,
@@ -456,7 +468,7 @@ def _build_closed_loop_controls(
 
     try:
         live_name, raw_params = _fetch_live_plugin_params(
-            client, location=location, index=index, slot=slot,
+            client, location=location, index=index, slot=slot, guard={},
         )
         if live_name:
             plugin_name = plugin_name or live_name
@@ -1263,7 +1275,7 @@ def register(tools: ToolRegistrar) -> None:
         )
         client = get_client()
         live_name, raw_params = _fetch_live_plugin_params(
-            client, location=eff_location, index=eff_index, slot=eff_slot,
+            client, location=eff_location, index=eff_index, slot=eff_slot, guard={},
         )
         eff_name = (plugin_name or "").strip() or live_name
         mapped = plugin_semantics.map_plugin_parameters(eff_name, raw_params)
@@ -1540,7 +1552,8 @@ def register(tools: ToolRegistrar) -> None:
                 applied.append(entry)
                 result_changes.append(change_out)
 
-            _verify_normalized_changes(client, loc, live_name, applied, result_changes, errors, warnings)
+            _verify_normalized_changes(client, loc, live_name, guard.get("expected_count"),
+                                       applied, result_changes, errors, warnings)
             all_verified = all(item.get("verified", item["ok"]) is True for item in applied)
             return {
                 **base_out,

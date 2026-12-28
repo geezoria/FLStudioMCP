@@ -84,6 +84,25 @@ def mixer(tmp_path, monkeypatch):
     return client
 
 
+@pytest.mark.parametrize("bad", [-1, 1.01, True])
+@pytest.mark.parametrize("operation", ["capture", "restore"])
+def test_invalid_checkpoint_plugin_value(mixer, operation, bad):
+    if operation == "capture":
+        mixer.param = bad
+        with pytest.raises(ValueError, match="parameter 131"):
+            ms.save("Unsafe")
+        assert not ms._path("Unsafe").exists()
+    else:
+        ms.save("Unsafe")
+        data = ms._load("Unsafe")
+        data["tracks"]["1"]["slots"]["2"]["params"]["131"]["value"] = bad
+        ms._path("Unsafe").write_text(json.dumps(data), encoding="utf8")
+        mixer.track["pan"] = -.3
+        with pytest.raises(ValueError, match="parameter 131"):
+            ms.restore("Unsafe")
+        assert not mixer.writes
+
+
 def test_disk_capture_diff_dry_run_and_verified_restore(mixer):
     orig = ms.save("Original", notes="before EQ")
     assert orig["track_count"] == 2 and mixer.pages == [0, 128]

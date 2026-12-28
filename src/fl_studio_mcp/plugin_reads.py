@@ -1,7 +1,6 @@
 """Bounded read-only batches for capturing plugin parameters in order."""
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 
@@ -20,11 +19,18 @@ def checked_batch(client, actions):
     return results
 
 
+def require_normalized(value, index):
+    """Reject missing readings and sentinels before any rounding or interpolation."""
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        raise ValueError(f"Invalid value for parameter {index}. Expected a number from 0 to 1. "
+                         "Check the plugin and capture its settings again.")
+
+
 def validate_param(item, expected):
-    value = item.get("value")
-    if (item.get("idx") != expected or not isinstance(item.get("name"), str)
-            or type(value) not in (int, float) or not math.isfinite(value)):
+    if (type(item.get("idx")) is not int or item["idx"] != expected
+            or not isinstance(item.get("name"), str) or item.get("error")):
         raise ValueError(f"Could not capture parameter {expected}: {item.get('error') or 'invalid row'}")
+    require_normalized(item.get("value"), expected)
 
 
 @dataclass(frozen=True)
@@ -71,7 +77,7 @@ class PluginTarget:
                 raise ValueError("Plugin changed during restore")
             for (a, b), page in zip(group, pages, strict=True):
                 rows = page.get("params") or []
-                if page.get("total") != self.total or len(rows) != b-a+1:
+                if type(page.get("total")) is not int or page["total"] != self.total or len(rows) != b-a+1:
                     raise ValueError("Plugin layout changed or read was incomplete")
                 for i, row in enumerate(rows, a):
                     validate_param(row, i)

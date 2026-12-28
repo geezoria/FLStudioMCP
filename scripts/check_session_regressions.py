@@ -105,6 +105,7 @@ if __name__ == "__main__":
     group.add_argument("--builtin-eq", action="store_true", help="Exercise partially lagging mixer EQ readbacks")
     group.add_argument("--probes", action="store_true", help="Check real-unit target identity and failed probes")
     group.add_argument("--precision", action="store_true", help="Check manual edits during a design audition")
+    group.add_argument("--normalized", action="store_true", help="Check invalid plugin values and changed counts")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -160,6 +161,12 @@ if __name__ == "__main__":
     if args.precision:
         cases = ("test_sound_design.py::test_design_detects_small_manual_changes",)
         refs = [BASE, "cf6d47f", args.head]
+    if args.normalized:
+        cases = ("test_bridge_handlers.py::test_unreadable_normalized_control",
+                 "test_bridge_handlers.py::test_semantic_readback_must_match_known_count",
+                 "test_sound_design.py::test_bad_saved_patch_value_cannot_reach_undo",
+                 "test_mix_session.py::test_invalid_checkpoint_plugin_value")
+        refs = [BASE, "22e7d32", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import path_guard, paths
-from .plugin_reads import PluginTarget, inventories, validate_param
+from .plugin_reads import PluginTarget, inventories, require_normalized, validate_param
 
 # ---------------------------------------------------------------------------
 # Canonical 24-control synth/FX ontology + prioritized matching rules
@@ -600,9 +600,11 @@ def apply_param_changes(
     """Apply normalized plugin parameter edits in chunks of 32 via `call_batch`."""
     results: list[dict[str, Any]] = []
     loc = dict(index=index, slot=slot, location=location)
-    if target:
-        for change in changes:
-            target.guard(int(change["param"]))  # Validate the whole plan before dispatch.
+    # Validate the whole plan before dispatch, including later batches.
+    for change in changes:
+        require_normalized(change["after"], change["param"])
+        if target:
+            target.guard(int(change["param"]))
     for offset in range(0, len(changes), 32):
         chunk = changes[offset : offset + 32]
         if offset and target:
@@ -734,11 +736,11 @@ def save_patch_snapshot(
                 continue
             try:
                 key_str = str(int(raw_k))
-                val_f = float(raw_v)
             except (TypeError, ValueError):
                 continue
-            if math.isfinite(val_f) and key_str not in params:
-                params[key_str] = round(val_f, 5)
+            if key_str not in params:
+                require_normalized(raw_v, key_str)
+                params[key_str] = round(float(raw_v), 5)
 
     if supplemental:
         params.update({str(i): round(row["value"], 5) for i, row in supplemental.items()})
@@ -793,6 +795,10 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
             raise ValueError(error or f"No plugin loaded at {location} index={index} slot={slot}")
         layout = None
     for snap in snapshots:
+        # A previous capture may contain a sentinel even if the live
+        # plugin is now readable. Check both endpoints before a morph.
+        for param, value in snap["params"].items():
+            require_normalized(value, param)
         saved = snap.get("plugin")
         if not isinstance(saved, str) or not saved.strip():
             raise ValueError("Missing plugin name in patch. Capture a named plugin before applying it.")

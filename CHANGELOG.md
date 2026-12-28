@@ -7,6 +7,7 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Plugin edits and backups reject unreadable or out-of-range normalized values before changing controls. Restore checks saved patches and mixer checkpoints too. A changed parameter count after an acknowledged edit now prevents verification.
 - Sound design compares the original unrounded values of mapped controls after the first audition. A small manual change now stops the edit before it can overwrite the adjustment.
 - Display-unit edits check plugin identity and control labels before probing or restoring. A failed search attempts to restore the previous normalized value. If that fails, the error identifies both failures. Refresh the bridge for these safeguards.
 - On FL 26.2, setting a built-in mixer EQ band in Hz no longer probes the frequency extremes. A delayed read could leave a band at 10 or 16,000 Hz. Refresh the bridge to pick up the fix.

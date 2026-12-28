@@ -12,7 +12,7 @@ import tempfile
 from uuid import uuid4
 
 from .bridge_client import get_client
-from .plugin_reads import inventories
+from .plugin_reads import inventories, require_normalized
 
 
 _RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL",
@@ -84,6 +84,8 @@ def _validate_fx_controls(track):
                 or mix is not None and (type(mix) not in (int, float) or not 0 <= mix <= 1)):
             raise ValueError(f"Invalid FX control on track {track['index']} slot {slot}. "
                              "Check the effect and capture a fresh checkpoint with the updated bridge.")
+        for index, param in fx.get("params", {}).items():
+            require_normalized(param.get("value"), index)
 
 
 def capture(include_plugin_params=True, channel_indices=(), track_indices=None):

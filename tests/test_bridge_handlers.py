@@ -1586,6 +1586,101 @@ def test_variation_display_recovery(tmp_path, monkeypatch, fault):
         assert interrupted and values != [.2, .2] and len(writes) == 4
 
 
+@pytest.mark.parametrize("operation,value,display", [
+    ("shape", float("nan"), False), ("shape", None, False), ("shape", True, True),
+    ("shape", -1, True), ("shape", 1.01, False), ("shape", .72, False),
+    ("shape", .72, True), ("preview", None, False), ("preview", -1, True),
+    ("snapshot", -1, False), ("snapshot", -1, True), ("snapshot", 1.01, True),
+    ("unnamed", -1, True), ("unnamed", .72, False),
+    ("snapshot", 0, False), ("snapshot", 1, True),
+])
+def test_unreadable_normalized_control(tmp_path, monkeypatch, operation, value, display):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins
+
+    undo, writes = [], []
+
+    class Host:
+        def call(self, action, **params):
+            if action == "project.saveUndo":
+                undo.append(params)
+                return {"ok": True}
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    def format_value(*args):
+        if not display:
+            raise RuntimeError("no text")
+        return "72 %"
+
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "" if operation == "unnamed" else "Fil Cutoff")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *_: writes[-1] if writes else value)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", format_value)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda v, *_: writes.append(v))
+    if operation in ("shape", "preview"):
+        action, args = "shape_sound", dict(channel=0, macro="brighter", intensity=.5, dry_run=operation == "preview")
+    else:
+        action, args = "patch_morph", dict(index=0, action="snapshot", name="Lead")
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            return await client.call_tool("fl_plugins", {"action": action, "args": args})
+
+    reply = run(exercise)
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        assert not writes and not undo, (writes, undo)
+        assert reply.is_error and "parameter 0" in reply.content[0].text.lower(), reply.content
+        assert not list((tmp_path / "patches").glob("*.json"))
+    elif action == "shape_sound":
+        assert not reply.is_error and reply.structured_content["all_verified"]
+        assert writes == pytest.approx([.86]) and len(undo) == 1
+    else:
+        assert not reply.is_error and reply.structured_content["param_count"] == 1
+
+
+@pytest.mark.parametrize("total", [2, None, True])
+def test_semantic_readback_must_match_known_count(monkeypatch, total):
+    from test_fl_windows import Registrar
+    from fl_studio_mcp.tools import plugins
+
+    writes = []
+
+    class Host:
+        def call(self, action, **params):
+            if action == "project.saveUndo":
+                return {"ok": True}
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
+
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: total if writes else 1)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *_: "Fil Cutoff")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *_: .86 if writes else .72)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *_: "")
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda v, *_: writes.append(v))
+    reg = Registrar()
+    plugins.register(reg)
+    result = reg.tools["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+    row, = result["applied"]
+    assert writes == [.86] and row["acknowledged"]
+    assert row["after"] is None and not row["verified"] and not result["all_verified"] and not result["ok"]
+    assert "acknowledged" in row["error"]
+
+
 @pytest.mark.parametrize("fault", [
     "exact", "quantized", "display", "both", "lost", "swap", "relabel", "failed",
     "nearest_up", "nearest_down", "adjacent", "off_grid",

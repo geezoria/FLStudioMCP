@@ -403,6 +403,31 @@ def test_patch_requires_identity_before_any_undo_or_write(tmp_path, monkeypatch,
     assert all(a != "plugins.setParam" for c in client.call_batch.call_args_list for a, _ in c.args[0])
 
 
+@pytest.mark.parametrize("operation", ["restore", "legacy", "morph"])
+@pytest.mark.parametrize("bad", [-1, 1.01, True])
+def test_bad_saved_patch_value_cannot_reach_undo(tmp_path, monkeypatch, operation, bad):
+    client, _ = _session_synth(tmp_path, monkeypatch)
+    sound_design.save_patch_snapshot(client, "before", index=0)
+    path = Path(sound_design.save_patch_snapshot(client, "later", index=0)["path"])
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["params"]["1"] = bad
+    if operation == "legacy":
+        data.pop("layout_sha256", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    client.call = Mock(wraps=client.call)
+    args = (dict(action="morph", snapshot_a="before", snapshot_b="later")
+            if operation == "morph" else dict(action="restore", name="later"))
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            return await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": {
+                "index": 0, "dry_run": False, **args}})
+
+    reply = run(exercise)
+    assert not client.writes and all(c.args[0] != "project.saveUndo" for c in client.call.call_args_list)
+    assert reply.is_error and "parameter 1" in reply.content[0].text.lower()
+
+
 def test_legacy_patch_without_layout_still_restores(tmp_path, monkeypatch):
     monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
     monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
