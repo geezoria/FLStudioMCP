@@ -1418,6 +1418,41 @@ def test_eq2_slot_discovery(tmp_path, monkeypatch, checkpoints, with_width, slot
     assert not any(a.startswith("plugins.set") or a == "project.saveUndo" for a, _ in chain.calls)
 
 
+@pytest.mark.parametrize("width", [False, True])
+@pytest.mark.parametrize("slot", [0, 1])
+@pytest.mark.parametrize("fault", ["initial", "apply", "stable"])
+def test_iteration_slots(tmp_path, monkeypatch, width, slot, fault):
+    np, sf = _audio()
+    audio = tmp_path / "tone.wav"
+    sf.write(audio, .2 * np.sin(2 * np.pi * 12500 * np.arange(44100) / 44100), 44100)
+    chain = _LiveEQChain([_EQ, _LIM])
+    key = (0, chain.PARAMS[_EQ].index("Band 7 level"))
+    chain.shown.update({key: "+6 dB", (0, key[1]+1): "12 kHz", (1, 0): "-9 dB", (1, 1): "0 dB"})
+    scans, saved, restored = [], [], []
+    send = chain.call
+
+    def call(action, **p):
+        result = send(action, **p)
+        if action == "mixer.fxSlots":
+            scans.append(p)
+            if len(scans) == {"initial": 1, "apply": 2}.get(fault):
+                result["slots"][slot].update(valid=False, name=None)
+        return result
+
+    monkeypatch.setattr(chain, "call", call)
+    result = ep.converge_eq2_master(
+        chain, lambda: audio, "house_club", max_iterations=2, max_step_db=2.5,
+        save_checkpoint_fn=saved.append, restore_checkpoint_fn=restored.append, apply_width=width,
+    )
+    if fault == "stable":
+        assert result["ok"] and float(chain.shown[key].split()[0]) == pytest.approx(3.5)
+        assert float(chain.shown[1, 0].split()[0]) == pytest.approx(-6.5)
+    else:
+        assert not result["ok"] and "slot" in result["error"].lower()
+        assert not restored and len(scans) == 2
+        assert not any(a.startswith("plugins.set") or a == "project.saveUndo" for a, _ in chain.calls)
+
+
 def test_apply_eq2_plan_live_writes_gain_freq_and_calibrated_width_with_clamping():
     chain = _LiveEQChain([_EQ, _LIM])
     plan = {

@@ -587,6 +587,56 @@ def test_master_layout(monkeypatch, rack, peak, case):
         assert rack.values[0] == .5 and not result["ok"] and result["error"]
 
 
+@pytest.mark.parametrize("key", ["idx", "index", "separate"])
+@pytest.mark.parametrize("case", ["512", "513", "641", "relabel", "duplicate", "missing", "value", "alias"])
+def test_limiter_page_addresses(monkeypatch, rack, key, case):
+    """Keep the semantic window at 512, but check every address in a full restore."""
+    rack.track = 0
+    size = int(case) if case.isdigit() else 513
+    rack.labels = ["Limiter ceiling"] + [""] * (size - 2) + ["Drive"]
+    rack.values = [.5] + [.4] * (size - 1)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *_: f"{rack.values[0]*10-5:.3f} dB")
+    send = rack.call
+    measured = []
+
+    def call(action, **p):
+        if action.startswith("plugins.") and "param" in p:
+            p["param"] -= 1000
+            assert 0 <= p["param"] < size
+        result = send(action, **p)
+        if action == "plugins.params":
+            if key == "separate":
+                result.pop("total")
+            rows = result["params"]
+            for row in rows:
+                row["index" if key == "index" else "idx"] = row.pop("idx") + 1000
+            if measured and p.get("offset") == 512:
+                if case == "relabel":
+                    rows[0]["name"] = "New"
+                elif case == "duplicate":
+                    rows[0]["index" if key == "index" else "idx"] = 1000
+                elif case == "missing":
+                    rows.clear()
+                elif case == "value":
+                    rows[0]["value"] = -1
+                elif case == "alias":
+                    rows[0].update(idx=1512, index=0)
+        return result
+
+    def report(*args):
+        measured.append(True)
+        return {"integrated_lufs": -9., "true_peak_dbtp": .5 if len(measured) == 1 else -1.5}
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(loudness, "report", report)
+    result = rack.tools["mixer_converge_mix"](mode="full", max_iterations=1, dry_run=False)
+    if case.isdigit():
+        assert result["ok"] and rack.writes and len(measured) == 2
+        assert rack.values[0] == pytest.approx(.4, abs=.001) and rack.values[1:] == [.4] * (size - 1)
+    else:
+        assert not result["ok"] and not rack.writes and rack.values[0] == .5
+
+
 @pytest.mark.parametrize("route", ["design", "no-display", "variations", "callable"])
 @pytest.mark.parametrize("fault", ["lock", "heartbeat", "encode", "replace", "manual", "cancel", "lost", "malformed"])
 def test_setter_publication(monkeypatch, tmp_path, rack, route, fault):

@@ -56,9 +56,6 @@ def test_compact_plugins_auto_sets_mixer_location_for_master_name_and_slot(
     bridge_calls: list[tuple[str, dict[str, Any]]] = []
 
     class _MockPluginBridge:
-        def call_batch(self, actions):
-            return [{"ok": True, "result": self.call(a, **p)} for a, p in actions]
-
         def is_connected(self) -> bool:
             return True
 
@@ -83,10 +80,10 @@ def test_compact_plugins_auto_sets_mixer_location_for_master_name_and_slot(
             if action == "plugins.params":
                 return {
                     "ok": True,
-                    "count": 2, "total": 2,
+                    "count": 2,
                     "params": [
-                        {"idx": 0, "name": "Filter Cutoff", "value": 0.5, "display": "1200 Hz"},
-                        {"idx": 1, "name": "Attack", "value": 0.2, "display": "15 ms"},
+                        {"index": 0, "name": "Filter Cutoff", "value": 0.5, "display": "1200 Hz"},
+                        {"index": 1, "name": "Attack", "value": 0.2, "display": "15 ms"},
                     ],
                     "location": params.get("location"),
                     "index": params.get("index"),

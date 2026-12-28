@@ -124,6 +124,9 @@ if __name__ == "__main__":
     group.add_argument("--eq-read", action="store_true", help="Bound EQ edits after incomplete physical readings")
     group.add_argument("--adapters", action="store_true", help="Exercise nonordinal and single-call readers across tools")
     group.add_argument("--fit-slots", action="store_true", help="Do not apply a fit to a slot missing from the plan")
+    group.add_argument("--page-formats", action="store_true", help="Check ID aliases and separately reported counts")
+    group.add_argument("--limiter-pages", action="store_true", help="Check Master addresses beyond the semantic window")
+    group.add_argument("--iterations", action="store_true", help="Confirm FX slots in iterative EQ fits")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -232,11 +235,26 @@ if __name__ == "__main__":
                  else ("test_ears_pro.py::test_eq2_incomplete_units",))
         refs = [BASE, "2ec9f5b", *(["32f9fa8"] if args.eq_read else []), args.head]
     if args.adapters:
-        cases = ("test_inventory_adapters.py",)
+        cases = tuple(f"test_inventory_adapters.py::test_{name}" for name in (
+            "adapter_checkpoint", "adapter_disagreement", "direct_only_reader",
+            "adapter_semantic_readback", "adapter_recovery", "adapter_second_batch",
+        ))
         refs = [BASE, "231ee69", args.head]
     if args.fit_slots:
         cases = ("test_ears_pro.py::test_eq2_slot_discovery",)
         refs = [BASE, "231ee69", args.head]
+    if args.page_formats:
+        cases = ("test_inventory_adapters.py::TestPageFormats",
+                 "test_variations.py::test_plugin_variations_dry_run_is_pure_in_memory",
+                 "test_variations.py::test_plugin_variations_keep_restores_the_winner",
+                 "test_mp3_ux_console_security.py::test_compact_plugins_auto_sets_mixer_location_for_master_name_and_slot")
+        refs = [BASE, "2e62a72", args.head]
+    if args.limiter_pages:
+        cases = ("test_mix_plugin_recovery.py::test_limiter_page_addresses",)
+        refs = [BASE, "2e62a72", args.head]
+    if args.iterations:
+        cases = ("test_ears_pro.py::test_iteration_slots",)
+        refs = [BASE, "2e62a72", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:

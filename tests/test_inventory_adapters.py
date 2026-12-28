@@ -220,3 +220,83 @@ def test_adapter_second_batch(api, monkeypatch, mode):
     assert host.writes == ids * 2 and all(r["value"] == .25 for r in selected)
     assert "Could not restore baseline" not in str(error.value)
     assert (2 * len(ids), 12) in host.reads
+
+
+class TestPageFormats:
+    """Keep the original direct and split-count formats on the same path as native pages."""
+
+    @pytest.fixture(params=["index", "separate", "both"])
+    def pages(self, request, monkeypatch):
+        send = Host.call
+
+        def call(self, action, **p):
+            page = send(self, action, **p)
+            if action == "plugins.params":
+                if request.param in ("index", "both"):
+                    for row in page["params"]:
+                        row["index"] = row.pop("idx")
+                if request.param in ("separate", "both"):
+                    page.pop("total")
+            return page
+
+        monkeypatch.setattr(Host, "call", call)
+
+    @pytest.mark.parametrize("mode", ["forward", "empty"])
+    @pytest.mark.parametrize("operation", ["checkpoint", "patch", "shape", "recovery", "variation", "long"])
+    def test_roundtrip(self, api, monkeypatch, pages, operation, mode):
+        if operation == "checkpoint":
+            test_adapter_checkpoint(api, monkeypatch, mode, "late")
+        elif operation == "patch":
+            host = Host(mode)
+            monkeypatch.setattr(plugins, "get_client", lambda: host)
+            assert api["plugin_map_controls"](index=0)["controls"]["filter_cutoff"]["value"] == .25
+            api["plugin_patch_morph"](action="snapshot", name="First", index=0)
+            assert sound_design.load_patch_snapshot("First")["params"] == {"10": .25, "12": .41}
+        elif operation == "shape":
+            test_adapter_semantic_readback(api, monkeypatch, mode, None)
+        elif operation == "long":
+            test_adapter_second_batch(api, monkeypatch, mode)
+        else:
+            test_adapter_recovery(api, monkeypatch, mode, "design" if operation == "recovery" else "variation", None)
+
+    @pytest.mark.parametrize("route", ["snapshot", "semantic", "after"])
+    @pytest.mark.parametrize("fault", ["aliases", "bool", "negative", "count", "absent", "failed", "short"])
+    def test_contradiction(self, api, monkeypatch, route, fault):
+        host = Host("forward")
+        host.rows[0]["name"] = "Fil Cutoff"
+        send = host.call
+
+        def call(action, **p):
+            reply = send(action, **p)
+            if route == "after" and not host.writes:
+                return reply
+            if action == "plugins.params":
+                item = reply["params"][0]
+                if fault == "aliases":
+                    item["index"] = item["idx"] + 1
+                elif fault == "bool":
+                    item["index"] = True
+                elif fault == "negative":
+                    item["idx"] = -1
+                elif fault == "count":
+                    reply["count"] = reply["total"] + 1
+                elif fault == "short":
+                    reply["params"].pop()
+                else:
+                    reply.pop("total")
+            if action == "plugins.paramCount":
+                return {} if fault == "absent" else {"ok": False, "error": "failed", "count": 2}
+            return reply
+
+        monkeypatch.setattr(host, "call", call)
+        monkeypatch.setattr(plugins, "get_client", lambda: host)
+        if route == "after":
+            result = api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+            assert host.writes == [10] and not result["ok"] and not result["all_verified"]
+        else:
+            with pytest.raises(ValueError):
+                if route == "snapshot":
+                    api["plugin_patch_morph"](action="snapshot", name="First", index=0)
+                else:
+                    api["plugin_shape_sound"](channel=0, controls={"cutoff": .86})
+            assert "project.saveUndo" not in host.calls and not host.writes
