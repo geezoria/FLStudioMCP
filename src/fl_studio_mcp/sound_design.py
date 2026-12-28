@@ -552,6 +552,23 @@ def plan_shape_sound(
     }
 
 
+def write_receipt(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
+    """Count acknowledged setters separately from rejected or undispatched work."""
+    applied = sum(1 for row in rows if row["ok"])
+    if applied == planned:
+        return {"ok": True, "applied_count": applied}
+    unknown = sum(1 for row in rows if row.get("unconfirmed"))
+    failed = len(rows) - applied - unknown
+    skipped = planned - len(rows)
+    detail = next((r["error"] for r in rows if r.get("error")), "No setter confirmation")
+    return {
+        "ok": False, "applied_count": applied, "failed_count": failed,
+        "unattempted_count": skipped, "unconfirmed_count": unknown,
+        "error": (f"{applied} applied, {failed} failed, {unknown} unconfirmed, {skipped} not attempted. "
+                  f"{detail}. Inspect the original plugin and undo history before retrying."),
+    }
+
+
 def apply_param_changes(
     client: Any,
     *,
@@ -574,6 +591,7 @@ def apply_param_changes(
                 target.recheck_chunk(client, loc, chunk)
             except Exception as exc:
                 raise ValueError(f"Stopped after {offset} of {len(changes)} parameter writes. "
+                                 f"{len(changes) - offset} not attempted. "
                                  f"Check the original plugin and undo before retrying. {exc}") from exc
         batch = [
             ("plugins.setParam", {
@@ -586,10 +604,18 @@ def apply_param_changes(
             })
             for c in chunk
         ]
-        rows = client.call_batch(batch)
+        try:
+            rows = client.call_batch(batch)
+        except Exception as exc:
+            raise RuntimeError(f"{offset} applied, {len(chunk)} unconfirmed, "
+                               f"{len(changes) - offset - len(chunk)} not attempted. "
+                               f"Inspect the original plugin before retrying. {exc}") from exc
         for idx_c, c in enumerate(chunk):
-            res = rows[idx_c] if idx_c < len(rows) else {"ok": False, "error": "missing batch response"}
-            inner = res.get("result") if isinstance(res, dict) else None
+            res = rows[idx_c] if idx_c < len(rows) else None
+            if not isinstance(res, dict) or type(res.get("ok")) is not bool:
+                results.append({**c, "ok": False, "error": "missing or invalid batch response", "unconfirmed": True})
+                continue
+            inner = res.get("result")
             inner_ok = not (isinstance(inner, dict) and inner.get("ok") is False)
             inner_err = inner.get("error") if isinstance(inner, dict) and inner.get("ok") is False else None
             results.append({

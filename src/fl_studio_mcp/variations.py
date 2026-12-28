@@ -1946,8 +1946,8 @@ def restore_snapshot(client: Any, name: str, *, index: int, slot: int = -1, loca
     client.call("project.saveUndo", name=undo_name or f"fLMCP restore patch {snap.get('name')}")
     applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
                                                changes=changes, target=target)
-    failed = [r for r in applied if not r.get("ok")]
-    return {"ok": not failed, "name": snap.get("name"), "applied_count": len(applied), "failed": len(failed)}
+    receipt = sound_design.write_receipt(applied, len(changes))
+    return {**receipt, "name": snap.get("name"), "failed": len(applied) - receipt["applied_count"]}
 
 
 def generate_plugin_variations(
@@ -2064,12 +2064,12 @@ def generate_plugin_variations(
         applied_reset = sound_design.apply_param_changes(
             client, **loc, changes=reset, target=target,
         )
-        failed_reset = [r for r in applied_reset if not r.get("ok")]
-        if failed_reset:
-            msg = f"Restoring baseline failed on {len(failed_reset)}/{len(reset)} parameter(s)"
+        receipt = sound_design.write_receipt(applied_reset, len(reset))
+        if not receipt["ok"]:
+            msg = f"Restoring baseline failed. {receipt['error']}"
             warnings.append(msg)
             log.warning("%s", msg)
-        return len(reset) - len(failed_reset)
+        return receipt["applied_count"]
 
     try:
         for i in range(1, count + 1):

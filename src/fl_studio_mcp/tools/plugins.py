@@ -1653,7 +1653,8 @@ def register(tools: ToolRegistrar) -> None:
             client.call("project.saveUndo", name=f"fLMCP restore patch {snap['name']}")
             applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
                                                        changes=changes, target=target)
-            return {"ok": all(r["ok"] for r in applied), "dry_run": False, "action": "restore", "name": snap["name"], "applied_count": len(applied), "applied": applied}
+            return {**sound_design.write_receipt(applied, len(changes)), "dry_run": False,
+                    "action": "restore", "name": snap["name"], "applied": applied}
 
         if action == "mutate":
             mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
@@ -1679,7 +1680,8 @@ def register(tools: ToolRegistrar) -> None:
             client.call("project.saveUndo", name=f"fLMCP morph {snapshot_a}->{snapshot_b} ({t:.2f})")
             applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location,
                                                        changes=plan["changes"], target=target)
-            return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "morph", "applied_count": len(applied), "applied": applied}
+            return {**plan, **sound_design.write_receipt(applied, len(plan["changes"])),
+                    "dry_run": False, "action": "morph", "applied": applied}
 
         raise ValueError(f"Unknown action {action!r}")
 

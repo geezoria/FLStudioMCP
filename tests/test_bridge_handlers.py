@@ -1452,6 +1452,77 @@ def test_last_moment_replacement_rejected_inside_callback(monkeypatch, mismatch)
     assert writes == []
 
 
+@pytest.mark.parametrize("operation", ["restore", "morph", "take", "console"])
+@pytest.mark.parametrize("failure", ["swap", "one_failed", "second_batch"])
+def test_guarded_patch_receipt_counts_only_accepted_writes(tmp_path, monkeypatch, operation, failure):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp import bridge_client, console_server, sound_design, variations
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins as plugin_tools
+
+    written = []
+    name = "Synth"
+    reject_at = {"swap": None, "one_failed": 7, "second_batch": 54}[failure]
+
+    def write(value, index, *args):
+        if index == reject_at:
+            raise RuntimeError("automation refused")
+        written.append(index)
+
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: name)
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: 65)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: f"Macro {i}")
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *_: .5)
+    monkeypatch.setattr(bridge, "_param_value_string", lambda *_: "")
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+
+    class Host:
+        def call(self, action, **params):
+            nonlocal name
+            if action == "project.saveUndo":
+                if failure == "swap":
+                    name = "Replacement"
+                return {"ok": True}
+            return bridge._execute(action, params)
+
+        def call_batch(self, actions):
+            return [bridge._action_response(dict(action=a, params=p), include_traceback=False) for a, p in actions]
+
+    host = Host()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: host)
+    monkeypatch.setattr(bridge_client, "get_client", lambda: host)
+    sound_design.save_patch_snapshot(host, "Saved", index=0)
+    args = (dict(action="restore", name="Saved") if operation == "restore"
+            else dict(action="morph", snapshot_a="Saved", snapshot_b="Saved"))
+    args.update(index=0, dry_run=False)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            res = await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": args})
+            assert not res.is_error, res.content
+            return res.structured_content
+
+    if operation == "take":
+        receipt = variations.restore_snapshot(host, "Saved", index=0)
+    elif operation == "console":
+        console = console_server.ConsoleServer(port=0)
+        monkeypatch.setattr(console, "_record_console_action", lambda *a, **kw: None)
+        receipt = console.dispatch("plugin_patch_morph", args)
+    else:
+        receipt = run(exercise)
+    expected = {"swap": (0, 32, 33), "one_failed": (31, 1, 33), "second_batch": (63, 1, 1)}[failure]
+    assert not receipt["ok"] and receipt["applied_count"] == len(written) == expected[0]
+    assert (receipt["failed_count"], receipt["unattempted_count"]) == expected[1:]
+    assert ("changed" if failure == "swap" else "automation refused") in receipt["error"]
+    if operation == "take":
+        assert receipt["failed"] == expected[1]
+
+
 # ---- project load, changed flag, browser, snap and step edit ------------------
 
 @pytest.mark.parametrize("action,params", [

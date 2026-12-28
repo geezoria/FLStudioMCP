@@ -112,6 +112,22 @@ async def check(pid, synth=None):
         assert sound_design.load_patch_snapshot("EQ2-before")["params"] == patch["params"]
         restore = dict(action="restore", name="EQ2", **loc)
         assert (await call(patch_tool, **restore))["dry_run"]
+        # A stale name after undo is difficult to induce safely on demand.
+        # Inject only the expectation, leaving FL to reject each real setter.
+        send = bridge.call_batch
+
+        def stale(actions):
+            return send([(a, dict(p, expected_name="wrong plugin") if a == "plugins.setParam" else p)
+                         for a, p in actions])
+
+        with replace.object(bridge, "call_batch", stale):
+            rejected = await call(patch_tool, dry_run=False, failure=True, **restore)
+        assert rejected["applied_count"] == 0 and rejected["failed_count"] == 32
+        assert rejected["unattempted_count"] == patch["param_count"] - 32
+        assert rejected["unconfirmed_count"] == 0
+        await call(patch_tool, action="snapshot", name="Rejected", **loc)
+        assert sound_design.load_patch_snapshot("Rejected")["params"] == patch["params"]
+        print("PASS live rejected writes", rejected["failed_count"], "unsent", rejected["unattempted_count"], flush=True)
         assert (await call(patch_tool, dry_run=False, **restore))["applied_count"] == patch["param_count"]
         await call(patch_tool, action="snapshot", name="EQ2-after", **loc)
         assert sound_design.load_patch_snapshot("EQ2-after")["params"] == patch["params"]
@@ -124,13 +140,18 @@ async def check(pid, synth=None):
             baseline = sound_design.load_patch_snapshot("Osc")
             for operation, kwargs in (
                 ("plugin_shape_sound", dict(index=synth, intent="brighter", audition=True)),
-                ("plugin_variations", dict(index=synth, count=2)),
+                ("plugin_variations", dict(index=synth, count=2, audition=True)),
                 ("plugin_design_to_target", dict(channel=synth, intent="bright_lead",
                                                  backend="wasapi_process", device=str(pid), max_iterations=2)),
             ):
                 try:
                     result = await call(operation, dry_run=False, allow_silent=operation == "plugin_design_to_target",
                                         **kwargs)
+                    if operation == "plugin_variations":
+                        files = {Path(t["audio_path"]) for t in result["takes"] if t.get("audio_path")}
+                        assert set((Path(tempfile.gettempdir()) / "fLMCP_takes").glob("*.wav")) == files
+                        assert len(files) == 2 or result["warnings"]
+                        print("Live registered recordings", len(files), result["warnings"], flush=True)
                     if result.get("ok") is False:
                         print("BLOCKED actual design audition", result["error"], flush=True)
                         await call(patch_tool, action="snapshot", name="Silent", **target)

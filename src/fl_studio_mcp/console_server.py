@@ -3676,10 +3676,9 @@ class ConsoleServer:
                 )
                 out = {
                     **plan,
-                    "ok": all(r["ok"] for r in applied),
+                    **sound_design.write_receipt(applied, len(plan["changes"])),
                     "dry_run": False,
                     "action": "morph",
-                    "applied_count": len(applied),
                     "applied": applied,
                 }
                 self._record_console_action(flat_name, flat_args, result=out, ok=bool(out["ok"]))

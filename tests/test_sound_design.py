@@ -645,3 +645,25 @@ def test_terminal_capture_cannot_claim_a_replacement_plugin(tmp_path, monkeypatc
         run(exercise)
     assert len(calls) == 2
     assert all(p["value"] == .12 for p in client.params)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "truncated", "inner"])
+def test_missing_setter_confirmations_are_not_retried(failure):
+    client = Mock()
+    changes = [dict(param=i, after=.5) for i in range(65)]
+    accepted = {"ok": True, "result": {}}
+    if failure == "timeout":
+        client.call_batch.side_effect = [[accepted] * 32, TimeoutError("no response")]
+        with pytest.raises(RuntimeError, match="32 applied, 32 unconfirmed, 1 not attempted"):
+            sound_design.apply_param_changes(client, index=0, slot=-1, location="channel", changes=changes)
+    else:
+        rows = [accepted] * 31
+        if failure == "inner":
+            rows.append({"ok": True, "result": {"ok": False, "error": "refused"}})
+        client.call_batch.side_effect = [[accepted] * 32, rows]
+        reports = sound_design.apply_param_changes(client, index=0, slot=-1, location="channel", changes=changes)
+        receipt = sound_design.write_receipt(reports, len(changes))
+        assert not receipt["ok"] and receipt["applied_count"] == 63 and receipt["unattempted_count"] == 1
+        assert receipt["failed_count"] == int(failure == "inner")
+        assert receipt["unconfirmed_count"] == int(failure == "truncated")
+    assert client.call_batch.call_count == 2
