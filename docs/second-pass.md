@@ -139,6 +139,8 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --mix-scope
 .venv/Scripts/python.exe scripts/check_session_regressions.py --best-scope
 .venv/Scripts/python.exe scripts/check_session_regressions.py --eq-refusal
+.venv/Scripts/python.exe scripts/check_session_regressions.py --unrelated-fx
+.venv/Scripts/python.exe scripts/check_session_regressions.py --track-refusal
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -347,10 +349,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc','mix-scope','best-scope','eq-refusal') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback','coupled','ceiling','dispatch','master-layout','publication','variation-reset','callback','getters','sparse','eq-read','adapters','fit-slots','page-formats','limiter-pages','iterations','adapter-contracts','count-rpc','mix-scope','best-scope','eq-refusal','unrelated-fx','track-refusal') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 42 modes pass 165/957 on #44 and 957/957 on the candidate. The default 29 are already part of
+These 44 modes pass 179/986 on #44 and 986/986 on the candidate. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -841,6 +843,31 @@ Use them to verify behavior, not to predict real-world failure rates.
   callback showed the same frequency, gain and width. A separate
   `--builtin-eq` run on 036f8f4 passed all 120 writes (maximum
   frequency error 0.341796875 Hz).
+* `--unrelated-fx` passed 2/14 on #44, 8/14 on dbc124b and 14/14
+  on fbf1ef9. The original implementation could miss a bad initial
+  reading. Tightening all reads caused a regression during rollback.
+  When an unrelated effect became unreadable after a trim, Master
+  stayed at −4 dB and the limiter at 0.6999500393867493 instead of 0.85.
+  The updated bridge reads just the dispatched controls for recovery,
+  then verifies everything. Six persistent FX failures still produce a
+  verification error while both controls return to their saved values.
+  Three extra tests exercise a missing, unreadable or replaced limiter,
+  leaving it untouched and restoring the fader.
+* `--track-refusal` passed 12/15 on #44 and dbc124b and 15/15 on
+  9a08156. A transient track-count drop during range validation caused
+  recovery to perform the only write and erase a manual change to 0.9.
+  A refreshed bridge tells the optimizer when it never entered a fader,
+  pan or stereo setter. A partial write or failed readback remains in
+  scope. Both groups use the real file client and dispatcher with
+  simulated FL APIs. These checks do not estimate fault prevalence.
+
+On FL 26.2.3 with 9a08156, `--mix` obtained three explicit refusals on
+track 999. It then moved the actual Master fader and limiter ceiling,
+insert pan, stereo separation and an EQ band. The driver injected a
+failure into replies for full checkpoint reads during rollback.
+The tool reported failed verification. After lifting the injection,
+the independent two-track diff was empty and the exact ceiling matched.
+The offline cases above inject at individual FL getters instead.
 
 On the disposable FL 26.2.3 project, `--mix` set Fruity Limiter Gain to
 0.375 outside the planner, injected one unreadable Gain result and checked
@@ -1897,6 +1924,84 @@ held catalog
 489 402 1053 695 520 359 608 461 323 305 290 257 300
 ```
 
+### Review of dbc124b
+
+A separate reviewer tested the complete diff against #44. The two
+rollback findings are reproduced under `--unrelated-fx` and
+`--track-refusal` above. The reviewer also matched 224 DSP arrays,
+80 multichannel meter fixtures, 32 and 48 kHz WAVs and an independent
+four-bar project transaction after normalizing temporary kit paths.
+The default, full and lean catalogs had identical schemas and annotations
+for 15, 292 and 65 tools. These were offline checks on Windows.
+
+With the environment at the top of this report, run the following in PowerShell.
+
+```powershell
+function Measure-Review { .venv/Scripts/python.exe scripts/measure_workflows.py --base $base --head dbc124bba3408c05d9a2983bae42853a8ad31927 @args }
+Measure-Review edit
+Measure-Review edit --held
+Measure-Review sketch
+Measure-Review sketch --held --pairs 13
+Measure-Review preview --held --pairs 13
+Measure-Review revisions --pairs 13
+Measure-Review catalog --pairs 13
+Measure-Review catalog --held --pairs 13
+Measure-Review requests --held
+```
+
+Q1 / median / Q3 in milliseconds. Early runs overlapped offline regression
+tests on the shared machine. Noisy series keep the initial seven pairs.
+The held catalog was slower through the edit despite a faster listing.
+The held sketch missed both the percentage and spread requirements.
+
+| Workflow | Base | Head | Wins | Gate |
+|---|---|---|---:|---|
+| Edit | 697/725/739 | 157/163/203 | 7/7 | PASS |
+| Edit held | 818/890/1081 | 218/231/344 | 7/7 | PASS |
+| Sketch | 2308/2335/2388 | 1924/1959/1982 | 7/7 | PASS |
+| Sketch held | 3094/3219/3863 | 2304/2913/3281 | 11/13 | MISS |
+| Preview held | 1607/1735/2000 | 1209/1348/1425 | 13/13 | PASS |
+| Jam revisions | 4542/4779/4974 | 3155/3331/3505 | 11/13 | PASS |
+| Catalog through edit | 229/238/268 | 137/165/193 | 10/13 | MISS |
+| Catalog held through edit | 228/231/264 | 227/242/250 | 6/13 | MISS |
+| Requests held | 694/712/724 | 522/537/560 | 7/7 | PASS |
+
+Raw observations in pair order, rounded milliseconds, base/head.
+
+```text
+edit
+752/194 725/158 725/156 673/163 706/212 797/155 688/215
+
+edit held
+1206/212 890/231 757/255 1110/224 1053/432 823/571 813/199
+
+sketch
+2439/1890 2335/1997 2336/1926 2331/1967 2546/2153 2249/1959 2285/1921
+
+sketch held
+2459/2062 2362/1856 3218/3052 5832/3281 3863/3101 5405/4931 5607/6831
+2946/3807 3094/2284 3219/2467 3126/2913 3789/2558 3456/2304
+
+preview held
+3331/1650 2368/1420 1847/1425 1735/1167 2268/1535 1771/1348 2000/1477
+1698/1362 1724/1166 1604/1224 1607/1139 1606/1254 1541/1209
+
+revisions
+13123/3295 4294/13901 4779/3331 4830/5662 4696/2975 5007/3432 4870/3210
+4974/3755 4339/2978 4542/3155 4280/3342 5711/3505 4750/3068
+
+catalog
+304/184 268/165 238/261 270/139 224/192 229/235 233/137
+343/443 223/129 227/165 249/136 257/137 236/163
+
+catalog held
+287/250 264/271 231/245 228/277 230/227 226/209 231/246
+267/242 335/224 231/280 236/238 223/229 226/209
+
+requests held
+728/566 707/553 720/537 681/526 712/663 965/483 662/519
+```
+
 ### Results that did not generalize
 
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
@@ -2071,7 +2176,7 @@ passed all 14 test invocations and both sets of 100 fixture repetitions
 on Windows Python 3.12.10. These are repeated observations on the same
 two fixtures. They do not measure a failure probability on hosted runners.
 
-With the dev environment active and FL closed, the local non-timing suite
+With the dev environment active and FL closed, the local non-timing suite at dbc124b
 passed 5,321 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
 combined produced the same 5,350 distinct, case-sensitive test IDs once each.
@@ -2083,6 +2188,13 @@ commit, rollback and related trajectories also disappeared with FL closed.
 Those tests can encounter the real unsaved-work guard. No real project was
 used. The live checks above are separate. The remaining checks passed,
 including 100/100 FLBench tasks, 30/30 offline trajectories and 72 Node tests.
+
+The two recovery fixes add 32 cases. The focused run on 9a08156 passed
+767 tests across mixer recovery, bridge handlers, mix checkpoints and
+convergence. The two Windows shard filters and timing splits at c61dfa4
+cover exactly the 5,382 distinct IDs collected from the source distribution
+(2,971 + 9 and 2,387 + 15). The five measurement tests in that distribution
+also passed. See the pull request for the final full-suite and CI results.
 
 Run `.venv/Scripts/python.exe scripts/check_sdist_tests.py` with the uv build
 dependencies cached. The unpacked #44 source distribution collected 4,324

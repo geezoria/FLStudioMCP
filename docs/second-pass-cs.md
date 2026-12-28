@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 957 kontrol prošlo na výchozí verzi 165, po úpravách všech 957.
+Z celkem 986 kontrol prošlo na výchozí verzi 179, po úpravách všech 986.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -141,8 +141,22 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Obnova pouze odeslaných změn mixu, zachování souběžných úprav | 1/52 | 52/52 | 51 | `Test-Session --mix-scope` |
 | Návrat k nejlepšímu zvuku bez přepsání dalších ovladačů | 2/16 | 16/16 | 14 | `Test-Session --best-scope` |
 | Odmítnutí vestavěného EQ před zápisem, obnova po částečném zápisu | 4/14 | 14/14 | 10 | `Test-Session --eq-refusal` |
+| Obnova faderu a limiteru při chybě čtení vedlejšího efektu | 2/14 | 14/14 | 12 | `Test-Session --unrelated-fx` |
+| Odmítnutí neplatné stopy bez přepsání ruční změny | 12/15 | 15/15 | 3 | `Test-Session --track-refusal` |
 
-Na `8d08fcc` prošly v obou skupinách jen čtyři případy. Po přijetí
+Na `dbc124b` prošlo 8/14 a 12/15 případů z posledních dvou řádků.
+Zpřísnění kontroly efektů v této větvi mohlo po chybě ponechat Master
+na −4 dB. Při automatickém návratu se teď čtou jen dotčené ovladače.
+Závěrečná kontrola zůstala úplná a hlásí i nedostupný vedlejší efekt.
+Když FL odmítne stopu před zápisem, obnova na ni nesáhne. Obě ochrany
+vyžadují aktualizovaný bridge.
+Na FL 26.2.3 proběhla i kontrola tří odmítnutí stopy 999 a návratu
+faderu, limiteru, panoramy, sterea a pásma EQ. Po simulované chybě
+čtení hlásil nástroj neúplné ověření. Následné porovnání obou stop
+nenašlo rozdíl ani v přesné hodnotě limiteru. Příkaz je
+`.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix`.
+
+Na `8d08fcc` prošly v každé ze skupin `--best-scope` a `--eq-refusal` jen čtyři případy. Po přijetí
 lepšího zvuku si optimalizátor dál pamatoval starší zápisy. Při dalším
 pokusu s filtrem proto přepsal i ručně změněnou rezonanci. Na 3x Osc
 ve FL 26.2.3 nyní po 12 zápisech prvního návrhu a jednom zápisu druhého
@@ -347,8 +361,10 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 5 350 případů. Všech pět testů
-měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
+testů našly oba spouštěče na `4ddc1f2` stejných 5 350 případů. Všech pět testů
+měření prošlo oběma způsoby. Po přidání 32 testů obnovy odpovídá všech
+5 382 případů v balíčku sjednocení obou částí Windows CI bez duplicit.
+Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 
 Na `205b68f` jednou selhalo souběžné načtení modelu na Windows a
