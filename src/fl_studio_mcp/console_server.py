@@ -3666,16 +3666,7 @@ class ConsoleServer:
                 sa = sound_design.load_patch_snapshot(str(snapshot_a))
                 sb = sound_design.load_patch_snapshot(str(snapshot_b))
                 client = get_client()
-                live_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-                live_name = str(live_resp.get("name") or "").strip() if isinstance(live_resp, dict) else ""
-                if (isinstance(live_resp, dict) and live_resp.get("ok") is False) or not live_name:
-                    err_msg = live_resp.get("error") if isinstance(live_resp, dict) else None
-                    raise ValueError(err_msg or f"No plugin loaded at {location} index={index} slot={slot}")
-                if sa.get("plugin") and live_name.casefold() != str(sa["plugin"]).casefold():
-                    raise ValueError(
-                        f"Target plugin mismatch: snapshots are for {sa['plugin']!r}, "
-                        f"but {location} index={index} slot={slot} hosts {live_name!r}."
-                    )
+                sound_design.check_patch_target(client, sa, sb, index=index, slot=slot, location=location)
                 plan = sound_design.plan_morph_patches(sa, sb, t=t_val, lock_groups=lock_groups)
                 if dry_run or not plan["changes"]:
                     return {**plan, "dry_run": dry_run, "action": "morph"}

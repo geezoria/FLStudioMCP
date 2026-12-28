@@ -1644,16 +1644,7 @@ def register(tools: ToolRegistrar) -> None:
             if not name:
                 raise ValueError("Provide `name` when action='restore'")
             snap = sound_design.load_patch_snapshot(name)
-            live_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-            live_name = str(live_resp.get("name") or "").strip() if isinstance(live_resp, dict) else ""
-            if (isinstance(live_resp, dict) and live_resp.get("ok") is False) or not live_name:
-                err = live_resp.get("error") if isinstance(live_resp, dict) else None
-                raise ValueError(err or f"No plugin loaded at {location} index={index} slot={slot}")
-            if snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
-                raise ValueError(
-                    f"Target plugin mismatch: snapshot {snap['name']!r} is for {snap['plugin']!r}, "
-                    f"but {location} index={index} slot={slot} hosts {live_name!r}."
-                )
+            sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
             changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
             if dry_run:
                 return {"ok": True, "dry_run": True, "action": "restore", "name": snap["name"], "plugin": snap["plugin"], "param_count": len(changes)}
@@ -1675,16 +1666,7 @@ def register(tools: ToolRegistrar) -> None:
                 raise ValueError("Provide both `snapshot_a` and `snapshot_b` when action='morph'")
             sa = sound_design.load_patch_snapshot(snapshot_a)
             sb = sound_design.load_patch_snapshot(snapshot_b)
-            live_resp = client.call("plugins.name", index=index, slot=slot, location=location)
-            live_name = str(live_resp.get("name") or "").strip() if isinstance(live_resp, dict) else ""
-            if (isinstance(live_resp, dict) and live_resp.get("ok") is False) or not live_name:
-                err = live_resp.get("error") if isinstance(live_resp, dict) else None
-                raise ValueError(err or f"No plugin loaded at {location} index={index} slot={slot}")
-            if sa.get("plugin") and live_name.casefold() != str(sa["plugin"]).casefold():
-                raise ValueError(
-                    f"Target plugin mismatch: snapshots are for {sa['plugin']!r}, "
-                    f"but {location} index={index} slot={slot} hosts {live_name!r}."
-                )
+            sound_design.check_patch_target(client, sa, sb, index=index, slot=slot, location=location)
             plan = sound_design.plan_morph_patches(sa, sb, t=t, lock_groups=lock_groups)
             if dry_run or not plan["changes"]:
                 return {**plan, "dry_run": dry_run, "action": "morph"}

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 from anyio import run
 from mcp.client import Client
 
-from fl_studio_mcp import sound_design
+from fl_studio_mcp import sound_design, variations
 from fl_studio_mcp.server import build_app
 from fl_studio_mcp.tools import plugins as plugin_tools
 
@@ -316,3 +320,50 @@ def test_shape_rejects_layout_change_between_plan_and_backup(tmp_path, monkeypat
             assert before == [p["value"] for p in client.params]
 
     run(exercise)
+
+
+@pytest.mark.parametrize("action,count", [("restore", 3), ("morph", 3), ("variation", 1025), ("mapped", 23)])
+def test_changed_layout_cannot_retarget_a_saved_patch(tmp_path, monkeypatch, action, count):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client)
+    if action != "mapped":
+        client.params = [{"idx": i, "value": .95, "name": f"Macro {i}"} for i in range(count)]
+        client.params[-1]["name"] = ""
+    sound_design.save_patch_snapshot(client, "old", index=0, mapped_only=action == "mapped")
+    client.params[-1].update(name="Master Vol", value=.12)
+    sound_design.save_patch_snapshot(client, "current", index=0)
+    client.call = Mock(wraps=client.call)
+    client.call_batch = Mock(wraps=client.call_batch)
+
+    async def exercise():
+        args = (dict(action="morph", snapshot_a="current", snapshot_b="old")
+                if action == "morph" else dict(action="restore", name="old"))
+        async with Client(build_app(toolsets="compact")) as mcp:
+            for dry_run in (False, True):
+                reply = await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": {
+                    "index": 0, "dry_run": dry_run, **args}})
+                assert reply.is_error and "layout" in reply.content[0].text
+
+    if action == "variation":
+        with pytest.raises(ValueError, match="layout"):
+            variations.restore_snapshot(client, "old", index=0)
+    else:
+        run(exercise)
+    assert client.params[-1]["value"] == .12
+    assert all(c.args[0] != "project.saveUndo" for c in client.call.call_args_list)
+    assert all(a != "plugins.setParam" for c in client.call_batch.call_args_list for a, _ in c.args[0])
+
+
+def test_legacy_patch_without_layout_still_restores(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    client = FakeSynthClient()
+    path = Path(sound_design.save_patch_snapshot(client, "lead", index=0)["path"])
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("layout_sha256", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    client.params[7]["value"] = .01
+    assert variations.restore_snapshot(client, "lead", index=0)["ok"]
+    assert client.params[7]["value"] == .5

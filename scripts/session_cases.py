@@ -112,7 +112,17 @@ def _live(case, held):
                 data = sound_design.load_patch_snapshot("Dry")
                 data.pop("saved_at")
                 assert result["ok"] and data["params"]
-            return {"read_ms": _ms(now), "exchanges": rpc.call_count}, _digest(data)
+            metrics = {"read_ms": _ms(now), "exchanges": rpc.call_count}
+        if case == "patch":
+            # Independent read after timing, on every revision. Only the new
+            # ordered-label checksum is additive. Compare every old field.
+            live = client.call("plugins.params", index=1, slot=int(held), location="mixer",
+                               offset=0, limit=128)
+            labels = [p["name"].strip() for p in live["params"]]
+            assert len(labels) == live["total"] == len(data["params"])
+            if "layout_sha256" in data:
+                assert data.pop("layout_sha256") == hashlib.sha256(json.dumps(labels).encode()).hexdigest()
+        return metrics, _digest(data)
     finally:
         client.close()
 

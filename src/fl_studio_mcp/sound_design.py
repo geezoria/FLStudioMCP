@@ -620,18 +620,16 @@ def save_patch_snapshot(
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe, path = _resolve_confined_patch_path(name, mode="write")
+    loc = dict(index=index, slot=slot, location=location)
+    plugin_name, total, inventory = _inventory(client, loc)
+    mapped = _control_map(loc, plugin_name, total, inventory)
+    if expected_map is not None and any(
+        mapped[key] != expected_map[key] for key in ("plugin", "param_count", "controls")
+    ):
+        raise ValueError("Plugin controls changed after planning. No edits applied. Preview the sound again.")
     if mapped_only:
-        mapped = map_plugin_controls(client, index=index, slot=slot, location=location)
-        if expected_map is not None and any(
-            mapped[key] != expected_map[key] for key in ("plugin", "param_count", "controls")
-        ):
-            raise ValueError("Plugin controls changed after planning. No edits applied. Preview the sound again.")
         params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
-        plugin_name = mapped["plugin"]
     else:
-        loc = dict(index=index, slot=slot, location=location)
-        plugin_name, total, inventory = _inventory(client, loc)
-        mapped = _control_map(loc, plugin_name, total, inventory)
         params = {str(p["idx"]): round(float(p["value"]), 5) for p in inventory}
 
     if extra_params:
@@ -649,6 +647,7 @@ def save_patch_snapshot(
     payload = {
         "name": safe,
         "plugin": plugin_name,
+        "layout_sha256": _layout(inventory),
         "saved_at": time.time(),
         "location": location,
         "index": index,
@@ -673,6 +672,33 @@ def load_patch_snapshot(name: str) -> dict[str, Any]:
     if not path.is_file():
         raise ValueError(f"Patch snapshot {safe!r} not found")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def check_patch_target(client, *snapshots, index: int, slot: int, location: str) -> None:
+    """Validate both morph endpoints against one live inventory before preview or undo."""
+    loc = dict(index=index, slot=slot, location=location)
+    expected = [s["layout_sha256"] for s in snapshots if "layout_sha256" in s]
+    if expected and hasattr(client, "call_batch"):
+        live_name, _, rows = _inventory(client, loc)
+        layout = _layout(rows)
+    else:
+        # Older patch files carry only the plugin name. Keep the specific
+        # empty-slot diagnostic for clients with only a single-call adapter.
+        live = client.call("plugins.name", **loc)
+        live_name = str(live.get("name") or "").strip() if isinstance(live, dict) else ""
+        if not live_name or live.get("ok") is False:
+            error = live.get("error") if isinstance(live, dict) else None
+            raise ValueError(error or f"No plugin loaded at {location} index={index} slot={slot}")
+        layout = None
+    for snap in snapshots:
+        if snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
+            raise ValueError(
+                f"Target plugin mismatch: snapshot {snap.get('name')!r} is for {snap['plugin']!r}, "
+                f"but {location} index={index} slot={slot} hosts {live_name!r}."
+            )
+    if expected and (not layout or any(value != layout for value in expected)):
+        raise ValueError("Plugin parameter layout differs from the saved patch. "
+                         "No edits applied. Select the original plugin layout or capture a new snapshot.")
 
 
 def list_patch_snapshots(plugin: str | None = None) -> dict[str, Any]:

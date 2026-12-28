@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -69,6 +70,24 @@ async def check(pid):
         else:
             raise AssertionError("A mismatched plan passed the backup guard")
         print("PASS live patch and mapping", patch["param_count"], mapped["mapped_count"], flush=True)
+
+        patch_tool = "plugin_patch_morph"
+        receipt = await call(patch_tool, action="snapshot", name="EQ2-copy", **loc)
+        path = Path(receipt["path"])
+        other = json.loads(path.read_text(encoding="utf-8"))
+        assert other["layout_sha256"] == patch["layout_sha256"]
+        args = dict(action="morph", snapshot_a="EQ2", snapshot_b="EQ2-copy", **loc)
+        assert (await call(patch_tool, **args))["dry_run"]
+        other["layout_sha256"] = "0" * 64
+        path.write_text(json.dumps(other), encoding="utf-8")
+        await call(patch_tool, dry_run=False, failure=True, **args)
+        await call(patch_tool, action="restore", name="EQ2-copy", dry_run=False, failure=True, **loc)
+        restore = dict(action="restore", name="EQ2", **loc)
+        assert (await call(patch_tool, **restore))["dry_run"]
+        assert (await call(patch_tool, dry_run=False, **restore))["applied_count"] == patch["param_count"]
+        await call(patch_tool, action="snapshot", name="EQ2-after", **loc)
+        assert sound_design.load_patch_snapshot("EQ2-after")["params"] == patch["params"]
+        print("PASS live layout rejection, restore and parameter readback", flush=True)
 
         original = (await call("pattern_current"))["index"]
         index = (await call("pattern_create", name="PassTwo restore"))["index"]

@@ -1941,12 +1941,7 @@ def restore_snapshot(client: Any, name: str, *, index: int, slot: int = -1, loca
     from . import sound_design
 
     snap = sound_design.load_patch_snapshot(name)
-    live = client.call("plugins.name", index=index, slot=slot, location=location)
-    live_name = str(live.get("name") or "").strip() if isinstance(live, dict) else ""
-    if not live_name:
-        raise ValueError(f"No plugin loaded at {location} index={index} slot={slot}")
-    if snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
-        raise ValueError(f"Snapshot {snap.get('name')!r} is for {snap['plugin']!r}, but the target hosts {live_name!r}")
+    sound_design.check_patch_target(client, snap, index=index, slot=slot, location=location)
     changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
     client.call("project.saveUndo", name=undo_name or f"fLMCP restore patch {snap.get('name')}")
     applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
@@ -2054,7 +2049,7 @@ def generate_plugin_variations(
         }
 
     base_name = _tagged_snap_name(f"_{tag}_base")
-    sound_design.save_patch_snapshot(client, base_name, index=index, slot=slot, location=location)
+    sound_design.save_patch_snapshot(client, base_name, index=index, slot=slot, location=location, expected_map=mapped)
     client.call("project.saveUndo", name=f"fLMCP variations {plugin}")
 
     def _restore_baseline() -> int:

@@ -24,6 +24,7 @@ CASES = (
     "test_sound_design.py::test_warm_mapping_observes_new_roles_on_previously_unmapped_controls",
     "test_sound_design.py::test_full_patch_keeps_unnamed_rows_and_never_saves_a_prefix",
     "test_sound_design.py::test_shape_rejects_layout_change_between_plan_and_backup",
+    "test_sound_design.py::test_changed_layout_cannot_retarget_a_saved_patch",
 )
 
 
