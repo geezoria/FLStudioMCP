@@ -1696,12 +1696,12 @@ def h_mixer_slot_count(p):
 
 
 def h_mixer_fx_slots(p):
-    return _fx_slots(_mixer_track(p["track"]))
+    return _fx_slots(_mixer_track(p["track"]), strict=p.get("strict") is True)
 
 
 def _fx_slots(tr, strict=False):
-    # A display can tolerate unavailable rows. Restore treats an absent
-    # slot as permission to bypass an FX added after the checkpoint.
+    # A display can tolerate unavailable rows. A checkpoint or EQ fit
+    # must distinguish an unreadable effect from an unoccupied slot.
     count = _slot_count(tr, strict)
     slots = []
     for s in range(count):

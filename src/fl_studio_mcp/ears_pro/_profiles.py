@@ -289,8 +289,13 @@ def _parse_plugin_display(text: Any, unit: str) -> float | None:
 def _pick_eq2_limiter_slots(bridge: Any, track: int) -> dict[str, Any]:
     eq2_plugin = _attr("EQ2_PLUGIN", EQ2_PLUGIN)
     lim_plugin = _attr("LIMITER_PLUGIN", LIMITER_PLUGIN)
-    bridge_call = _attr("_bridge_call", _bridge_call)
-    slots = bridge_call(bridge, "mixer.fxSlots", track=track).get("slots") or []
+    rack = _eq2_read(bridge, "mixer.fxSlots", track=track, strict=True)
+    slots = rack.get("slots")
+    if not isinstance(slots, list) or rack.get("slot_count", len(slots)) != len(slots):
+        raise ValueError("Incomplete FX slot list. Check the mixer before fitting the EQ.")
+    if any(s.get("valid") not in (0, 1) or (s["valid"] and not str(s.get("name") or "").strip())
+           for s in slots):
+        raise ValueError("Unknown FX slot occupancy or missing effect name. Check the mixer.")
 
     def named(plugin: str) -> list[int]:
         return [int(s["slot"]) for s in slots

@@ -54,20 +54,7 @@ def _eq2_limiter_slots(client, track: int) -> dict[str, Any]:
     The last Fruity Limiter on the track, and the last Fruity Parametric EQ 2
     before it (or the last EQ 2 at all when none sits before it).
     """
-    ears_pro = _get_ears_pro()
-
-    slots = client.call("mixer.fxSlots", track=track).get("slots") or []
-
-    def named(plugin: str) -> list[int]:
-        return [int(s["slot"]) for s in slots
-                if s.get("valid") and str(s.get("name") or "").casefold() == plugin.casefold()]
-
-    limiter_slots = named(ears_pro.LIMITER_PLUGIN)
-    limiter_slot = limiter_slots[-1] if limiter_slots else None
-    eq_slots = named(ears_pro.EQ2_PLUGIN)
-    eq_before = [slot for slot in eq_slots if limiter_slot is None or slot < limiter_slot]
-    eq_slot = (eq_before or eq_slots)[-1] if eq_slots else None
-    return {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "eq_slots": eq_slots, "limiter_slots": limiter_slots}
+    return _get_ears_pro()._pick_eq2_limiter_slots(client, track)
 
 
 def _parse_display(text: Any, unit: str) -> float | None:
@@ -141,6 +128,7 @@ def _apply_eq2_limiter_plan(
     load_effect,
     *,
     apply_width: bool = False,
+    expected_slots: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write one `plan_eq2_limiter_iteration` result to the EQ 2 and limiter on `track`.
 
@@ -152,6 +140,12 @@ def _apply_eq2_limiter_plan(
     ears_pro = _get_ears_pro()
 
     picked = pkg._eq2_limiter_slots(client, track)
+    if expected_slots is not None and any(
+        expected_slots[key] != picked[key] for key in ("eq_slot", "limiter_slot")
+    ):
+        # Older bridges can report an empty slot on read failure. The
+        # existing second scan must agree before checkpoint or auto-load.
+        raise ValueError("The EQ or limiter slot changed after planning. Check the mixer and retry.")
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
     eq_slots, limiter_slots = picked["eq_slots"], picked["limiter_slots"]
     eq_edits = plan["eq"].get("edits") or []
@@ -959,6 +953,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 auto_load_plugins,
                 mixer_load_effect,
                 apply_width=apply_width,
+                expected_slots=live,
             ),
         }
         if live is not None:
