@@ -92,7 +92,7 @@ dvou nezávislých agentů na obou verzích z tohoto pokusu neplyne.
 
 ### Cílené testy chyb a obnovy
 
-Z celkem 380 kontrol prošlo na výchozí verzi 50, po úpravách všech 380.
+Z celkem 398 kontrol prošlo na výchozí verzi 50, po úpravách všech 398.
 Tabulka uvádí počet splněných kontrol na stejných vstupech. Rozptyl časů
 se tady neměří. [Podrobný postup](second-pass.md#safety-and-recovery)
 rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné pokrytí v původní verzi.
@@ -120,6 +120,15 @@ rozlišuje technické chyby, kontrolní případy s platnými vstupy a neúplné
 | Ověření hodnoty v Pitcheru a hlášení chyby | 1/28 | 28/28 | 27 | `Test-Session --pitcher` |
 | Rozlišení skutečného kroku Pitcheru od sousedních hodnot | 5/20 | 20/20 | 15 | `Test-Session --speed` |
 | Přesnost obnovených a prolínaných hodnot pluginů | 0/25 | 25/25 | 25 | `Test-Session --exact` |
+| Automatický návrat po poslechu, včetně přerušení a ztraceného zápisu | 0/18 | 18/18 | 18 | `Test-Session --design-rollback` |
+
+Přísná kontrola vyžaduje přesný zápis i výslednou hodnotu. Na původním
+`main` se ovladač někdy vrátil správně díky zaokrouhlení nahoru. Meziverze
+`2ca3f1a` po zaokrouhlení dolů hlásila úspěch při 76/256 místo 77/256.
+Na skutečném 3x Osc s pevně daným vyhodnocením poslechu se po automatickém
+návratu 12 ovladačů shodovalo všech 114 hodnot před ruční obnovou.
+Server rozpoznal i simulovanou ztrátu zápisu. Ověření stojí jedno čtení
+celého pluginu navíc a pohyblivý parametr může přesnou kontrolu odmítnout.
 
 Na závěr v jednorázovém projektu s prázdným Masterem a insertem 5 spusťte
 `.venv/Scripts/python.exe scripts/check_session_live.py --scratch-pid $owned.Id --mix`.
@@ -166,7 +175,7 @@ bylo 1. nechtěné zápisy, 2. schvalování a zastaralý stav, 3. probuzení FL
 
 V rozbaleném zdrojovém balíčku se v meziverzi `5ab853e` přes `pytest`
 nenačetlo pět testů měření. Po přidání kořenového souboru s konfigurací
-testů najdou oba spouštěče stejných 4 769 případů. Všech pět testů
+testů najdou oba spouštěče stejných 4 787 případů. Všech pět testů
 měření prošlo oběma způsoby. Ověření vyžaduje místní mezipaměť uv
 a příkaz `.venv/Scripts/python.exe scripts/check_sdist_tests.py`.
 

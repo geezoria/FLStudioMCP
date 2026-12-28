@@ -118,6 +118,7 @@ Measure-Session guard --pairs 3
 .venv/Scripts/python.exe scripts/check_session_regressions.py --pitcher
 .venv/Scripts/python.exe scripts/check_session_regressions.py --speed
 .venv/Scripts/python.exe scripts/check_session_regressions.py --exact
+.venv/Scripts/python.exe scripts/check_session_regressions.py --design-rollback
 .venv/Scripts/python.exe scripts/check_sdist_tests.py
 .venv/Scripts/python.exe scripts/check_long_queries.py
 .venv/Scripts/python.exe scripts/session_report.py
@@ -288,10 +289,10 @@ the fault. This is a correctness comparison only.
 To repeat the targeted regressions in one PowerShell command, run
 
 ```powershell
-foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
+foreach ($test in 'followup','bounds','slots','writes','recovery','display','readback','progress','presentation','units','semantic','capture','builtin-eq','probes','precision','normalized','layout','limiter','pitcher','speed','exact','design-rollback') { .venv/Scripts/python.exe scripts/check_session_regressions.py "--$test"; if ($LASTEXITCODE) { throw $test } }
 ```
 
-These 21 modes pass 50/380 on #44 and 380/380 on b944029. The default 29 are already part of
+These 22 modes pass 50/398 on #44 and 398/398 on 3f1e690. The default 29 are already part of
 `--followup`. Cases deliberately include failure conditions discovered
 during review, multiple paths through shared code and positive controls.
 Use them to verify behavior, not to predict real-world failure rates.
@@ -554,6 +555,23 @@ Use them to verify behavior, not to predict real-world failure rates.
   The live `--mix` check on FL 26.2.3 also observed 199/256 and 7/256
   unchanged after two independent snapshots and a halfway morph. After a
   manual test write of 0.5 each restore returned exactly to its starting step.
+* `--design-rollback` passed 0/18 on #44, 2/18 on 2ca3f1a and 18/18
+  on 3f1e690. The compact MCP client exercises nine cases with and without
+  display text. A stepped control at 77/256 received 0.3008 on #44 and
+  happened to return to its original step. At 2ca3f1a the optimizer rounded
+  its precise backup to 0.300781 and announced success at 76/256. The gate
+  requires both the exact argument and the resulting setting. It includes
+  a better intermediate audition, continuous values, interruptions, invalid
+  readbacks, changed labels and ignored writes. The optimizer keeps the
+  six-decimal grid for new proposals and retains actual values from the
+  post-audition layout check. Quantization can therefore affect the next
+  proposal. One extra inventory verifies a reset. Exact comparison may
+  reject a drifting control. The error preserves the backup name.
+  With fixed auditory features and live 3x Osc, all 114 values matched
+  after an automatic 12-control rollback, before any manual recovery.
+  Suppressing the reset while acknowledging it triggered an error.
+  Both cases took eight batch calls each, excluding individual calls
+  and the independent snapshots. Run the `--synth 4` check above.
 
 The three `--layout` count checks stop at the first audition. Each cell
 shows exchanges / rows read on a cold map, then the two warm observations.
@@ -576,11 +594,12 @@ plugin includes labels that #44 never checked. There is no timing claim.
   A mismatched layout checksum blocked both restore and morph. Restoring
   the matching EQ 2 patch preserved all 36 values on live readback.
   A 3x Osc trial shaped a sound, generated two variations and restored all
-  114 parameters. Isolated process capture returned silence. The real design
+  114 parameters. In an early trial isolated process capture returned silence. The real design
   call aborted with zero iterations and a verified unchanged patch. A separate
   run substituted a fixed feature vector for the unavailable audio feedback.
-  Two iterations and rollback used actual FL controls. This verifies the edit
-  path only. No driver, device or system volume changes were made.
+  Two iterations and rollback used actual FL controls. The 3f1e690 rerun
+  also completed two iterations using real process capture. Neither trial
+  establishes a listening preference. No driver, device or system volume changes were made.
   The check compares a committed FL readback because the host quantizes velocity.
   FL Studio 26.2.3 build 5893, API 46, 186 passed, zero failed, one inapplicable
   balance check without audible role measurements. With FL closed we temporarily
@@ -896,6 +915,14 @@ the morph precision error and an import failure with the console pytest
 launcher on the unpacked source distribution. A separate evaluator repeated
 the blind replay, confirmed the 300 suggestions and verified the input files.
 
+The fifteenth reviewer covered all 86 files at 2ca3f1a. They confirmed
+the 16 timing gates, both test launchers, 1,074 selected tests, 380 targeted
+assertions and matching outputs in 100 audio and 198 DSP comparisons.
+They reproduced the saved edit at 717 → 169 ms, the sketch at 2,731 →
+2,308 ms and the catalog through edit at 293 → 176 ms (seven wins each).
+Their automatic rollback finding prompted 3f1e690. An independent evaluator
+also replayed the sealed cases on 2ca3f1a with unchanged choices and ranks.
+
 * The initial Jam comparison passed. A separate repeat at 076ba60 on a busy machine
   (`revisions-frozen`) **failed** at 13,110 [10,563–18,873] → 13,163
   [7,752–13,708] ms, 5/7 wins. Its peak was 414.5 → 294.9 MiB and CPU
@@ -982,11 +1009,11 @@ and on 3.12.10 against 1d4a237. CI used 3.13.17. The cause remains unknown.
 The test and deadline are unchanged.
 
 With the dev environment active and FL closed, the local non-timing suite
-passed 4,740 tests and skipped five. All 24 timing tests passed with the
+passed 4,758 tests and skipped five. All 24 timing tests passed with the
 original budgets. Both Windows shard filters and timing splits
-combined produced the same 4,769 distinct, case-sensitive test IDs once each.
+combined produced the same 4,787 distinct, case-sensitive test IDs once each.
 The earlier split had 4,399 passes, five skips and 20 timing tests. Four
-cases moved and 345 new regression tests were added. The first run with
+cases moved and 363 new regression tests were added. The first run with
 scratch FL open had 12 failures. Stale batch
 fixtures and the file length guard needed fixes. Four failures in offline
 commit, rollback and related trajectories also disappeared with FL closed.
@@ -1001,6 +1028,7 @@ exited with an import error, while `python -m pytest` collected 4,744.
 Shipping the repository's root conftest restores the same import path and
 module isolation in the source distribution. Both launchers collected
 the same 4,769 IDs and passed all five measurement tests at 728ff40.
+With the design rollback tests both collected 4,787 and passed all five at 3f1e690.
 The rest of the suite ran in the checkout. The wheel is unaffected.
 
 ```powershell
