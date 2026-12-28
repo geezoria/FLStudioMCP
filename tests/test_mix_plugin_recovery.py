@@ -830,6 +830,186 @@ def test_full_mix_scope(monkeypatch, rack, field, failure):
                              "after-best": 2, "after-reset": 3}[failure]
 
 
+@pytest.fixture
+def mix_wire(monkeypatch, tmp_path, rack):
+    """Run mixer and plugin calls through command files and the real handlers."""
+    import json
+    import time
+    from fl_studio_mcp.bridge_client import BridgeClient
+
+    client = BridgeClient(bridge_dir=tmp_path)
+    client._wake_sender = None
+    client.heartbeat_file.write_text(json.dumps({"protocol": 2, "ts": time.time()}))
+    rack.track = 0
+    rack.labels = ["Limiter ceiling", "Drive"]
+    rack.values = [.85, .41]
+    rack.controls = {i: {"volume": .8, "pan": .1, "stereo_separation": .1} for i in range(17)}
+    rack.moves = []
+    rack.commands = []
+    original = rack.call
+
+    def respond(action, request_id, deadline, **kwargs):
+        cmd = json.loads(client.command_file.read_bytes())
+        assert cmd["id"] == request_id
+        items = cmd.get("batch", [cmd])
+        rack.commands.extend(items)
+        rows = [bridge._action_response(item, include_traceback=False) for item in items]
+        return {"ok": True, "results": rows} if "batch" in cmd else rows[0]
+
+    def single(action, **p):
+        if action == "project.metadata":
+            return {"mixer_tracks": 18, "title": "Session"}
+        if action == "mixer.allTracks" or not action.startswith(("mixer.", "plugins.")):
+            return original(action, **p)
+        return client.call(action, **p)
+
+    def set_knob(t, field, value):
+        rack.moves.append((t, field, value))
+        rack.controls[t][field] = value
+
+    monkeypatch.setattr(bridge, "_log", lambda *_: None)
+    monkeypatch.setattr(client, "_wait_for_response", respond)
+    monkeypatch.setattr(rack, "call", single)
+    monkeypatch.setattr(rack, "call_batch", client.call_batch)
+    m = bridge.mixer
+    monkeypatch.setattr(m, "trackCount", lambda: 18)
+    monkeypatch.setattr(m, "getTrackName", lambda i: "Master" if not i else f"Track {i}")
+    monkeypatch.setattr(m, "getTrackVolume", lambda i, mode=0: (
+        bridge._fader_db(rack.controls[i]["volume"]) if mode else rack.controls[i]["volume"]))
+    monkeypatch.setattr(m, "getTrackPan", lambda i: rack.controls[i]["pan"])
+    monkeypatch.setattr(m, "getTrackStereoSep", lambda i: rack.controls[i]["stereo_separation"])
+    for suffix, key in (("Volume", "volume"), ("Pan", "pan"), ("StereoSep", "stereo_separation")):
+        monkeypatch.setattr(m, "setTrack" + suffix, lambda t, v, k=key: set_knob(t, k, v))
+    for fn in ("isTrackMuted", "isTrackSolo", "isTrackArmed", "getTrackColor", "getRouteSendActive"):
+        monkeypatch.setattr(m, fn, lambda *_: 0, raising=False)
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(m, "getSlotCount", lambda *_: 2, raising=False)
+    monkeypatch.setattr(m, "getTrackPluginId", lambda t, s: t * 10 + s)
+    monkeypatch.setattr(m, "getPluginMixLevel", lambda t, s: .7, raising=False)
+    monkeypatch.setattr(m, "isTrackSlotsEnabled", lambda t: 1, raising=False)
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 100, raising=False)
+    monkeypatch.setattr(bridge.device, "getLinkedValue", lambda ev: 1, raising=False)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda t, s, ug: t == 0)
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda t, s, *_: "Other FX" if s else rack.name)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda pid, t, s, *_: (
+        f"Independent {pid}" if s else rack.labels[pid]))
+    return rack
+
+
+@pytest.mark.parametrize("phase", ["initial", "rollback"])
+@pytest.mark.parametrize("fault", ["occupancy", "name", "mix", "sentinel", "enabled", "rack", "healthy"])
+def test_full_mix_unrelated_fx(monkeypatch, mix_wire, phase, fault):
+    rack = mix_wire
+    broken = []
+    triggered = []
+    sample = []
+
+    def inject(module, method, predicate):
+        get = getattr(module, method)
+
+        def faulty(*args):
+            if broken and predicate(*args):
+                triggered.append(method)
+                if fault == "sentinel":
+                    return -1
+                raise RuntimeError("unreadable unrelated FX slot")
+            return get(*args)
+
+        monkeypatch.setattr(module, method, faulty)
+
+    if fault == "enabled":
+        inject(bridge.device, "getLinkedValue", lambda ev: ev == 101)
+    elif fault == "rack":
+        inject(bridge.mixer, "isTrackSlotsEnabled", lambda t: t == 0)
+    elif fault != "healthy":
+        module, fn = {"occupancy": (bridge.plugins, "isValid"), "name": (bridge.plugins, "getPluginName")
+                      }.get(fault, (bridge.mixer, "getPluginMixLevel"))
+        inject(module, fn, lambda t, s, *_: t == 0 and s == 1)
+
+    if phase == "initial":
+        broken.append(True)
+    original = rack.call
+
+    def call(action, **p):
+        result = original(action, **p)
+        if action == "plugins.setParamValue":
+            sample.append((rack.controls[0]["volume"], rack.values[0]))
+            broken.append(True)
+        return result
+
+    monkeypatch.setattr(rack, "call", call)
+    monkeypatch.setattr(loudness, "report", lambda *_: {"integrated_lufs": -9., "true_peak_dbtp": .5})
+    result = rack.tools["mixer_converge_mix"](mode="full", max_iterations=1, dry_run=False)
+    if fault != "healthy":
+        assert triggered and not result["ok"] and not result.get("rolled_back_to_best"), result
+        if phase == "initial":
+            assert not rack.moves and not rack.writes and not result.get("checkpoint")
+            return
+        assert result.get("rollback_error"), result
+    else:
+        assert result["rolled_back_to_best"], result
+    assert len(sample) == 1 and sample[0][0] < .8 and sample[0][1] < .8, (sample, result)
+    assert rack.controls[0]["volume"] == .8 and rack.values == [.85, .41], (rack.moves, rack.values, result)
+    assert all(c["params"].get("slot") == 0 for c in rack.commands if c["action"].startswith("plugins.set"))
+    assert not any(c["action"] == "mixer.setSlot" for c in rack.commands)
+
+
+@pytest.mark.parametrize("field", ["volume", "pan", "stereo_separation"])
+@pytest.mark.parametrize("case", ["range", "partial", "readback", "accepted", "earlier"])
+def test_mix_track_refusal(monkeypatch, mix_wire, field, case):
+    rack = mix_wire
+    old = rack.controls[16][field]
+    proposal = {"pan": dict(kind="pan", track=16, after=.35),
+                "stereo_separation": dict(kind="stereo_separation", track=16, after=.35),
+                "volume": dict(kind="gain_db", track=16, after_db=-3.)}[field]
+    errors = []
+    reject = []
+    method = {"volume": "setTrackVolume", "pan": "setTrackPan", "stereo_separation": "setTrackStereoSep"}[field]
+    setter = getattr(bridge.mixer, method)
+
+    def count():
+        if reject:
+            reject.pop()
+            return 17
+        return 18
+
+    def set_knob(track, value):
+        setter(track, value)
+        if len(rack.moves) == 1:
+            if case == "partial":
+                raise RuntimeError("setter moved before error")
+            if case == "readback":
+                reject.append(True)
+
+    def drive(**cb):
+        if case == "earlier":
+            assert cb["apply_fn"]([proposal])["ok"]
+        if case in ("range", "earlier"):
+            rack.controls[16][field] = .9
+            reject.append(True)
+        try:
+            applied = cb["apply_fn"]([proposal])
+            if applied.get("ok") is False:
+                errors.append(applied["error"])
+        except Exception as exc:
+            errors.append(str(exc))
+        restored = cb["restore_fn"](None)
+        return dict(ok=False, rolled_back_to_best=restored["ok"], rollback_error=restored.get("error"))
+
+    monkeypatch.setattr(bridge.mixer, "trackCount", count)
+    monkeypatch.setattr(bridge.mixer, method, set_knob)
+    monkeypatch.setattr(closed_loop_mix, "converge_multitrack_mix", drive)
+    result = rack.tools["mixer_converge_mix"](mode="full", dry_run=False, kick_track=16)
+    assert bool(errors) == (case != "accepted") and not reject, (result, errors)
+    if case == "range":
+        assert "out of range" in errors[0]
+        assert rack.controls[16][field] == .9 and not rack.moves, (rack.moves, result)
+        assert result.get("rollback_error") and not result["rolled_back_to_best"]
+    else:
+        assert len(rack.moves) == 2 and rack.controls[16][field] == old, (rack.moves, result)
+        assert result["rolled_back_to_best"], (errors, result)
+
+
 @pytest.mark.parametrize("case", ["none", "type", "throw", "count", "fewer", "setter", "lost"])
 def test_full_mix_eq_refusal(monkeypatch, rack, case):
     """Run actual EQ handlers, including the first setter of a partial application."""

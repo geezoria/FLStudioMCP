@@ -132,6 +132,8 @@ if __name__ == "__main__":
     group.add_argument("--mix-scope", action="store_true", help="Preserve manual changes across full mix recovery")
     group.add_argument("--best-scope", action="store_true", help="Scope sound recovery to the accepted audition")
     group.add_argument("--eq-refusal", action="store_true", help="Check real bridge EQ refusals before recovery")
+    group.add_argument("--unrelated-fx", action="store_true", help="Recover with a broken unrelated FX getter")
+    group.add_argument("--track-refusal", action="store_true", help="Distinguish track refusal from setter failure")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -278,6 +280,10 @@ if __name__ == "__main__":
     if args.eq_refusal:
         cases = ("test_mix_plugin_recovery.py::test_full_mix_eq_refusal", "test_bridge_handlers.py::test_eq_rejection")
         refs = [BASE, "8d08fcc", args.head]
+    if args.unrelated_fx or args.track_refusal:
+        case = "test_full_mix_unrelated_fx" if args.unrelated_fx else "test_mix_track_refusal"
+        cases = ("test_mix_plugin_recovery.py::" + case,)
+        refs = [BASE, "dbc124b", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
