@@ -425,6 +425,14 @@ def _layout(rows):
     return hashlib.sha256(json.dumps(labels, ensure_ascii=True).encode()).hexdigest()
 
 
+def design_layout(rows):
+    """Include every address, even on adapters with sparse semantic IDs."""
+    labels = [(p.get("idx", p.get("index")), p["name"].strip()) for p in rows]
+    if len({idx for idx, _ in labels}) != len(rows):
+        raise ValueError("Duplicate parameter in plugin layout. Preview again.")
+    return {"count": len(labels), "digest": hashlib.sha256(json.dumps(labels).encode()).hexdigest()}
+
+
 def _control_map(loc, name, total, rows, cached=None, *, for_edit=False):
     mapped = cached if cached is not None else classify_parameters(rows)
     if cached is None and rows:
@@ -455,6 +463,7 @@ def _control_map(loc, name, total, rows, cached=None, *, for_edit=False):
         # A control's display can change format or fail independently. Keep
         # full precision until backup, outside the public map and disk cache.
         result["_values"] = {p["idx"]: values[p["idx"]]["value"] for p in enriched.values()}
+        result["_layout"] = _layout(rows)
     return result
 
 
@@ -466,12 +475,16 @@ def map_plugin_controls(
     location: str = "channel",
     refresh: bool = False,
     for_edit: bool = False,
+    design_rows: list | None = None,
 ) -> dict[str, Any]:
     """Reuse classification only if all labels, including previously unmapped ones, still match."""
     loc = dict(index=index, slot=slot, location=location)
     # A previous count cannot bound another callback. Read labels and live
     # values together in 128-row pages, including on classification hits.
     name, total, rows = _inventory(client, loc)
+    if design_rows is not None:
+        # Both sound-design matchers must see the same live inventory.
+        design_rows.extend(rows)
     if not refresh and rows:
         entry = _load_cache().get(f"{_ONTOLOGY_VERSION}::{name}::{total}")
         if isinstance(entry, dict) and entry.get("layout") == _layout(rows):
@@ -655,15 +668,20 @@ def apply_param_changes(
 # Patch snapshots, seeded mutations, and smooth A/B morphing
 # ---------------------------------------------------------------------------
 
-def _supplemental_targets(client, loc, indices):
+def _supplemental_targets(client, loc, indices, layout=None):
     """Some adapters expose sparse semantic IDs only on a direct parameter scan."""
     found = {}
+    rows = []
     offset = 0
-    while indices - found.keys() and offset < 16384:
+    while (layout or indices - found.keys()) and offset < 16384:
         page = client.call("plugins.params", **loc, offset=offset, limit=128)
         if page.get("ok") is False:
             raise ValueError(f"Cannot confirm plugin layout: {page.get('error')}")
         items = page.get("params") or []
+        if layout:
+            if page.get("total", layout["count"]) != layout["count"]:
+                raise ValueError("Supplemental plugin layout changed. Preview again.")
+            rows.extend(items)
         for item in items:
             i = item.get("idx")
             if i in indices:
@@ -672,6 +690,8 @@ def _supplemental_targets(client, loc, indices):
         offset += len(items)
         if len(items) < 128 or offset >= page.get("total", 16384):
             break
+    if layout and design_layout(rows) != layout:
+        raise ValueError("Supplemental plugin layout changed. Preview again.")
     if indices != found.keys():
         raise ValueError("Plugin layout changed. Some controls are no longer available.")
     return found
@@ -682,7 +702,7 @@ def _plan_state(mapped):
         key: (p["idx"], p["name"], p["group"], p["value"])
         for key, p in mapped["controls"].items()
     }
-    return mapped["plugin"], mapped["param_count"], controls, mapped.get("_values")
+    return mapped["plugin"], mapped["param_count"], controls, mapped.get("_values"), mapped.get("_layout")
 
 
 def save_patch_snapshot(
@@ -696,7 +716,7 @@ def save_patch_snapshot(
     extra_params: dict[int | str, float] | None = None,
     expected_map: dict[str, Any] | None = None,
     expected_patch: dict[str, Any] | None = None,
-    expected_targets: tuple[str, dict[str, Any]] | None = None,
+    expected_targets: tuple[str, dict[str, Any], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe, path = _resolve_confined_patch_path(name, mode="write")
@@ -712,15 +732,19 @@ def save_patch_snapshot(
         raise ValueError("Plugin controls changed after planning. No edits applied. Preview the sound again.")
     supplemental = {}
     if expected_targets is not None:
-        expected_name, targets = expected_targets
-        by_id = {int(spec["idx"]): spec for spec in targets.values()}
-        missing = {i for i in by_id if not 0 <= i < total}
-        if missing:
-            supplemental = _supplemental_targets(client, loc, missing)
-        # Design retains the raw live value for both mapping sources until
-        # this check. Rounding here could erase a small manual adjustment.
+        expected_name, targets, layout = expected_targets
         if expected_name != plugin_name:
             raise ValueError("Plugin changed during audition. Preview again.")
+        by_id = {int(spec["idx"]): spec for spec in targets.values()}
+        missing = {i for i in by_id if not 0 <= i < total}
+        if layout["batch_count"] is not None and layout["batch_count"] != total:
+            raise ValueError("Plugin layout changed during audition. Preview again.")
+        if not total and missing:
+            supplemental = _supplemental_targets(client, loc, missing, layout["parameters"])
+        elif missing or layout["parameters"] != design_layout(inventory):
+            raise ValueError("Plugin layout changed during audition. Preview again.")
+        # Design retains the raw live value for both mapping sources until
+        # this check. Rounding here could erase a small manual adjustment.
         for i, spec in by_id.items():
             row = supplemental[i] if i in missing else inventory[i]
             if row["name"].strip() != spec["name"].strip() or spec["value"] != row["value"]:
@@ -758,6 +782,7 @@ def save_patch_snapshot(
     }
     if supplemental:
         payload["extra_labels"] = {str(i): row["name"] for i, row in supplemental.items()}
+        payload["extra_layout"] = layout["parameters"]
     _atomic_write_json(path, payload)
     return {
         "ok": True,
@@ -810,13 +835,17 @@ def check_patch_target(client, *snapshots, index: int, slot: int, location: str)
     if expected and (not layout or any(value != layout for value in expected)):
         raise ValueError("Plugin parameter layout differs from the saved patch. Check the original plugin layout.")
     labels = {p["idx"]: p["name"] for p in rows} if expected else {}
+    total = len(rows) if expected else None
     for snap in snapshots:
         if extra := snap.get("extra_labels"):
-            live = _supplemental_targets(client, loc, {int(i) for i in extra})
+            extra_layout = snap.get("extra_layout")
+            live = _supplemental_targets(client, loc, {int(i) for i in extra}, extra_layout)
+            if extra_layout:
+                total = extra_layout["count"]
             if any(live[int(i)]["name"] != label for i, label in extra.items()):
                 raise ValueError("Supplemental plugin control layout changed. Check the original plugin layout.")
             labels.update({int(i): label.strip() for i, label in extra.items()})
-    return PluginTarget(live_name, len(rows) if expected else None, labels)
+    return PluginTarget(live_name, total, labels)
 
 
 def list_patch_snapshots(plugin: str | None = None) -> dict[str, Any]:

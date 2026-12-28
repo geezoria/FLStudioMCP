@@ -1648,6 +1648,85 @@ def test_unreadable_normalized_control(tmp_path, monkeypatch, operation, value, 
         assert not reply.is_error and reply.structured_content["param_count"] == 1
 
 
+@pytest.mark.parametrize("source", ["both", "semantic", "sparse"])
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("change", ["rename", "append", "unmapped", "none"])
+def test_design_pins_unmapped_labels_through_first_audition(tmp_path, monkeypatch, source, display, change):
+    from anyio import run
+    from mcp.client import Client
+    from fl_studio_mcp import sound_design
+    from fl_studio_mcp.server import build_app
+    from fl_studio_mcp.tools import plugins
+
+    labels = ["Cutoff" if source == "both" else "Fil Cutoff", "Macro 1"]
+    values = [.20, .41]
+    writes, undo, auditions, scans = [], [], [], []
+
+    class Host:
+        def call(self, action, **params):
+            if action == "project.saveUndo":
+                undo.append(params)
+                return {"ok": True}
+            result = bridge._execute(action, params)
+            if action == "plugins.params":
+                scans.append(len(auditions))
+            return result
+
+        def call_batch(self, actions):
+            return [{"ok": True, "result": {"params": [], "total": 0}
+                     if source == "sparse" and a == "plugins.params" else self.call(a, **p)}
+                    for a, p in actions]
+
+    def format_value(i, *_):
+        if not display and i == 0:
+            raise RuntimeError("no text")
+        return "20 %"
+
+    def write(value, i, *_):
+        writes.append((i, value))
+        values[i] = value
+
+    def audition(*args, **kwargs):
+        if not auditions:
+            if change == "append":
+                labels.append("Filter 1 Cutoff")
+                values.append(.51)
+            elif change != "none":
+                labels[1] = "Filter 1 Cutoff" if change == "rename" else "Macro 2"
+        auditions.append(True)
+        return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                    sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "cache.json"))
+    monkeypatch.setattr(plugins, "get_client", Host)
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+    if source == "semantic":
+        monkeypatch.setattr(sound_design, "map_plugin_controls", lambda *a, **kw: {"plugin": "Serum", "controls": {}})
+    monkeypatch.setattr(bridge, "_plugin_target", lambda p: ((0, -1, True), None))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda *_: "Serum")
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda *_: len(labels))
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, *_: labels[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, *_: values[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", format_value)
+    monkeypatch.setattr(bridge.plugins, "setParamValue", write)
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as client:
+            return await client.call_tool("fl_plugins", {"action": "design_to_target", "args": {
+                "channel": 0, "intent": "bright_lead", "max_iterations": 1, "dry_run": False}})
+
+    reply = run(exercise)
+    if change == "none":
+        assert not reply.is_error and reply.structured_content["ok"], reply.content
+        assert writes and len(undo) == 1 and reply.structured_content["backup_snapshot"]
+    else:
+        assert not writes and not undo, (writes, undo, scans)
+        assert reply.is_error and "layout" in reply.content[0].text.lower(), reply.content
+        assert len(auditions) == 1 and values[0] == .2
+        assert not list((tmp_path / "patches").glob("*.json"))
+
+
 @pytest.mark.parametrize("total", [2, None, True])
 def test_semantic_readback_must_match_known_count(monkeypatch, total):
     from test_fl_windows import Registrar

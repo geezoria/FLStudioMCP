@@ -422,7 +422,7 @@ def _build_closed_loop_controls(
     location: Literal["channel", "mixer"],
     index: int,
     slot: int,
-    for_edit: bool = False,
+    layout: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """Merge `sound_design.map_plugin_controls` with `plugin_semantics.map_plugin_parameters`."""
     from .. import plugin_semantics, sound_design
@@ -430,10 +430,13 @@ def _build_closed_loop_controls(
     sem_controls = getattr(plugin_semantics, "SEMANTIC_CONTROLS", {})
     sd_groups = getattr(sound_design, "CONTROL_GROUPS", {})
 
+    for_edit = layout is not None
+    design_rows = []
     mapped_sd: dict[str, Any] = {}
     try:
         mapped_sd = sound_design.map_plugin_controls(
             client, index=index, slot=slot, location=location, for_edit=for_edit,
+            design_rows=design_rows,
         )
     except Exception as exc:
         log.debug("sound_design.map_plugin_controls failed; trying plugin_semantics: %s", exc)
@@ -466,14 +469,29 @@ def _build_closed_loop_controls(
         controls[key] = entry
         used_indices[idx] = key
 
-    try:
+    if design_rows and plugin_name:
+        # Reuse the complete, validated page set. Keep the semantic mapper's
+        # existing 2,048-control limit, but guard even the labels beyond it.
+        live_name = plugin_name
+        raw_params = design_rows
+    else:
+        # A semantic-only adapter may expose sparse IDs in direct reads.
+        guard = {}
         live_name, raw_params = _fetch_live_plugin_params(
-            client, location=location, index=index, slot=slot, guard={},
+            client, location=location, index=index, slot=slot, guard=guard,
+            max_params=16384 if for_edit else 2048,
         )
+        if for_edit and (guard.get("expected_count", len(raw_params)) != len(raw_params)
+                         or (plugin_name and live_name != plugin_name)):
+            raise ValueError("Incomplete or changed plugin layout. Preview again.")
+    if layout is not None:
+        layout["batch_count"] = mapped_sd.get("param_count")
+        layout["parameters"] = sound_design.design_layout(raw_params)
+    try:
         if live_name:
             plugin_name = plugin_name or live_name
-        sem = plugin_semantics.map_plugin_parameters(live_name or plugin_name, raw_params)
-        semantic_values = {p["index"]: p["value"] for p in raw_params} if for_edit else {}
+        sem = plugin_semantics.map_plugin_parameters(live_name or plugin_name, raw_params[:2048])
+        semantic_values = {p.get("idx", p.get("index")): p["value"] for p in raw_params[:2048]} if for_edit else {}
         for sem_key, s_info in (sem.get("controls") or {}).items():
             if not isinstance(s_info, dict) or s_info.get("index") is None:
                 continue
@@ -2206,8 +2224,9 @@ def register(tools: ToolRegistrar) -> None:
                     lock_groups=lock_groups,
                     offline_reason="bridge_offline",
                 )
+            layout = {}
             plugin_name, controls = _build_closed_loop_controls(
-                client, location=eff_location, index=eff_index, slot=eff_slot, for_edit=not dry_run,
+                client, location=eff_location, index=eff_index, slot=eff_slot, layout=None if dry_run else layout,
             )
         except Exception as exc:
             if can_offline_plan and _is_bridge_offline_error(exc):
@@ -2302,7 +2321,7 @@ def register(tools: ToolRegistrar) -> None:
             run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
             snap = sound_design.save_patch_snapshot(
                 client, f"pre-design-{run_tag}", **loc, extra_params=baseline,
-                expected_targets=(plugin_name, controls),
+                expected_targets=(plugin_name, controls, layout),
             )
             backup_name = snap["name"]
             if snap.get("path"):

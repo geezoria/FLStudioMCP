@@ -505,6 +505,81 @@ def test_design_checks_layout_after_audition_even_on_rollback(tmp_path, monkeypa
     run(exercise)
 
 
+@pytest.mark.parametrize("operation", ["design", "semantic", "shape", "variations"])
+def test_unmapped_change_after_semantic_limit(tmp_path, monkeypatch, operation):
+    client, _ = _late_cutoff(tmp_path, monkeypatch)
+    client.params[0]["name"] = "Fil Cutoff" if operation == "semantic" else "Filter 1 Cutoff"
+    client.params[-1]["name"] = "Macro X"
+    if operation == "semantic":
+        monkeypatch.setattr(sound_design, "map_plugin_controls", lambda *a, **kw: {"plugin": "Serum", "controls": {}})
+    before = [p["value"] for p in client.params]
+    original = sound_design.save_patch_snapshot
+    saves = []
+
+    def save(*args, **kwargs):
+        saves.append(True)
+        client.params[-1]["name"] = "Macro Y"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sound_design, "save_patch_snapshot", save)
+    monkeypatch.setattr(sound_design, "audition_channel_sound", lambda *a, **kw: dict(
+        ok=True, silent=False, centroid_hz=500., attack_ms=90., sub_ratio=.35,
+        high_ratio=.12, crest_db=7., stereo_width=.2))
+
+    async def exercise():
+        async with Client(build_app(toolsets="compact")) as mcp:
+            action, args = ("shape_sound", dict(index=0, intent="brighter")) if operation == "shape" else (
+                "design_to_target", dict(channel=0, intent="bright_lead", max_iterations=1))
+            result = await mcp.call_tool("fl_plugins", {"action": action, "args": dict(args, dry_run=False)})
+            assert result.is_error and "changed" in str(result.content)
+
+    if operation == "variations":
+        with pytest.raises(ValueError, match="changed"):
+            variations.generate_plugin_variations(call_bridge=client, index=0, count=2, store=variations.TakesStore())
+    else:
+        run(exercise)
+    assert len(saves) == 1 and not list((tmp_path / "patches").glob("*.json"))
+    assert [p["value"] for p in client.params] == before
+
+
+@pytest.mark.parametrize("count", [2, 114, 2049])
+def test_design_reads_one_inventory_before_first_audition(tmp_path, monkeypatch, count):
+    client, _ = _late_cutoff(tmp_path, monkeypatch)
+    client.params = client.params[:count]
+    client.params[0]["name"] = "Filter 1 Cutoff"
+    # Keep direct requests separate from calls internal to FakeSynthClient.call_batch.
+    exchanges = []
+
+    class Observed:
+        def call(self, action, **params):
+            exchanges.append(action)
+            return client.call(action, **params)
+
+        def call_batch(self, actions):
+            exchanges.append("batch")
+            return client.call_batch(actions)
+
+    def audition(*args, **kwargs):
+        raise RuntimeError("stop before backup")
+
+    monkeypatch.setattr(plugin_tools, "get_client", Observed)
+    monkeypatch.setattr(sound_design, "audition_channel_sound", audition)
+
+    async def exercise():
+        observations = []
+        async with Client(build_app(toolsets="compact")) as mcp:
+            for _ in range(3):
+                exchanges.clear()
+                client.rows_read = 0
+                result = await mcp.call_tool("fl_plugins", {"action": "design_to_target", "args": {
+                    "channel": 0, "intent": "bright_lead", "max_iterations": 1, "dry_run": False}})
+                assert result.is_error and "stop before backup" in str(result.content)
+                observations.append((len(exchanges), client.rows_read))
+        assert observations == [((count + 127) // 128, count)] * 3, observations
+
+    run(exercise)
+
+
 @pytest.mark.parametrize("semantic_only", [False, True])
 @pytest.mark.parametrize("delta", [0., .0001, .00001, .0000001])
 def test_design_detects_small_manual_changes(tmp_path, monkeypatch, semantic_only, delta):

@@ -246,6 +246,53 @@ async def check_design_change(pid, synth, client, bridge, baseline):
         assert bridge.call("plugins.getParam", **loc)["value"] == start
 
 
+async def check_design_layout(pid, synth, client, bridge, baseline):
+    """Change one previously unmapped label or append one after the first real scan."""
+    from fl_studio_mcp import sound_design
+
+    batch, direct = bridge.call_batch, bridge.call
+    mapped = {p["idx"] for p in baseline["controls"].values()}
+    unassigned = next(i for i in range(len(baseline["params"])) if i not in mapped)
+    for mode in ("rename", "append"):
+        scratch(pid)
+        scans, heard = [], []
+        prior = set(sound_design._patch_store_dir().glob("*.json"))
+
+        def audition(*args, **kwargs):
+            heard.append(True)
+            return dict(ok=True, silent=False, centroid_hz=500., attack_ms=90.,
+                        sub_ratio=.35, high_ratio=.12, crest_db=7., stereo_width=.2)
+
+        def read(action, **params):
+            assert action not in ("plugins.setParam", "project.saveUndo", "plugins.params"), action
+            return direct(action, **params)
+
+        def pages(actions):
+            assert all(a in ("plugins.params", "plugins.name") for a, _ in actions)
+            result = batch(actions)
+            for (action, _), reply in zip(actions, result, strict=True):
+                if action != "plugins.params":
+                    continue
+                page = reply["result"]
+                scans.append(len(heard))
+                assert page["total"] == len(baseline["params"]) == len(page["params"])
+                if heard:
+                    if mode == "rename":
+                        page["params"][unassigned]["name"] = "Filter 1 Cutoff"
+                    else:
+                        page["params"].append(dict(idx=page["total"], name="Filter 1 Cutoff", value=.3))
+                        page["total"] += 1
+            return result
+
+        with replace.object(sound_design, "audition_channel_sound", audition), \
+                replace.object(bridge, "call", read), replace.object(bridge, "call_batch", pages):
+            reply = await client.call_tool("plugin_design_to_target", dict(
+                channel=synth, intent="bright_lead", dry_run=False, max_iterations=1))
+        assert reply.is_error and "layout changed during audition" in reply.content[0].text, reply.content
+        assert scans == [0, 1] and prior == set(sound_design._patch_store_dir().glob("*.json"))
+        print("PASS 3x Osc design rejected simulated", mode, "before backup, undo or writes", flush=True)
+
+
 async def check_locked_capture(pid, synth, client, call):
     from fl_studio_mcp import live_audio, sound_design
 
@@ -546,6 +593,7 @@ async def check(pid, synth=None):
             assert saved["plugin"].lower() == "3x osc"
             baseline = sound_design.load_patch_snapshot("Osc")
             await check_design_change(pid, synth, client, bridge, baseline)
+            await check_design_layout(pid, synth, client, bridge, baseline)
             await check_locked_capture(pid, synth, client, call)
             await check_shape_recovery(pid, synth, client, bridge, call, baseline)
             # Fail the second save after real writes. Ask FL to reject rollback

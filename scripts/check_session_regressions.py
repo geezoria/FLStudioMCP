@@ -106,6 +106,7 @@ if __name__ == "__main__":
     group.add_argument("--probes", action="store_true", help="Check real-unit target identity and failed probes")
     group.add_argument("--precision", action="store_true", help="Check manual edits during a design audition")
     group.add_argument("--normalized", action="store_true", help="Check invalid plugin values and changed counts")
+    group.add_argument("--layout", action="store_true", help="Change unmapped plugin controls during audition")
     args = parser.parse_args()
     cases = CASES + FOLLOWUP if args.followup else CASES
     refs = [BASE, "3a85511", "64fb7f8", args.head] if args.followup else [BASE, args.head]
@@ -167,6 +168,11 @@ if __name__ == "__main__":
                  "test_sound_design.py::test_bad_saved_patch_value_cannot_reach_undo",
                  "test_mix_session.py::test_invalid_checkpoint_plugin_value")
         refs = [BASE, "22e7d32", args.head]
+    if args.layout:
+        cases = ("test_bridge_handlers.py::test_design_pins_unmapped_labels_through_first_audition",
+                 "test_sound_design.py::test_unmapped_change_after_semantic_limit",
+                 "test_sound_design.py::test_design_reads_one_inventory_before_first_audition")
+        refs = [BASE, "37ddc74", args.head]
     results = []
     for ref in refs:
         with tempfile.TemporaryDirectory() as folder:
