@@ -133,3 +133,61 @@ def test_full_mix_restore(monkeypatch, rack, route, fault):
         assert result["rolled_back_to_best"] and result["ok"] == (route != "exception"), result
         assert rack.values == [.850000123]
         assert len(rack.writes) == int(fault == "changed")
+
+
+@pytest.mark.parametrize("display", [True, False])
+@pytest.mark.parametrize("fault", ["exact", "quantized", "ignored", "negative", "missing", "boolean", "nonfinite",
+                                   "rejected", "empty", "wrong-step", "replaced", "renamed", "expanded", "swapped"])
+def test_vocal_readback(rack, display, fault):
+    rack.track = 1
+    rack.name, rack.labels, rack.values = "Pitcher", ["Speed"], [.92]
+    if fault == "ignored":  # another successful match must not hide a failed write
+        rack.labels.append("Mix")
+        rack.values.append(.7)
+    rack.display = display
+    rack.fault = fault if fault == "ignored" else None
+    send = rack.call
+    target = .55
+    nearest = round(target * 65536) / 65536
+
+    def call(action, **p):
+        if action == "plugins.setParam":
+            if fault == "rejected":
+                return {"ok": False, "error": "locked"}
+            if fault == "empty":
+                return {}
+            if fault == "replaced":
+                rack.name = "Other FX"
+            if fault == "renamed":
+                rack.labels[0] = "Volume"
+            if fault == "expanded":
+                rack.labels.append("Extra")
+                rack.values.append(.42)
+        if action == "plugins.getParam":
+            if fault == "swapped":
+                rack.name = "Other FX"
+            injected = {"quantized": nearest, "negative": -1, "boolean": True, "missing": None,
+                        "wrong-step": nearest + 1 / 65536, "nonfinite": float("nan")}
+            if fault in injected:
+                rack.values[0] = injected[fault]
+        return send(action, **p)
+
+    rack.call = call
+    result = rack.tools["mixer_vocal_chain"](track=1, dry_run=False, auto_load=False)
+    pitch = next(s for s in result["applied_stages"] if s["role"] == "pitch_correction")
+    row = next(r for r in pitch["parameters"] if r["logical_name"] == "speed")
+    assert row["matched"]
+    if fault in ("exact", "quantized"):
+        assert row["verified"] and pitch["ok"] and rack.enabled == ["Pitcher"]
+        assert row["value"] == target
+        if not display:
+            assert row["warning"] and row["value_string"] is None
+    else:
+        assert not row["verified"] and not pitch["ok"] and row["error"]
+        assert not rack.enabled
+    if fault in ("replaced", "renamed", "expanded", "empty", "rejected"):
+        assert not rack.writes
+    else:
+        assert [p for _, p, _ in rack.writes].count(0) == 1
+    if fault in ("ignored", "quantized", "wrong-step"):
+        assert row["readback"] == rack.values[0]

@@ -272,7 +272,9 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 rows.append(row)
             return rows
 
-        def _apply_fuzzy_targets(loc: dict[str, Any], targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        def _apply_fuzzy_targets(loc: dict[str, Any], targets: list[dict[str, Any]], expected_name: str) -> list[dict[str, Any]]:
+            from ...plugin_reads import matches_normalized, require_normalized
+
             rows: list[dict[str, Any]] = []
             for tspec in targets:
                 lname = str(tspec.get("logical_name") or "")
@@ -281,7 +283,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 ambiguous: list[str] = []
                 for needle in substrings:
                     try:
-                        found = client.call("plugins.findParam", **loc, name_contains=needle)
+                        found = client.call("plugins.findParam", **loc, name_contains=needle, include_count=True)
                     except Exception:
                         continue
                     matches = [m for m in (found.get("matches") or []) if isinstance(m, dict)]
@@ -323,13 +325,30 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 try:
                     if tspec.get("value_normalized") is not None:
                         val = float(tspec["value_normalized"])
-                        client.call("plugins.setParam", **loc, param=pid, value=val)
-                        rb = client.call("plugins.getParam", **loc, param=pid)
-                        row.update(
-                            value=val,
-                            value_string=rb.get("value_string"),
-                            verified=rb.get("ok") is not False,
-                        )
+                        require_normalized(val, pid)
+                        require_normalized(matched_param.get("value"), pid)
+                        row["value"] = val
+                        address = dict(loc, param=pid, expected_name=expected_name, expected_label=pname)
+                        if "total" in found:
+                            address["expected_count"] = found["total"]
+                        written = client.call("plugins.setParam", **address, value=val)
+                        if (written.get("ok") is False or written.get("error")
+                                or "value" not in written and written.get("ok") is not True):
+                            raise ValueError(written.get("error") or "Parameter write not acknowledged")
+                        if written.get("warning"):
+                            row["warning"] = written["warning"]
+                        rb = client.call("plugins.getParam", **address)
+                        if rb.get("ok") is False or rb.get("error"):
+                            raise ValueError(rb.get("error") or "Parameter readback failed")
+                        row["value_string"] = rb.get("value_string")
+                        if rb.get("warning"):
+                            row["warning"] = rb["warning"]
+                        actual = rb.get("value")
+                        require_normalized(actual, pid)
+                        row["readback"] = actual
+                        if not matches_normalized(actual, val):
+                            raise ValueError(f"Requested {val}, read {actual}. Check {pname} before retrying.")
+                        row["verified"] = True
                     elif tspec.get("display_hint"):
                         written = pkg.fx_chains.write_parameter(client, loc, pid, str(tspec["display_hint"]))
                         row.update(
@@ -432,22 +451,32 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 assert slot is not None
                 used_slots.add(slot)
                 loc = {"index": track, "slot": slot, "location": "mixer"}
+                fuzzy = not use_fallback and stage.get("param_matching") == "find_param_case_insensitive" and stage.get("param_targets")
                 if use_fallback:
                     param_rows = _apply_exact_params(loc, stage["fallback_params"])
                     stage_ok = all(r.get("verified") for r in param_rows)
-                elif stage.get("param_matching") == "find_param_case_insensitive" and stage.get("param_targets"):
-                    param_rows = _apply_fuzzy_targets(loc, stage["param_targets"])
-                    fuzzy_applied = sum(1 for r in param_rows if r.get("matched") and r.get("verified"))
-                    stage_ok = fuzzy_applied > 0
+                elif fuzzy:
+                    expected_name = plugin_name if auto_load else match["name"]
+                    param_rows = _apply_fuzzy_targets(loc, stage["param_targets"], expected_name)
+                    matched = [r for r in param_rows if r.get("matched")]
+                    stage_ok = bool(matched) and all(r.get("verified") for r in matched)
                 else:
                     param_rows = _apply_exact_params(loc, stage.get("params") or {})
                     stage_ok = all(r.get("verified") for r in param_rows)
 
                 mix_val = float(stage.get("mix", 1.0))
+                slot_error = None
                 try:
-                    set_slot(track, slot, enabled=True, mix=mix_val)
-                except Exception:
-                    log.debug("mixer_set_slot failed on track %s slot %s", track, slot, exc_info=True)
+                    if not fuzzy:
+                        set_slot(track, slot, enabled=True, mix=mix_val)
+                    elif stage_ok:
+                        state = client.call("mixer.setSlot", track=track, slot=slot, enabled=True,
+                                            mix=mix_val, expected_name=expected_name)
+                        if state.get("ok") is False:
+                            raise ValueError(state.get("error") or "Could not enable FX slot")
+                except Exception as exc:
+                    slot_error = str(exc)
+                    stage_ok = False
 
                 applied_stages.append({
                     "role": role,
@@ -457,6 +486,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     "used_fallback": use_fallback,
                     "best_effort": best_effort and not use_fallback,
                     "ok": stage_ok,
+                    **({"error": slot_error} if slot_error else {}),
                     "parameters": param_rows,
                 })
 

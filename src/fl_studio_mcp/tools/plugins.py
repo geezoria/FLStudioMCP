@@ -196,7 +196,7 @@ def _audition_channel_with_wav(
 
 def _verify_normalized_changes(client, loc, name, expected_count, applied, changes, errors, warnings):
     """A setter echoes its input. Read the actual controls on a later FL callback."""
-    from ..plugin_reads import checked_batch, validate_param
+    from ..plugin_reads import checked_batch, matches_normalized, validate_param
 
     pending = [(row, change) for row, change in zip(applied, changes, strict=True)
                if row.get("acknowledged")]
@@ -229,8 +229,7 @@ def _verify_normalized_changes(client, loc, name, expected_count, applied, chang
                     warnings.append(actual["warning"])
                 # FL 26.2.3 EQ 2 rounds normalized frequency to the nearest
                 # 1/65536 step. Keep the actual readback, not the setter echo.
-                nearest = round(row["target"] * 65536) / 65536
-                if actual["value"] != nearest and not math.isclose(actual["value"], row["target"], abs_tol=1e-6):
+                if not matches_normalized(actual["value"], row["target"]):
                     raise ValueError(f"Requested {row['target']}, read {row['after']}")
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 message = f"Write acknowledged but not verified. {exc}. Check the plugin before retrying."

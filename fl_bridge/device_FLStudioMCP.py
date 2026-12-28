@@ -2343,6 +2343,7 @@ def h_plugins_get_param(p):
         return error
     idx, slot, ug = target
     pid = int(p["param"])
+    _check_param_target(p, pid, idx, slot, ug, operation="reading")
     value = plugins.getParamValue(pid, idx, slot, ug)
     if p.get("target") is None:
         return _normalized_param(value, pid, idx, slot, ug)
@@ -2356,16 +2357,16 @@ def h_plugins_get_param(p):
     return result
 
 
-def _check_param_target(p, pid, idx, slot, ug):
+def _check_param_target(p, pid, idx, slot, ug, operation="writing"):
     # FL's UI can replace an effect after the last server read, even during
     # a real-unit search. Never restore a probe onto a different control.
     if "expected_name" in p:
         if plugins.getPluginName(idx, slot, 0, ug).strip() != p["expected_name"].strip():
-            raise ValueError("Plugin changed before writing parameter %d" % pid)
+            raise ValueError("Plugin changed before %s parameter %d" % (operation, pid))
         if "expected_count" in p and plugins.getParamCount(idx, slot, ug) != p["expected_count"]:
-            raise ValueError("Plugin parameter count changed before writing parameter %d" % pid)
+            raise ValueError("Plugin parameter count changed before %s parameter %d" % (operation, pid))
         if "expected_label" in p and plugins.getParamName(pid, idx, slot, ug).strip() != p["expected_label"].strip():
-            raise ValueError("Plugin layout changed before writing parameter %d" % pid)
+            raise ValueError("Plugin layout changed before %s parameter %d" % (operation, pid))
 
 
 def h_plugins_set_param(p):
@@ -2484,6 +2485,8 @@ def h_plugins_find_param(p):
                              "value": plugins.getParamValue(i, idx, slot, ug)})
         except Exception:
             pass
+    if p.get("include_count"):
+        return {"matches": hits, "total": n}
     return {"matches": hits}
 
 

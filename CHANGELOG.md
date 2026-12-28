@@ -7,6 +7,8 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Fixed
 
+- Full mix convergence respects the checkpoint's verified limiter settings and reports failed recovery. It leaves replacement effects and changed parameter layouts alone.
+- The vocal chain checks Pitcher values on a second FL callback before enabling the stage. An ignored edit or a changed plugin no longer counts as verified. Refresh the bridge for the in-callback identity checks.
 - Sound design checks the complete parameter order across the first audition, including controls that had no assigned role. A changed layout stops the edit before it creates a backup or an undo entry.
 - Plugin edits and backups reject unreadable or out-of-range normalized values before changing controls. Restore checks saved patches and mixer checkpoints too. A changed parameter count after an acknowledged edit now prevents verification.
 - Sound design compares the original unrounded values of mapped controls after the first audition. A small manual change now stops the edit before it can overwrite the adjustment.

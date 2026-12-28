@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 
 def checked_batch(client, actions):
@@ -24,6 +25,11 @@ def require_normalized(value, index):
     if type(value) not in (int, float) or not 0 <= value <= 1:
         raise ValueError(f"Invalid value for parameter {index}. Expected a number from 0 to 1. "
                          "Check the plugin and capture its settings again.")
+
+
+def matches_normalized(actual, target):
+    """Allow FL's observed nearest 1/65536 step or ordinary float readback."""
+    return actual == round(target * 65536) / 65536 or math.isclose(actual, target, abs_tol=1e-6)
 
 
 def validate_param(item, expected):
