@@ -282,7 +282,17 @@ def stage_and_run(
     triggering fails or raises so diagnostic probes never wedge subsequent
     controller calls. With `allow_hotkey_fallback=False`, menu trigger failures
     do not fall back to Ctrl+Alt+Y / Cmd+Opt+Y.
+
+    Replacing the notes with none is refused: a transcription or a filter that
+    found nothing must not empty the pattern. A clear on its own still does.
     """
+    if len(actions) == 2 and actions[0] == {"action": "clear"} and actions[1] == {"action": "add_notes", "notes": []}:
+        return {
+            "ok": False,
+            "error": "There are no notes to write, so the Piano Roll was left as it is.",
+            "hint": "To empty it, call piano_roll_clear.",
+            "staged_actions": 0,
+        }
     if not is_installed():
         return {
             "ok": False,

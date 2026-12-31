@@ -5,67 +5,9 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
-### Fixed
+## [2.1.0] — 2026-12-31
 
-- Returning to a better audition leaves later manual changes alone on knobs the next proposals did not touch. Refresh the bridge to protect changes on EQ bands that FL refused before writing during a full mix.
-- Automatic sound design keeps the actual settings heard in FL, including stepped controls. Sound design and variations skip recovery writes for unpublished or confirmed cancelled commands. Refresh the bridge to also skip edits rejected inside FL before the setter runs and to recover when reading an untouched control throws. Recovery checks the full patch for linked changes and identifies the backup if verification fails.
-- Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
-- Adapters with gaps in parameter numbering can save and restore mixer checkpoints and full patches, including unmapped controls. Semantic edits verify the right address and automatic recovery skips unrelated value getters. Direct-only readers can still scan and save patches. Both `idx` and `index` work with inline or separately reported counts, including on limiter pages beyond 512 controls.
-- Adapters that report a page `count` can explicitly decline a separate count request, including through the protocol 2 bridge. Verified edits show the actual `display` text. FX names ending in spaces survive checkpoint capture and Master limiter checks.
-- Full mix convergence checks the entire Master limiter layout before adjusting the ceiling, including unrelated labels beyond the semantic search window. It requires an exact match when restoring that ceiling and reports failed recovery.
-- Automatic full-mix recovery leaves unrelated manual changes in place, including edits made while a limiter check fails. It restores only controls the run tried to change and reports any remaining differences from the checkpoint.
-- Refresh the bridge to recover those controls even if a different effect becomes unreadable. A track rejected before a fader, pan or stereo edit no longer triggers an unintended write during recovery.
-- The vocal chain checks Pitcher values on a second FL callback before enabling the stage. An ignored edit or a changed plugin no longer counts as verified. Refresh the bridge for the in-callback identity checks.
-- Sound design checks the complete parameter order across the first audition, including controls that had no assigned role. A changed layout stops the edit before it creates a backup or an undo entry.
-- Plugin edits and backups reject unreadable or out-of-range normalized values before changing controls. Restore checks saved patches and mixer checkpoints too. A changed parameter count after an acknowledged edit now prevents verification.
-- Sound design compares the original unrounded values of mapped controls after the first audition. A small manual change now stops the edit before it can overwrite the adjustment.
-- Display-unit edits check plugin identity and control labels before probing or restoring. A failed search attempts to restore the previous normalized value. If that fails, the error identifies both failures. Refresh the bridge for these safeguards.
-- On FL 26.2, setting a built-in mixer EQ band in Hz no longer probes the frequency extremes. A delayed read could leave a band at 10 or 16,000 Hz. Refresh the bridge to pick up the fix.
-- A locked audition file no longer masks an interrupted edit or its recovery snapshot. Missing recordings at note-off produce a warning for each failed capture.
-- Semantic sound shaping reads back normalized controls after FL acknowledges a write. It reports quantization and display warnings separately and never retries a setter after an uncertain read.
-- Mastering retries a flagged dB or Hz display failure once per affected plugin page. A missing EQ level, incomplete frequency and gain pair, or unreadable limiter display now stops the fit before a write. Older adapters may omit the displays on a flat band at the verified 0 dB position.
-- Refresh the bridge for strict FX slot discovery during mastering. Both single and iterative fits stop if the EQ or limiter slot changes between measurement and application.
-- Changing a display format no longer blocks shaping or generating variations. The backup check compares full-precision normalized values, and missing audition attachments now appear in warnings.
-- A failed audition or plugin layout check after an edit now reports acknowledged writes and the recovery snapshot. The client can distinguish a rejected reset from a completed one.
-- Plugin snapshots and rollback keep working when a control's numeric value is readable but its display text fails. If a failed variation cannot be rolled back, the error identifies the saved baseline and both failures.
-- A normalized parameter write now keeps its acknowledgement if the plugin fails to format the display text. Patch restores report a warning and continue. Actual write or identity failures still stop later batches.
-- Patch writes count only confirmed changes. Failed batches distinguish rejected, unconfirmed and unsent controls.
-- Failed or interrupted variation recording cleans up its own temporary WAVs while preserving registered takes and explicit output destinations.
-- Mixer checkpoints reject unlinked FX controls before they can be stored as a bypass or zero gain. Restore rejects out-of-range values in older snapshots.
-
-- Long patch restores recheck controls between batches. The refreshed bridge also checks the intended FX slot or parameter just before writing. Auditions and variations reject a plugin change during the final capture.
-- The updated FL bridge refuses to save a mixer checkpoint when it cannot read the FX rack reliably. A temporary slot read failure can no longer make an existing effect look like a new one to bypass on restore.
-
-- Bridge installation keeps the file-copy receipt and reports incomplete MIDI setup with recovery steps when a port or controller assignment fails.
-
-- Patch snapshots read values and control labels together. Cached mappings check live labels in pages of 128 and incomplete reads fail instead of substituting zero. Restore and morph require a plugin name and check the live parameter order against new snapshots. Existing named snapshots remain readable.
-- Sound design and variations recheck control positions across auditions and before rollback. Failed sound shaping cleans its temporary recordings. A failed design backup now stops the edit.
-
-- Compact named targets wake idle FL sessions and include inserts whose names start with "Insert ". Two names in one call share a single lookup.
-
-- FLP commits refuse edits another client added during confirmation. A rollback to `head` uses the version shown in the confirmation.
-- Declining an FLP commit or restricting its allowed folders leaves interrupted version history untouched. The confirmation shows the version that recovery would produce.
-- Piano Roll replacements prepare the whole score before clearing and restore native notes if insertion fails.
-- Direct MCP calls reject unknown argument names before running. A typo such as `filter` instead of `filters` can no longer broaden a Piano Roll edit to the entire score.
-
-### Changed
-
-- Browsing a group skips keyword indexing. Keyword searches reuse stems while building the index and skip scoring absent words.
-
-- Large MCP replies keep structured data and the full JSON text, with less whitespace in the generated text copy.
-
-- DnB mixdowns use smaller temporary buffers. Jam comparisons measure the requested sections and skip the unused whole-song report.
-
-- Offline previews compute the meters they display while still reading the complete WAV. Synthesized saws use fractional cycles and stereo power reductions need less scratch space.
-
-- Mixer checkpoints read up to four plugin parameter pages per wake and reject partial captures or changed plugin names.
-
-- FLP and MIDI readers size their buffers to the file and still enforce the byte limit if the file grows.
-
-- DnB mastering reduces true peaks across channels and oversampling phases in place, keeping the same filter and ceiling.
-- The Jam transcribes pitched takes with bounded FFT scratch space and vectorized pitch transitions. The saved take format and pitch selection rules are unchanged.
-- Tool search uses the requested Playlist, Mixer or Channel Rack when ranking similar actions such as muting, renaming or listing tracks.
-- EQ 2 master fitting reads both stock effects in a single batch after finding their slots. Partial pages still use targeted reads, and writes and verification stay separate.
+After updating, run `flmcp install` and restart FL Studio: this release has a new bridge.
 
 ### Added
 
@@ -100,9 +42,28 @@ All notable changes to fLMCP are documented here. This project adheres to
 - **Faster monophonic voice and melody transcription (`pitch_tracking.py`, `voice_to_midi.py`).** The search for the most likely pitch path skips jumps that pYIN rules out. It uses about 8x less CPU, which makes pitch tracking as a whole about 5x cheaper, and finds the same notes.
 - **Faster path checks (`path_guard.py`).** The resolved list of sensitive locations is reused until the home folder, the environment or any folder or link on the way to them changes, instead of being resolved from disk on every guarded path. A guarded path takes about 8-14x less CPU. What is blocked stays the same.
 - **Faster factory preset lookups (`factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`).** Ranked preset lists are cached until the plugin's preset folders change, and the new `list_factory_presets_multi` answers several queries about one plugin with a single check of the disk. The preset search behind beat sketches and MIDI-to-FLP uses about 8x less CPU once warm and picks the same presets.
+- Browsing a group skips keyword indexing. Keyword searches reuse stems while building the index and skip scoring absent words.
+- Large MCP replies keep structured data and the full JSON text, with less whitespace in the generated text copy.
+- DnB mixdowns use smaller temporary buffers. Jam comparisons measure the requested sections and skip the unused whole-song report.
+- Offline previews compute the meters they display while still reading the complete WAV. Synthesized saws use fractional cycles and stereo power reductions need less scratch space.
+- Mixer checkpoints read up to four plugin parameter pages per wake and reject partial captures or changed plugin names.
+- FLP and MIDI readers size their buffers to the file and still enforce the byte limit if the file grows.
+- DnB mastering reduces true peaks across channels and oversampling phases in place, keeping the same filter and ceiling.
+- The Jam transcribes pitched takes with bounded FFT scratch space and vectorized pitch transitions. The saved take format and pitch selection rules are unchanged.
+- Tool search uses the requested Playlist, Mixer or Channel Rack when ranking similar actions such as muting, renaming or listing tracks.
+- EQ 2 master fitting reads both stock effects in a single batch after finding their slots. Partial pages still use targeted reads, and writes and verification stay separate.
 
 ### Fixed
 
+- **An older DnB project keeps its own sounds.** Building a track again rewrote `kit/sub.wav` and the others in place, so a project you had changed in FL and kept aside started to play the new sounds. Each rendered sound is now a file of its own (`sub-1a2b3c4d5e6f.wav`) that never changes, and the ones a project was built with are never cleaned up.
+- **Notes that turn out empty no longer empty the pattern.** A transcription or a filter that left no notes still cleared the Piano Roll. Nothing is touched now and the tool says so. `piano_roll_clear` still empties a pattern on purpose.
+- **Keeping a take throws the others away last (`fl_take_keep`).** Their patterns were cleared before FL had taken the winner. Now the winner is selected, restored or committed first. When that fails, the other takes stay, and keeping the take again finishes the job.
+- **`project_save_as` no longer reports a save before you confirm it.** FL only opens its dialog, so the result says `awaiting_user`, and the suggested file isn't recorded as saved.
+- **`mixer_auto_unmask` stops when it can't trust what it heard.** A silent track counted as no overlap, and a solo that FL didn't take back went unmentioned. It now names the silent track or the stuck solo and leaves the EQ alone. `mixer_converge_mix` stops at a stuck solo too.
+- **`channel_load_instrument` doesn't guess between two new channels.** When something else adds a channel during the load, it asks you to check instead of renaming the wrong one.
+- **Notes go to the channel you named while the Piano Roll is open.** Selecting a channel doesn't move an open Piano Roll in FL, so notes for a second channel landed in the first. The bridge now opens the Piano Roll for the channel itself.
+- **Keeping a take reports where it was logged.** The decision was written to project memory, but the result warned that it couldn't be logged and left out `memory_path`.
+- **A render that timed out says so.** When the stopped FL still held its file, `project_render` reported a Windows file error in place of the timeout.
 - **Audio tools no longer fail at random with "The handle is invalid" on a busy Windows PC.** Python 3.12.0 to 3.13.3 has a bug in the WMI query behind `platform.machine()`, which `soundfile` calls when it loads. When WMI answered too late, Python closed a handle that Windows needs to load DLLs, and SciPy didn't import until the server restarted. fLMCP now keeps `platform` off WMI on these versions.
 - **FL no longer crashes when a tool runs while a project or a plugin is loading (`_must_wait` in the bridge).** On Windows FL runs the bridge on its MIDI input thread, and reading a channel that the UI thread is still loading took FL down. Commands now wait until FL is ready. If that takes too long, or FL shows a dialog, the error says that the command did not run and names the dialog.
 - **Undo works while a plugin window has the focus.** A plugin with its own undo history, such as Sytrus, took the undo meant for the project. The bridge now moves the focus out of the plugin first.
@@ -115,6 +76,41 @@ All notable changes to fLMCP are documented here. This project adheres to
 - **The save hand-off checks FL's real unsaved-changes flag and the file on disk.** It called a bridge action that doesn't exist. It now returns `save_not_detected` when the save didn't change the file.
 - **Lost action journal entries on macOS (`state_store.py`).** When several fLMCP processes wrote to the journal at once, one could misjudge whether the disk ignores letter case, because another process replaced the file during the check. It then used a different lock from the others and could overwrite their entries. The check now looks at folders, which aren't replaced.
 - **The Session Console starts at once on Macs with slow reverse DNS.** Its local web server looked up the computer's full name first, which could take 35 s.
+- Returning to a better audition leaves later manual changes alone on knobs the next proposals did not touch. Refresh the bridge to protect changes on EQ bands that FL refused before writing during a full mix.
+- Automatic sound design keeps the actual settings heard in FL, including stepped controls. Sound design and variations skip recovery writes for unpublished or confirmed cancelled commands. Refresh the bridge to also skip edits rejected inside FL before the setter runs and to recover when reading an untouched control throws. Recovery checks the full patch for linked changes and identifies the backup if verification fails.
+- Patch snapshots preserve the normalized values FL supplied. Restoring a patch or morphing between identical settings no longer rounds down a step on controls such as Pitcher's Correction Speed. Existing snapshots retain their saved precision.
+- Adapters with gaps in parameter numbering can save and restore mixer checkpoints and full patches, including unmapped controls. Semantic edits verify the right address and automatic recovery skips unrelated value getters. Direct-only readers can still scan and save patches. Both `idx` and `index` work with inline or separately reported counts, including on limiter pages beyond 512 controls.
+- Adapters that report a page `count` can explicitly decline a separate count request, including through the protocol 2 bridge. Verified edits show the actual `display` text. FX names ending in spaces survive checkpoint capture and Master limiter checks.
+- Full mix convergence checks the entire Master limiter layout before adjusting the ceiling, including unrelated labels beyond the semantic search window. It requires an exact match when restoring that ceiling and reports failed recovery.
+- Automatic full-mix recovery leaves unrelated manual changes in place, including edits made while a limiter check fails. It restores only controls the run tried to change and reports any remaining differences from the checkpoint.
+- Refresh the bridge to recover those controls even if a different effect becomes unreadable. A track rejected before a fader, pan or stereo edit no longer triggers an unintended write during recovery.
+- The vocal chain checks Pitcher values on a second FL callback before enabling the stage. An ignored edit or a changed plugin no longer counts as verified. Refresh the bridge for the in-callback identity checks.
+- Sound design checks the complete parameter order across the first audition, including controls that had no assigned role. A changed layout stops the edit before it creates a backup or an undo entry.
+- Plugin edits and backups reject unreadable or out-of-range normalized values before changing controls. Restore checks saved patches and mixer checkpoints too. A changed parameter count after an acknowledged edit now prevents verification.
+- Sound design compares the original unrounded values of mapped controls after the first audition. A small manual change now stops the edit before it can overwrite the adjustment.
+- Display-unit edits check plugin identity and control labels before probing or restoring. A failed search attempts to restore the previous normalized value. If that fails, the error identifies both failures. Refresh the bridge for these safeguards.
+- On FL 26.2, setting a built-in mixer EQ band in Hz no longer probes the frequency extremes. A delayed read could leave a band at 10 or 16,000 Hz. Refresh the bridge to pick up the fix.
+- A locked audition file no longer masks an interrupted edit or its recovery snapshot. Missing recordings at note-off produce a warning for each failed capture.
+- Semantic sound shaping reads back normalized controls after FL acknowledges a write. It reports quantization and display warnings separately and never retries a setter after an uncertain read.
+- Mastering retries a flagged dB or Hz display failure once per affected plugin page. A missing EQ level, incomplete frequency and gain pair, or unreadable limiter display now stops the fit before a write. Older adapters may omit the displays on a flat band at the verified 0 dB position.
+- Refresh the bridge for strict FX slot discovery during mastering. Both single and iterative fits stop if the EQ or limiter slot changes between measurement and application.
+- Changing a display format no longer blocks shaping or generating variations. The backup check compares full-precision normalized values, and missing audition attachments now appear in warnings.
+- A failed audition or plugin layout check after an edit now reports acknowledged writes and the recovery snapshot. The client can distinguish a rejected reset from a completed one.
+- Plugin snapshots and rollback keep working when a control's numeric value is readable but its display text fails. If a failed variation cannot be rolled back, the error identifies the saved baseline and both failures.
+- A normalized parameter write now keeps its acknowledgement if the plugin fails to format the display text. Patch restores report a warning and continue. Actual write or identity failures still stop later batches.
+- Patch writes count only confirmed changes. Failed batches distinguish rejected, unconfirmed and unsent controls.
+- Failed or interrupted variation recording cleans up its own temporary WAVs while preserving registered takes and explicit output destinations.
+- Mixer checkpoints reject unlinked FX controls before they can be stored as a bypass or zero gain. Restore rejects out-of-range values in older snapshots.
+- Long patch restores recheck controls between batches. The refreshed bridge also checks the intended FX slot or parameter just before writing. Auditions and variations reject a plugin change during the final capture.
+- The updated FL bridge refuses to save a mixer checkpoint when it cannot read the FX rack reliably. A temporary slot read failure can no longer make an existing effect look like a new one to bypass on restore.
+- Bridge installation keeps the file-copy receipt and reports incomplete MIDI setup with recovery steps when a port or controller assignment fails.
+- Patch snapshots read values and control labels together. Cached mappings check live labels in pages of 128 and incomplete reads fail instead of substituting zero. Restore and morph require a plugin name and check the live parameter order against new snapshots. Existing named snapshots remain readable.
+- Sound design and variations recheck control positions across auditions and before rollback. Failed sound shaping cleans its temporary recordings. A failed design backup now stops the edit.
+- Compact named targets wake idle FL sessions and include inserts whose names start with "Insert ". Two names in one call share a single lookup.
+- FLP commits refuse edits another client added during confirmation. A rollback to `head` uses the version shown in the confirmation.
+- Declining an FLP commit or restricting its allowed folders leaves interrupted version history untouched. The confirmation shows the version that recovery would produce.
+- Piano Roll replacements prepare the whole score before clearing and restore native notes if insertion fails.
+- Direct MCP calls reject unknown argument names before running. A typo such as `filter` instead of `filters` can no longer broaden a Piano Roll edit to the entire score.
 
 ## [2.0.0] — 2026-12-20
 

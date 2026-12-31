@@ -181,6 +181,14 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   (the default template has 16). `mixer.trackCount()` counts Master, the
   inserts and a hidden "Current" track. Out-of-range indices raise "Index out
   of range" or, for `channels.setTargetFxTrack`, clamp silently.
+- **Selecting a channel doesn't move an open piano roll.** `channels.selectOneChannel` plus
+  `ui.showWindow` leave it on the old channel, and scripts then write there. Open it with
+  `ui.openEventEditor(channels.getRecEventId(ch, True) + midi.REC_Chan_PianoRoll, midi.EE_PR)`.
+  That call closes the window when it already shows the channel, and a closed piano roll hands
+  the focus to an open plugin window, which selects its own channel. So `_show_piano_roll` hides
+  the window, selects, calls the event editor and shows it, in one callback.
+  `ui.getFocusedFormCaption()` doesn't name the channel, so check with notes while a plugin
+  window is open.
 - **Piano-roll scripts run from the Tools menu.** There is no API to run one.
   The server posts a click on the piano roll's caption icon, then Up × *n* and
   Enter to FL's `TQuickPopupMenuWindow` (`fl_windows.run_piano_roll_script`).

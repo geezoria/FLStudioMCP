@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections import Counter
 from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,8 @@ _LIKE_KEYS = ("file", "start_s", "length_s", "semitones")
 LIKE_DEFAULTS = {"ring": 0.0, "gate": 0.95}
 WAIT_S = 900.0  # how long to wait for somebody else who renders the same kit; a slow PC takes minutes for a whole track
 
+SOUNDS_KEPT = 600  # that no project was built with
+
 
 @dataclass(frozen=True)
 class KitSound:
@@ -40,7 +44,7 @@ class KitSound:
 
 
 def read_index(folder: Path) -> dict[str, str]:
-    """What the files of a kit folder were made from: `{file name: fingerprint}`."""
+    """The projects built with a kit folder, by fingerprint, and the sounds that are in them."""
     try:
         known = json.loads((folder / "kit.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -192,62 +196,52 @@ def _render(voice: str | None, params: Mapping[str, Any]) -> Any:
     return voices.render(voice, **values)
 
 
-def build_kit(song: Song, folder: Path, *, only: Collection[str] | None = None, side_by_side: bool = False) -> list[KitSound]:
+def forget_sounds(folder: Path, used: Collection[Path]) -> None:
+    """Delete the sounds nobody asked for in the longest time, but none that a project was built with."""
+    for path in {path for path in used if path.parent == folder}:
+        with suppress(OSError):
+            os.utime(path)
+    with state_lock("kit", base_dir=folder, always_lock=True, timeout=WAIT_S):
+        in_a_project = read_index(folder)
+        spare = [(path.stat().st_mtime, path) for path in folder.glob("*.wav") if path.name not in in_a_project]
+        for _, path in sorted(spare)[:-max(SOUNDS_KEPT, len(used))]:
+            with suppress(OSError):
+                path.unlink()
+
+
+def build_kit(song: Song, folder: Path, *, only: Collection[str] | None = None) -> list[KitSound]:
     """Render every sound the song uses into `folder` and return them in playing order.
 
-    `only` leaves out the rest. With `side_by_side` a file is named after what is in it, so many
-    versions of a song can share the folder.
+    `only` leaves out the rest. A file is named after what is in it and never changes, so many
+    versions of a song share the folder and an older project keeps its own sounds.
     """
     folder.mkdir(parents=True, exist_ok=True)
     engine = _engine_id()
     lengths = _lengths(song)
     # Everything is checked before the first sound is rendered.
-    jobs: list[tuple[Sound, Path, dict[str, Any] | None, str]] = []
+    jobs: list[tuple[Sound, Path, dict[str, Any] | None]] = []
     for name in song.used_sounds():
         if only is not None and name not in only:
             continue
         sound = song.sounds[name]
         params = sound_params(sound, *lengths[name]) if sound.voice else _sample_params(sound, song.bpm)
         if params is None:
-            jobs.append((sound, locate(str(sound.sample)), None, ""))
+            jobs.append((sound, locate(str(sound.sample)), None))
             continue
         mark = hashlib.sha1(json.dumps([engine, sound.voice, sound.midi, params], sort_keys=True, default=str).encode(),
                             usedforsecurity=False).hexdigest()
-        jobs.append((sound, folder / (f"{name}-{mark[:12]}.wav" if side_by_side else f"{name}.wav"), params, mark))
+        jobs.append((sound, folder / f"{name}-{mark[:12]}.wav", params))
 
-    def run(known: Mapping[str, str]) -> list[KitSound]:
-        def make(job: tuple[Sound, Path, dict[str, Any] | None, str]) -> KitSound:
-            sound, path, params, mark = job
-            release = _RELEASE_MS.get(sound.voice) if sound.voice else _SAMPLE_RELEASE_MS.get(sound.bus)
-            if params is None:
-                return KitSound(sound, path, release, False)
-            fresh = path.is_file() and (side_by_side or known.get(path.name) == mark)
-            if not fresh:
-                audio = _render(sound.voice, params)
-                if side_by_side:
-                    try:
-                        _write_wav(path, audio, dsp.SR, False, midi_unity_note=float(sound.midi))
-                    except FileExistsError:
-                        return KitSound(sound, path, release, False)
-                    except OSError:
-                        if path.is_file():
-                            return KitSound(sound, path, release, False)
-                        with state_lock("kit", base_dir=folder, always_lock=True, timeout=60.0):
-                            if not path.is_file():
-                                _write_wav(path, audio, dsp.SR, True, midi_unity_note=float(sound.midi))
-                else:
-                    _write_wav(path, audio, dsp.SR, True, midi_unity_note=float(sound.midi))
-            return KitSound(sound, path, release, not fresh)
+    def make(job: tuple[Sound, Path, dict[str, Any] | None]) -> KitSound:
+        sound, path, params = job
+        release = _RELEASE_MS.get(sound.voice) if sound.voice else _SAMPLE_RELEASE_MS.get(sound.bus)
+        fresh = params is None or path.is_file()
+        if not fresh:
+            _write_wav(path, _render(sound.voice, params), dsp.SR, True, midi_unity_note=float(sound.midi))
+        return KitSound(sound, path, release, not fresh)
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            return list(pool.map(make, jobs))
-
-    if side_by_side:
-        return run({})
-    with state_lock("kit", base_dir=folder, always_lock=True, timeout=WAIT_S):
-        out = run(read_index(folder))
-        update_index(folder, {path.name: mark for _, path, params, mark in jobs if params is not None})
-        return out
+    with state_lock("kit", base_dir=folder, always_lock=True, timeout=WAIT_S), ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(make, jobs))
 
 
 def render_sound(name: str, definition: Mapping[str, Any], path: Path, *, length_s: float = 0.5, bpm: float = 174.0) -> Sound:

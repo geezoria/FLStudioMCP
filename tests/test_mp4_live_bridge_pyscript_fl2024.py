@@ -511,6 +511,8 @@ def _build_fl2024_api33_env(tmp_path: Path) -> dict[str, Any]:
     }
 
     fake_midi = SimpleNamespace(
+        REC_Chan_PianoRoll=47,
+        EE_PR=1,
         REC_Tempo=1,
         REC_Control=2,
         REC_UpdateValue=1,
@@ -594,6 +596,7 @@ def _build_fl2024_api33_env(tmp_path: Path) -> dict[str, Any]:
         state["channel_fx"][idx] = tr
 
     fake_channels = SimpleNamespace(
+        getRecEventId=lambda idx, use_global=False: idx << 16,
         channelCount=lambda global_count=False: 2,
         getChannelIndex=lambda i: i,
         selectedChannel=lambda canBeNone=False, offset=0, indexGlobal=False: 0,
@@ -696,6 +699,7 @@ def _build_fl2024_api33_env(tmp_path: Path) -> dict[str, Any]:
         getFocused=lambda wid: 1 if wid == 2 else 0,
         setFocused=lambda wid: None,
         showWindow=lambda wid: None,
+        openEventEditor=lambda event_id, mode: None,
         hideWindow=lambda wid: None,
         setHintMsg=lambda msg: None,
         getFocusedFormID=lambda: 2,

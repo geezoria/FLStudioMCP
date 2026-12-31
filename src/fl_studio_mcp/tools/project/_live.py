@@ -158,14 +158,17 @@ def register(tools: Any) -> None:
 
         Use `project_save` to save in place without prompting. Because FL Studio's modal
         Save As dialog blocks bridge callbacks until dismissed, tell the user to confirm
-        the filename in FL Studio before sending further tool calls.
+        the filename in FL Studio before sending further tool calls. `awaiting_user` means
+        nothing is saved yet: the user can still pick another name or cancel.
         """
         pkg = _pkg()
         pkg.path_guard.guard_path(path, mode="write", purpose="project", allow_missing=True)
         res = pkg.get_client().call("project.saveAs", path=path)
         if isinstance(res, dict) and res.get("ok") is not False:
-            saved_path = res.get("path") or res.get("project_path") or path
-            if saved_path and str(saved_path).lower().endswith(".flp"):
+            saved_path = res.get("path") or res.get("project_path")
+            if not saved_path:
+                return {**res, "saved": False, "awaiting_user": True, "suggested_path": path}
+            if str(saved_path).lower().endswith(".flp"):
                 pkg._safe_record_live_baseline(saved_path, source="project_save_as")
         return res
 

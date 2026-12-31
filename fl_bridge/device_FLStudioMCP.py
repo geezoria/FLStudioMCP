@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - exercised only outside FL Studio
 # Configuration
 # ----------------------------------------------------------------------------
 
-BRIDGE_VERSION = "2.0.0"
+BRIDGE_VERSION = "2.1.0"
 PROTOCOL = 2
 MAX_COMMAND_BYTES = 16 * 1024 * 1024
 MAX_BATCH_ACTIONS = 32
@@ -3716,6 +3716,25 @@ def h_ui_snap_mode(p):
     return {"ok": True, "mode": mode, "name": _snap_name(mode), "previous": previous, "method": how}
 
 
+def _show_piano_roll(ch):
+    """Open the piano roll of global channel `ch`, also when it already shows another channel.
+
+    Selecting a channel doesn't move an open piano roll (FL 26.2.3), and a script would then
+    edit the notes of the channel it still shows. The event editor call names the channel, but
+    it closes the window when that channel is already shown, so the window is closed first.
+    Closing it can focus a plugin window, which selects that plugin's channel: selecting alone
+    isn't enough either.
+    """
+    ui.hideWindow(_WIN_IDS["piano_roll"])
+    channels.selectOneChannel(ch, True)
+    ui.openEventEditor(channels.getRecEventId(ch, True) + midi.REC_Chan_PianoRoll, midi.EE_PR)
+    ui.showWindow(_WIN_IDS["piano_roll"])
+    try:
+        ui.setFocused(_WIN_IDS["piano_roll"])
+    except Exception:
+        pass
+
+
 def h_ui_open_piano_roll(p):
     ch = (channels.selectedChannel(canBeNone=True, indexGlobal=True)
           if p.get("channel") is None else int(p["channel"]))
@@ -3723,12 +3742,7 @@ def h_ui_open_piano_roll(p):
         raise ValueError("Select a valid global channel before opening its piano roll")
     if p.get("pattern") is not None:
         patterns.jumpToPattern(_check_pattern_index(int(p["pattern"])))
-    channels.selectOneChannel(ch, True)
-    ui.showWindow(_WIN_IDS["piano_roll"])
-    try:
-        ui.setFocused(_WIN_IDS["piano_roll"])
-    except Exception:
-        pass
+    _show_piano_roll(ch)
     return {"ok": True, "channel": ch}
 
 
@@ -3763,12 +3777,7 @@ def _prepare_piano_roll(channel, pattern):
     """Make sure the right channel's piano roll is open before keystroke is sent."""
     if pattern is not None:
         patterns.jumpToPattern(int(pattern))
-    channels.selectOneChannel(int(channel), True)
-    ui.showWindow(_WIN_IDS["piano_roll"])
-    try:
-        ui.setFocused(_WIN_IDS["piano_roll"])
-    except Exception:
-        pass
+    _show_piano_roll(int(channel))
 
 
 def _read_piano_roll_state():

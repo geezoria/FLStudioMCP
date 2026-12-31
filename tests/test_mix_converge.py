@@ -199,6 +199,81 @@ def test_plan_unmask_actions_carves_secondary_and_recommends_sidechain():
     assert plan["eq_cuts"][1]["band"] == 1 and plan["eq_cuts"][1]["after_db"] < 1.0
 
 
+CLASH = {"ok": True, "overall_overlap": 0.8,
+         "clashes": [{"band": "Low Bass", "hz": [60, 120], "center_hz": 85, "severity": "high", "overlap": 0.8}]}
+CLEAR = {"ok": True, "overall_overlap": 0.25, "clashes": []}
+
+
+def _unmask(monkeypatch, *measured, dry_run=False):
+    """Run auto_unmask against a Mixer that takes every edit, with these measurements: `(result, EQ writes)`."""
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    writes = []
+
+    class Stub:
+        def call(self, action, **p):
+            if action == "mixer.setEQBand":
+                writes.append(p)
+            return {"ok": True, "bands": [{"band": b, "gain_db": 0.0} for b in range(3)]}
+
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: Stub())
+    monkeypatch.setattr(mixer_tools.mix_session, "save", lambda name, **kw: {"ok": True})
+    reports = iter(measured)
+    monkeypatch.setattr(mixer_tools, "_compare_masking_impl", lambda *a, **kw: (dict(next(reports)), None))
+    out = {}
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            res = await client.call_tool("fl_mixer", {
+                "action": "auto_unmask",
+                "args": {"primary_track": 1, "secondary_track": 2, "verify": True, "dry_run": dry_run},
+            })
+            out.update(res.structured_content)
+
+    run(exercise)
+    return out, writes
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("trouble, says", [
+    ({"restore_warnings": ["mixer.solo(track=2, solo=False) failed"]}, "solo"),
+    ({"silent_a": True}, "track 1"),
+    ({"silent_b": True, "overall_overlap": 0.0, "clashes": []}, "track 2"),
+])
+def test_auto_unmask_changes_nothing_after_a_measurement_it_cannot_trust(monkeypatch, trouble, says, dry_run):
+    out, writes = _unmask(monkeypatch, {**CLASH, **trouble}, dry_run=dry_run)
+    assert out["ok"] is False and says in out["error"] and writes == []
+    assert out.get("restore_warnings") == trouble.get("restore_warnings")
+
+
+@pytest.mark.parametrize("trouble", [{"restore_warnings": ["mixer.mute failed"]}, {"silent_b": True}])
+def test_auto_unmask_does_not_claim_an_improvement_it_did_not_measure(monkeypatch, trouble):
+    out, writes = _unmask(monkeypatch, CLASH, {**CLEAR, **trouble})
+    assert out["ok"] is False and "not verified" in out["error"] and len(writes) == 1
+    assert out["overlap_reduction"] is None and out["overall_overlap_after"] is None
+    assert out.get("restore_warnings") == trouble.get("restore_warnings")
+
+
+def test_a_failed_capture_still_says_that_a_solo_was_left_on(monkeypatch):
+    class Stub:
+        def call(self, action, **p):
+            if action == "mixer.allTracks":
+                return {"tracks": [{"index": i, "name": str(i), "is_muted": False, "is_solo": False} for i in range(3)]}
+            if action == "mixer.solo" and not p["solo"]:
+                raise RuntimeError("FL is busy")
+            return {"ok": True}
+
+        def call_batch(self, items):
+            return [{"ok": True, "result": {}} for _ in items]
+
+    def no_capture(*a, **kw):
+        raise RuntimeError("no loopback device")
+
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: Stub())
+    monkeypatch.setattr(mixer_tools, "_capture_live_section", no_capture)
+    with pytest.raises(RuntimeError, match="no loopback device.*kept a solo.*FL is busy"):
+        mixer_tools._compare_masking_impl(1, 2, seconds=1.0, start_bar=None, end_bar=None, backend="auto", device=None)
+
+
 def test_auto_unmask_applies_cuts_and_verifies_overlap_reduction(monkeypatch):
     monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
 

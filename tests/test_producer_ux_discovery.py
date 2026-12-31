@@ -535,7 +535,7 @@ def test_fl_instance_count_native_win32_fast_ttl_cache_and_mock_compat(monkeypat
     monkeypatch.setattr(cli.subprocess, "run", _fake_run)
     assert cli.fl_instance_count() == 2
     assert seen_cmds and seen_cmds[0][0] == "tasklist"
-    assert fl_render.fl_instance_count() == 2
+    assert fl_render._cli_fl_instance_count() == 2
 
 
 def test_session_console_payload_trimmed_under_3kb_and_journal_truncates_errors(monkeypatch, tmp_path: Path):

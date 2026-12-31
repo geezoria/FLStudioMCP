@@ -1060,17 +1060,23 @@ class TakesStore:
         log_memory: bool = True,
         flp_path: str | Path | None = None,
         allow_unverified: bool = False,
+        before_discard: Callable[[dict[str, Any], str], bool] | None = None,
     ) -> dict[str, Any]:
-        """Keep one take; optionally discard its pending siblings and apply it in FL.
+        """Keep one take and apply it in FL; then optionally discard its pending siblings.
 
         With `call_bridge`, a compose take's pattern is selected (and discarded siblings'
         generated patterns are cleared); a plugin take's snapshot is restored onto its
         plugin. Persisted batches from a prior session (or legacy batches without
         ownership metadata) must verify against the currently open FL project before
         executing destructive FL calls, unless `allow_unverified=True`.
+
+        The siblings go last. When FL doesn't take the winner, or `before_discard(take, kind)`
+        returns False or raises, they stay pending with their patterns, so nothing is lost
+        and keeping the take again finishes the job.
         """
         client = as_client(call_bridge)
         batch_lock = self._get_batch_lock(take_id)
+        failure: Exception | None = None
         errors: list[str] = []
         warnings: list[str] = []
         applied: dict[str, Any] = {}
@@ -1092,20 +1098,11 @@ class TakesStore:
                 take["status"] = "kept"
                 take["resolved_at"] = _now_iso()
                 take["updated_at"] = now_ts
-                discarded: list[dict[str, Any]] = []
-                to_clear: list[dict[str, Any]] = []
-                if discard_others:
-                    for other in batch["takes"]:
-                        if other is take:
-                            continue
-                        if other["status"] == "pending":
-                            other["status"] = "discarded"
-                            other["resolved_at"] = take["resolved_at"]
-                            other["updated_at"] = now_ts
-                            discarded.append(copy.deepcopy(other))
-                        if (other["status"] == "discarded" and other.get("owned_pattern")
-                                and other.get("pattern_index") and not other.get("fl_cleared")):
-                            to_clear.append(copy.deepcopy(other))
+                discarded: list[str] = []
+                others = [o for o in batch["takes"] if o is not take] if discard_others else []
+                to_clear = [copy.deepcopy(o) for o in others
+                            if o["status"] in ("pending", "discarded") and o.get("owned_pattern")
+                            and o.get("pattern_index") and not o.get("fl_cleared")]
                 batch_view = copy.deepcopy(batch)
                 take_view = copy.deepcopy(take)
                 self._persist_locked(touched_batch_id=batch["batch_id"])
@@ -1139,15 +1136,6 @@ class TakesStore:
                         f"Refused to execute live FL Studio pattern/plugin edits: {msg}"
                     )
                 else:
-                    for other in to_clear:
-                        err_before = len(errors)
-                        idx = int(other["pattern_index"])
-                        _safe_call(client, errors, "patterns.clear", index=idx)
-                        if len(errors) == err_before:
-                            cleared_ids.add(other["take_id"])
-                            cleared_patterns.append(idx)
-                    if cleared_patterns:
-                        applied["cleared_patterns"] = cleared_patterns
                     if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
                         err_before = len(errors)
                         idx = int(take_view["pattern_index"])
@@ -1172,6 +1160,36 @@ class TakesStore:
                         except Exception as exc:  # noqa: BLE001
                             errors.append(f"restore {take_view['snapshot_name']}: {exc}")
 
+            in_place = ownership_mismatch or not errors
+            if in_place and before_discard is not None:
+                try:
+                    in_place = before_discard(take_view, batch_view["kind"])
+                except Exception as exc:  # noqa: BLE001 - raised again below, once the decision is logged
+                    in_place, failure = False, exc
+            if others and not in_place:
+                warnings.append("The other takes were left alone, because the kept take is not in place yet.")
+            elif others:
+                with self._lock:
+                    cur_batch = self._batches.get(batch_view["batch_id"])
+                    for other in cur_batch["takes"] if cur_batch is not None else ():
+                        if other["take_id"] != take_view["take_id"] and other["status"] == "pending":
+                            other["status"] = "discarded"
+                            other["resolved_at"] = take_view["resolved_at"]
+                            other["updated_at"] = now_ts
+                            discarded.append(other["take_id"])
+                    if discarded:
+                        self._persist_locked(touched_batch_id=batch_view["batch_id"])
+                if client is not None and not ownership_mismatch:
+                    for other in to_clear:
+                        err_before = len(errors)
+                        idx = int(other["pattern_index"])
+                        _safe_call(client, errors, "patterns.clear", index=idx)
+                        if len(errors) == err_before:
+                            cleared_ids.add(other["take_id"])
+                            cleared_patterns.append(idx)
+                    if cleared_patterns:
+                        applied["cleared_patterns"] = cleared_patterns
+
             if cleared_ids:
                 with self._lock:
                     cur_batch = self._batches.get(batch_view["batch_id"])
@@ -1184,13 +1202,15 @@ class TakesStore:
         memory_path: str | None = None
         if log_memory and not already and not ownership_mismatch:
             memory_path = _log_decision(batch_view, take_view, len(discarded), flp_path, warnings)
+        if failure is not None:
+            raise failure
         out: dict[str, Any] = {
             "ok": not errors,
             "take": take_view,
             "batch_id": batch_view["batch_id"],
             "kind": batch_view["kind"],
             "already_kept": already,
-            "discarded": [d["take_id"] for d in discarded],
+            "discarded": discarded,
             "applied": applied,
             "bridge_errors": errors,
             "memory_path": memory_path,
@@ -1341,11 +1361,11 @@ def _log_decision(batch: dict[str, Any], take: dict[str, Any], discarded: int,
             if take.get(key) is not None:
                 details[key] = take[key]
         category = "composition" if batch["kind"] == "compose" else "sound_design"
-        _mem, saved_path = project_memory.update_project_memory(
+        project_memory.update_project_memory(
             flp_path=flp_path,
             updater=lambda memory: project_memory.record_decision(memory, category, summary, details=details),
         )
-        return str(saved_path)
+        return str(project_memory.memory_path(flp_path))
     except (OSError, ValueError, TimeoutError) as exc:
         warnings.append(f"Couldn't log the decision to project memory: {exc}")
         return None

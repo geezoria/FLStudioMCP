@@ -1,3 +1,4 @@
+import os
 import struct
 import subprocess
 from pathlib import Path
@@ -119,6 +120,22 @@ def test_failed_render_preserves_old_output(source, monkeypatch, failure, run_fl
     assert not fl_render.render(source)["ok"]
     assert out.read_bytes() == b"original"
     assert set(source.parent.iterdir()) == {source, out}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to delete an open file")
+def test_a_file_still_held_by_a_stopped_fl_does_not_hide_the_timeout(source, run_fl_with):
+    held = []
+
+    def run(args, **opts):
+        held.append(open(Path(args[3][2:]) / "mix.wav", "wb"))
+        raise subprocess.TimeoutExpired(args, 1)
+
+    run_fl_with(run)
+    try:
+        assert fl_render.render(source)["error"] == "Render timed out"
+    finally:
+        for f in held:
+            f.close()
 
 
 @pytest.mark.parametrize("crashes", [1, 2])

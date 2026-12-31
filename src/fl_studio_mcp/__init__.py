@@ -1,7 +1,7 @@
 """fLMCP — MCP server that lets AI assistants control FL Studio."""
 import sys as _sys
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 
 def _keep_platform_off_wmi() -> None:

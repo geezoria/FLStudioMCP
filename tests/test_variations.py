@@ -124,6 +124,8 @@ def test_store_register_list_keep_discard_flow(tmp_path):
     statuses = {t["take_id"]: t["status"] for t in store.list_takes(include_resolved=True)}
     assert statuses == {ids[0]: "discarded", ids[1]: "kept", ids[2]: "discarded"}
     mem = project_memory.load_memory(flp_path=flp)
+    assert res["memory_path"] == str(project_memory.memory_path(flp))
+    assert not res.get("warnings")
     assert mem["decisions"][-1]["details"]["take_id"] == ids[1]
     assert "Kept bass_v2" in mem["decisions"][-1]["summary"]
 
@@ -171,6 +173,56 @@ def test_bridge_errors_are_collected_not_raised():
     res = store.keep_take(batch["takes"][0]["take_id"], call_bridge=bridge, log_memory=False)
     assert res["ok"] is False and "unsafe" in res["bridge_errors"][0]
     assert res["take"]["status"] == "kept"
+
+
+def _three_takes(store):
+    batch = store.register_batch(kind="compose", takes=[
+        {"label": n, "pattern_index": 4 + i, "owned_pattern": True} for i, n in enumerate("abc")
+    ])
+    return [t["take_id"] for t in batch["takes"]]
+
+
+def _statuses(store):
+    return {t["take_id"]: t["status"] for t in store.list_takes(include_resolved=True)}
+
+
+def test_other_takes_survive_a_winner_that_fl_did_not_take():
+    store = variations.TakesStore()
+    a, b, c = _three_takes(store)
+    bridge = FakePatterns(used=7)
+    bridge.fail = {"patterns.select"}
+    res = store.keep_take(b, call_bridge=bridge, log_memory=False)
+    assert not res["ok"] and res["discarded"] == [] and "left alone" in res["warnings"][-1]
+    assert bridge.methods("patterns.clear") == []
+    assert _statuses(store) == {a: "pending", b: "kept", c: "pending"}
+
+    bridge.fail = set()
+    again = store.keep_take(b, call_bridge=bridge, log_memory=False)
+    assert again["ok"] and sorted(again["discarded"]) == sorted([a, c])
+    assert sorted(again["applied"]["cleared_patterns"]) == [4, 6]
+    used = [action for action, _ in bridge.calls if action in ("patterns.select", "patterns.clear")]
+    assert used == ["patterns.select", "patterns.select", "patterns.clear", "patterns.clear"]
+
+
+@pytest.mark.parametrize("outcome", [False, OSError("disk full")])
+def test_other_takes_survive_a_commit_that_failed(outcome):
+    store = variations.TakesStore()
+    a, b, c = _three_takes(store)
+    bridge = FakePatterns(used=7)
+
+    def commit(take, kind):
+        assert take["take_id"] == b and kind == "compose"
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    if isinstance(outcome, Exception):
+        with pytest.raises(OSError, match="disk full"):
+            store.keep_take(b, call_bridge=bridge, log_memory=False, before_discard=commit)
+    else:
+        assert store.keep_take(b, call_bridge=bridge, log_memory=False, before_discard=commit)["discarded"] == []
+    assert bridge.methods("patterns.clear") == []
+    assert _statuses(store) == {a: "pending", b: "kept", c: "pending"}
 
 
 def test_console_payload_is_compact_and_newest_first(tmp_path):

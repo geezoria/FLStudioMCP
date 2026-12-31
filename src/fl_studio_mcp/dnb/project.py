@@ -366,8 +366,9 @@ def build(song: Song, folder: str | Path, *, spec: Mapping[str, Any] | None = No
           kit_dir: Path | None = None) -> dict[str, Any]:
     """Write `<folder>/<title>/<title>.flp` with its kit and spec; replaces the previous build.
 
-    A project that was changed and saved in FL since then is kept under another name. `to` writes
-    another project file with the sounds of the track, and leaves the track itself alone.
+    A project that was changed and saved in FL since then is kept under another name,
+    with the sounds it was made from. `to` writes another project file with the sounds of the
+    track, and leaves the track itself alone.
     """
     if not song.used_sounds():
         raise ValueError("nothing plays: no section uses a pattern with notes")
@@ -394,7 +395,8 @@ def build(song: Song, folder: str | Path, *, spec: Mapping[str, Any] | None = No
             kept.rename(path)
         raise
     if to is None:
-        update_index(kit_folder, {path.name: _fingerprint(path)})
+        in_it = [item.path for item in kit if item.path.parent == kit_folder]
+        update_index(kit_folder, {path.name: _fingerprint(path), **{file.name: file.stem for file in in_it}})
     if spec is not None and to is None:
         atomic_write_text(home / f"{name}.json", json.dumps(spec, indent=1, ensure_ascii=False))
     return {
