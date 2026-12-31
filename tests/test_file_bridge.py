@@ -306,11 +306,12 @@ def test_drum_and_voice_tools_forward_explicit_piano_roll_routing(monkeypatch):
     stage.assert_not_called()
 
 
-def test_replacing_with_no_notes_leaves_the_pattern_alone(monkeypatch):
+def test_replacing_with_no_notes_leaves_the_pattern_alone(monkeypatch, tmp_path):
     from unittest.mock import Mock
 
     from fl_studio_mcp import file_bridge
 
+    monkeypatch.setitem(file_bridge.__dict__, "REQUEST_FILE", tmp_path / "fLMCP_request.json")
     staged = Mock(return_value={"ok": True})
     monkeypatch.setattr(file_bridge, "_stage_locked", staged)
     monkeypatch.setattr(file_bridge, "is_installed", lambda: True)
