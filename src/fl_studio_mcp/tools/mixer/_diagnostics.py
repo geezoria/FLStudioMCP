@@ -13,6 +13,18 @@ from ... import path_guard
 from ._helpers import _get_ears_pro, _get_live_audio, _guard_optional_path, _pkg
 
 
+class SoloNotRestored(RuntimeError):
+    """The Mixer kept a solo or mute from a measurement, so nothing measured after it can be trusted."""
+
+    def __init__(self, warnings: list[str], failure: Exception | None = None):
+        self.warnings = warnings
+        super().__init__(
+            (f"{failure}. Also, " if failure else "")
+            + "FL Studio kept a solo or mute from the measurement. Check the Mixer's solo and mute buttons first: "
+            + "; ".join(warnings)
+        )
+
+
 def _compare_masking_impl(
     track_a: int,
     track_b: int,
@@ -71,6 +83,7 @@ def _compare_masking_impl(
     cap_b: dict[str, Any] | None = None
     preview_path: Path | None = None
     report: dict[str, Any] | None = None
+    failure: Exception | None = None
     try:
         cap_a = _capture_solo(track_a)
         cap_b = _capture_solo(track_b)
@@ -90,6 +103,9 @@ def _compare_masking_impl(
                 cap_a.get("path"), cap_b.get("path"), retain_preview_slug,
             )
         return report, preview_path
+    except Exception as exc:
+        failure = exc
+        raise
     finally:
         # Clear the active solo (even if capture failed on track_a) and restore mute/solo flags.
         masking_warnings = pkg._restore_solo_mute(client, orig_states, last_soloed)
@@ -98,6 +114,8 @@ def _compare_masking_impl(
         for cap in (cap_a, cap_b):
             if cap and cap.get("path"):
                 Path(cap["path"]).unlink(missing_ok=True)
+        if masking_warnings and failure is not None:
+            raise SoloNotRestored(masking_warnings, failure) from failure
 
 
 def register(

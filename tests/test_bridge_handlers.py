@@ -133,6 +133,29 @@ def test_handler_runs_without_error(action, params):
     assert isinstance(result, dict)
 
 
+@pytest.mark.parametrize("open_it", [
+    lambda: bridge.h_ui_open_piano_roll({"channel": 3}),
+    lambda: bridge._prepare_piano_roll(3, None),
+])
+def test_an_open_piano_roll_is_moved_to_the_channel(monkeypatch, open_it):
+    # Selecting the channel isn't enough: FL kept showing the old one, and its notes got the edit.
+    # The event editor call closes a window that already shows the channel, so it is hidden first.
+    calls = []
+    monkeypatch.setattr(bridge.channels, "channelCount", lambda *a: 5)
+    monkeypatch.setattr(bridge.channels, "getRecEventId", lambda ch, use_global: ch * 65536 if use_global else -1)
+    monkeypatch.setattr(bridge.channels, "selectOneChannel", lambda *a: calls.append(("select", *a)))
+    for name in ("hideWindow", "openEventEditor", "showWindow"):
+        monkeypatch.setattr(bridge.ui, name, lambda *a, name=name: calls.append((name, *a)))
+    open_it()
+    window = bridge.midi.widPianoRoll
+    assert calls == [
+        ("hideWindow", window),
+        ("select", 3, True),
+        ("openEventEditor", 3 * 65536 + bridge.midi.REC_Chan_PianoRoll, bridge.midi.EE_PR),
+        ("showWindow", window),
+    ]
+
+
 def test_channel_info_reports_normalized_volume_field():
     info = bridge._execute("channels.info", {"index": 0})
     # volume must be the normalized field (0..1), with dB reported separately.

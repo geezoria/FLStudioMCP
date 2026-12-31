@@ -496,6 +496,8 @@ def register(tools: ToolRegistrar) -> None:
             typed = quantize(typed, grid_sec=quantize_grid_sec, strength=1.0)
 
         pr_notes = notes_as_piano_roll(typed, bpm=bpm)
+        if not pr_notes:
+            return {"ok": False, "notes_written": 0, "reason": "no notes to write; the Piano Roll was left as it is"}
         qn_notes = [{"midi": n["midi"], "time": n["time_bars"] * 4,
                      "duration": n["duration_bars"] * 4, "velocity": n["velocity"]}
                     for n in pr_notes]

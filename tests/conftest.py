@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from fl_studio_mcp import fl_handoff, fl_render
+from fl_studio_mcp import fl_handoff, fl_render, project_memory
 from fl_studio_mcp.dnb import band, library, unmix
 
 # What the tests play besides the voices a generated track uses.
@@ -41,7 +41,10 @@ class _NoFLPopen(subprocess.Popen):
 
 @pytest.fixture(autouse=True)
 def _never_touch_a_real_fl(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Act as if no FL Studio is running for the code that hands files to one, and never start one.
+    """Act as if no FL Studio is running, and never start one.
+
+    Someone may be working in FL during the tests, and a `real_fl` test starts one beside
+    the others; code that looks for unsaved work in FL must not see either.
 
     Tests of `fl_handoff` itself fake its Windows calls. Those that need the real
     `find_running_fl` or `_spawn_helper` import it at module level, before this runs.
@@ -58,6 +61,22 @@ def _never_touch_a_real_fl(request: pytest.FixtureRequest, monkeypatch: pytest.M
     monkeypatch.setattr(fl_handoff, "_spawn_helper", no_process)
     if request.node.get_closest_marker("real_fl") is None:
         monkeypatch.setattr(subprocess, "Popen", _NoFLPopen)
+        monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 0)
+
+
+@pytest.fixture(autouse=True)
+def _never_touch_the_users_project_memory(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep memories of unnamed projects out of the user's own bridge folder."""
+    real = project_memory.memory_path
+
+    def memory_path(flp_path: Any = None, *, project_name: str | None = None, bridge_dir: Any = None) -> Path:
+        if not flp_path and bridge_dir is None and "FLMCP_BRIDGE_DIR" not in os.environ:
+            bridge_dir = tmp_path_factory.getbasetemp() / "user_bridge"
+        return real(flp_path, project_name=project_name, bridge_dir=bridge_dir)
+
+    monkeypatch.setattr(project_memory, "memory_path", memory_path)
 
 
 @pytest.fixture

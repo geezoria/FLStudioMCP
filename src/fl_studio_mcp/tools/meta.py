@@ -1435,11 +1435,12 @@ def register(
         """Keep one variation take and apply it in FL Studio when the bridge answers, or commit a compose take offline to a saved `.flp`.
 
         A compose take's pattern is selected; a plugin take's patch snapshot is restored onto
-        its plugin. With `discard_others`, sibling pending takes are discarded and their
-        generated patterns cleared. With `commit_to_flp=True` and a saved `flp_path`, a
-        compose take's notes are committed into a new versioned pattern via
-        `FlpTransactionManager` (even when FL Studio is closed). The decision is logged in
-        project memory. FL problems never undo the keep: they are listed in `bridge_errors`
+        its plugin. With `discard_others`, sibling pending takes are then discarded and their
+        generated patterns cleared; they stay untouched when FL or the `.flp` commit did not
+        take the kept one, and calling this again finishes the job. With `commit_to_flp=True`
+        and a saved `flp_path`, a compose take's notes are committed into a new versioned
+        pattern via `FlpTransactionManager` (even when FL Studio is closed), unless FL is
+        connected and refused the take. The decision is logged in project memory. FL problems never undo the keep: they are listed in `bridge_errors`
         with `fl_applied=False`. Returns the kept `take`, `discarded` ids, `fl_applied`,
         optional `flp_committed`/`flp_commit`, and refreshed `takes` for the Session Console.
         Raises a tool error for an unknown or already discarded take.
@@ -1458,8 +1459,18 @@ def register(
         from .. import variations
 
         bridge = _live_bridge()
+        flp_commit: dict[str, Any] = {}
+
+        def commit(take: dict[str, Any], kind: str) -> bool:
+            if kind == "compose" and isinstance(take.get("notes"), list) and take["notes"]:
+                flp_commit.update(_commit_compose_take_to_flp(take, str(flp_path), target_channel=target_channel))
+            else:
+                flp_commit.update(ok=False, error="Only compose takes containing notes can be committed to an .flp")
+            return bool(flp_commit.get("ok"))
+
         result = variations.get_takes_store().keep_take(
             take_id, call_bridge=bridge, discard_others=discard_others, flp_path=flp_path,
+            before_discard=commit if commit_to_flp else None,
         )
         bridge_errors = list(result.get("bridge_errors") or [])
         ownership_mismatch = bool(result.get("ownership_mismatch"))
@@ -1471,19 +1482,13 @@ def register(
             "bridge_errors": bridge_errors,
         }
         flp_committed = False
-        if commit_to_flp and flp_path is not None:
-            take = result.get("take") or {}
-            if result.get("kind") == "compose" and isinstance(take.get("notes"), list) and take["notes"]:
-                commit_res = _commit_compose_take_to_flp(take, flp_path, target_channel=target_channel)
-                flp_committed = bool(commit_res.get("ok"))
-                out["flp_committed"] = flp_committed
-                out["flp_commit"] = commit_res
-            else:
-                out["flp_committed"] = False
-                out["flp_commit"] = {
-                    "ok": False,
-                    "error": "Only compose takes containing notes can be committed to an .flp",
-                }
+        if commit_to_flp:
+            if not flp_commit:
+                flp_commit.update(ok=False, error="Not committed, because FL Studio did not take the kept take first "
+                                                  "(see bridge_errors). Keep it again to commit it.")
+            flp_committed = bool(flp_commit.get("ok"))
+            out["flp_committed"] = flp_committed
+            out["flp_commit"] = flp_commit
         if flp_committed:
             fc = out["flp_commit"]
             out["hint"] = (
@@ -1503,8 +1508,8 @@ def register(
                 out["bridge_errors"] = bridge_errors
             out["hint"] = _BRIDGE_UNAVAILABLE_HINT
         elif bridge_errors:
-            out["hint"] = ("The take is kept, but FL Studio did not apply it. Check fl_ping, then "
-                           "select the pattern or restore the snapshot by hand.")
+            out["hint"] = ("The take is kept, but FL Studio did not apply all of it (see bridge_errors). Keep it "
+                           "again once fl_ping answers. The other takes are discarded only after this one is in place.")
         elif not fl_applied:
             out["hint"] = (
                 "The take is kept in the takes store, but had no live FL pattern/snapshot target to apply. "

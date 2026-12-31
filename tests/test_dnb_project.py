@@ -12,7 +12,7 @@ pytest.importorskip("scipy")
 sf = pytest.importorskip("soundfile")
 
 from fl_studio_mcp import flp_builder, flp_parser, flp_preview  # noqa: E402
-from fl_studio_mcp.dnb import project  # noqa: E402
+from fl_studio_mcp.dnb import kit, project  # noqa: E402
 from fl_studio_mcp.dnb.spec import load  # noqa: E402
 
 BAR = project.BAR_TICKS
@@ -61,7 +61,7 @@ def test_the_build_leaves_project_spec_and_sounds(built):
     folder = project.Path(result["flp_path"]).parent
     assert folder.name == "Test Track" and result["warnings"] == []
     assert json.loads(project.Path(result["spec_path"]).read_text(encoding="utf-8")) == track()
-    assert {p.stem for p in (folder / "kit").glob("*.wav")} == {"kick", "snare", "sub", "yo"}
+    assert {p.stem.split("-")[0] for p in (folder / "kit").glob("*.wav")} == {"kick", "snare", "sub", "yo"}
     assert (info["title"], info["tempo"], info["warnings"]) == ("Test Track", 174.0, [])
     assert result["bars"] == 6 and result["length_s"] == pytest.approx(6 * 4 * 60 / 174, abs=0.1)
 
@@ -220,6 +220,29 @@ def test_a_rebuild_renders_only_what_changed_and_keeps_an_edited_project(tmp_pat
 
     flp.write_bytes(edited)
     assert project.Path(project.build(load(other), tmp_path)["kept_edit"]).name == "Test Track (edited 2).flp"
+
+
+def test_a_project_kept_aside_keeps_the_sounds_it_was_made_from(tmp_path):
+    first = project.build(load(track()), tmp_path)
+    flp = project.Path(first["flp_path"])
+    before = {path: path.read_bytes() for path in flp.parent.rglob("*.wav")}
+    flp.write_bytes(flp.read_bytes() + b"saved in FL")
+    again = project.build(load(track(sounds={"yo": {"voice": "growl", "say": "wai"}})), tmp_path)
+    assert again["kept_edit"] and again["rendered"] == ["yo"]
+    assert before and all(path.read_bytes() == sound for path, sound in before.items())
+
+
+def test_old_sounds_are_forgotten_unless_a_project_was_built_with_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(kit, "SOUNDS_KEPT", 1)
+    flp = project.Path(project.build(load(track()), tmp_path)["flp_path"])
+    built_with = set(flp.parent.rglob("*.wav"))
+    folder = next(iter(built_with)).parent
+    loose = [folder / f"loose-{n}.wav" for n in range(3)]
+    for path in loose:
+        path.write_bytes(b"RIFF")
+    kit.forget_sounds(folder, [])
+    assert built_with and all(path.is_file() for path in built_with)
+    assert not all(path.is_file() for path in loose)
 
 
 def test_a_song_without_notes_is_refused(tmp_path):

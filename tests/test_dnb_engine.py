@@ -167,7 +167,7 @@ def test_only_changed_sounds_are_rendered_again(tmp_path):
     assert not any(k.rendered for k in kit.build_kit(load(SPEC), tmp_path))
     louder = {**SPEC, "sounds": {"yo": {"voice": "growl", "say": "wa", "db": -3}}}
     assert [k.sound.name for k in kit.build_kit(load(louder), tmp_path) if k.rendered] == ["yo"]
-    (tmp_path / "sub.wav").unlink()
+    next(k.path for k in first if k.sound.name == "sub").unlink()
     assert [k.sound.name for k in kit.build_kit(load(louder), tmp_path) if k.rendered] == ["sub"]
 
 

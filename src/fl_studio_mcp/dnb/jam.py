@@ -41,7 +41,7 @@ MOVES = {
     "rewrite": "other arguments for `compose.idea`",
     "tone": "sounds moved along `tones.AXES`, by layer or by drum: `{'growl': {'bright': -0.5}, 'snare': {'length': 0.3}}`",
 }
-_LOOPS_KEPT, _SOUNDS_KEPT, _MOST_OPTIONS, _TAKES = 120, 600, 6, 3
+_LOOPS_KEPT, _MOST_OPTIONS, _TAKES = 120, 6, 3
 _WAIT_STEP_S = 0.25
 # A jam that is only being looked at shouldn't look like an agent at work.
 _LISTENING_S = 15.0
@@ -883,7 +883,7 @@ class Jam:
 
     def loop(self, sections: Sequence[str] | None = None, *, spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Mix some sections so that they repeat without a seam, or the whole track once: `{"id", "length_s", "lufs"}`."""
-        from .kit import WAIT_S, build_kit
+        from .kit import WAIT_S, build_kit, forget_sounds
         from .mixdown import mixdown
 
         spec = spec or self.spec()
@@ -896,8 +896,8 @@ class Jam:
         self.dir.mkdir(parents=True, exist_ok=True)
         with state_lock("kit", base_dir=self.dir, always_lock=True, timeout=WAIT_S):
             # Notes elsewhere can make a sound longer, so the lengths come from the whole song.
-            kit = build_kit(song, self.dir / "kit", only=used, side_by_side=True)
-            _keep_sounds(self.dir / "kit", [item.path for item in kit])
+            kit = build_kit(song, self.dir / "kit", only=used)
+            forget_sounds(self.dir / "kit", [item.path for item in kit])
         said = json.dumps([str(part), [item.path.name for item in kit], times], sort_keys=True, default=str)
         return self._loop_of(said, lambda: _seamless(mixdown(part, kit).audio, part.bars * part.bar_s, times))
 
@@ -943,10 +943,10 @@ class Jam:
 
     def warm(self) -> None:
         """Render every sound of the track, so that the next loops only have to be mixed."""
-        from .kit import WAIT_S, build_kit
+        from .kit import WAIT_S, build_kit, forget_sounds
 
         with state_lock("kit", base_dir=self.dir, always_lock=True, timeout=WAIT_S):
-            _keep_sounds(self.dir / "kit", [item.path for item in build_kit(load(self.spec()), self.dir / "kit", side_by_side=True)])
+            forget_sounds(self.dir / "kit", [item.path for item in build_kit(load(self.spec()), self.dir / "kit")])
 
     def sound(self, name: str) -> Path:
         """The file of a loop (`loop:<id>`), a song (`s1`), its voice (`s1:voice`) or the recording of a take (`t3`)."""
@@ -1003,16 +1003,6 @@ def _seamless(audio: Any, length_s: float, times: int) -> dict[str, Any]:
     heard = signal.sosfilt(np.asarray(loudness._k_filter(SR)), mine, axis=0)
     level = float((heard ** 2).sum(axis=1).mean())
     return {"audio": np.clip(mine, -1.0, 1.0), "facts": {"length_s": round(length_s / times, 4), "lufs": round(10 * float(np.log10(level + 1e-12)) - 0.691, 2)}}
-
-
-def _keep_sounds(folder: Path, used: Sequence[Path]) -> None:
-    """Forget the rendered sounds nobody asked for in the longest time."""
-    for path in {path for path in used if path.parent == folder}:
-        with suppress(OSError):
-            os.utime(path)
-    for path in sorted(folder.glob("*.wav"), key=lambda p: p.stat().st_mtime)[:-max(_SOUNDS_KEPT, len(used))]:
-        with suppress(OSError):
-            path.unlink()
 
 
 def _keep_loop(path: Path, made: Mapping[str, Any]) -> None:

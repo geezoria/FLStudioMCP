@@ -3524,8 +3524,8 @@ class ConsoleServer:
                         )
                     elif bridge_errors:
                         out["hint"] = (
-                            "The take is kept, but FL Studio did not apply it. Check fl_ping, then "
-                            "select the pattern or restore the snapshot by hand."
+                            "The take is kept, but FL Studio did not apply all of it (see bridge_errors). Keep it "
+                            "again once FL answers. The other takes are discarded only after this one is in place."
                         )
                     elif not fl_applied:
                         out["hint"] = (

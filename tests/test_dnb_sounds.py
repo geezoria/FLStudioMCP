@@ -359,15 +359,13 @@ def test_kit_cache_includes_sample_midi_validates_like_and_handles_concurrency(t
     bad_like = load({**base, "sounds": {**base["sounds"], "g": {"voice": "growl", "like": {"file": str(wav), "length_s": -1}}}})
     with pytest.raises(ValueError, match=r"sounds\.g\.like\.length_s"):
         kit.sound_params(bad_like.sounds["g"], 0.2, 0.2)
-    # Concurrent kit builds (both shared and side-by-side) keep kit.json and WAVs intact.
-    sdir = tmp_path / "sbs"
+    # A changed sound is a new file, also when several builds share the folder at once.
+    assert first[0].path != second[0].path and smpl_midi(first[0].path) == 60
     song_a, song_b = load(base), load(changed)
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda s: kit.build_kit(s, tmp_path / "conc"), [song_a, song_b, song_a, song_b]))
-        sbs_results = list(pool.map(lambda s: kit.build_kit(s, sdir, side_by_side=True), [song_a, song_a, song_b, song_b]))
-    assert all(r[0].path.is_file() for r in results + sbs_results)
-    assert json.loads((tmp_path / "conc" / "kit.json").read_text(encoding="utf-8"))
-    assert len({r[0].path.name for r in sbs_results}) == 2
+    assert len({r[0].path.name for r in results if r[0].path.is_file()}) == 2
+    assert sum(r[0].rendered for r in results) == 2
 
 
 def test_shelf_folder_name_and_settle_stay_valid_on_windows_and_long_titles(tmp_path):

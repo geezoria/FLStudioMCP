@@ -865,7 +865,8 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
     )
     render_switch = flag + "R" if is_project_folder else flag + "Rmix"
     staged_stem = project.stem if is_project_folder else "mix"
-    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".flmcp-render-") as tmp:
+    # An FL that was just stopped can hold its file a moment longer; that must not replace the result.
+    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".flmcp-render-", ignore_cleanup_errors=True) as tmp:
         staging = Path(tmp)
         staged = {f: staging / f"{staged_stem}.{f}" for f in fmts}
 

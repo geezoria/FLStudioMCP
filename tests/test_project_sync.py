@@ -917,7 +917,7 @@ def test_project_tx_commit_rollback_flp_writes_and_live_save_update_sync(
             if action == "project.save":
                 return {"ok": True, "path": str(flp)}
             if action == "project.saveAs":
-                return {"ok": True, "path": params.get("path")}
+                return {"ok": True, "note": "FL will prompt for a filename"}
             return {"ok": True}
 
     monkeypatch.setattr(project_tools, "get_client", lambda: SaveBridge())
@@ -1001,13 +1001,14 @@ def test_project_tx_commit_rollback_flp_writes_and_live_save_update_sync(
                 assert not a_res.is_error and arranged_out.is_file()
                 assert project_sync.get_sync_tracker().get_record(arranged_out)["disk_ahead"] is True
 
-                # 5) Live project_save_as records live baseline for the destination .flp
+                # 5) project_save_as only opens FL's dialog, so the suggested file still differs from FL
                 sa = await client.call_tool(
                     "fl_project", {"action": "save_as", "args": {"path": str(built_out)}},
                 )
                 assert not sa.is_error
                 rec_sa = project_sync.get_sync_tracker().get_record(built_out)
-                assert rec_sa is not None and rec_sa["disk_ahead"] is False
+                assert rec_sa is not None and rec_sa["disk_ahead"] is True
+                assert sa.structured_content["awaiting_user"] is True and sa.structured_content["saved"] is False
 
                 # 6) project_flp_add_automation(dry_run=False) marks disk_ahead
                 auto_out = tmp_path / "AutoSync.flp"

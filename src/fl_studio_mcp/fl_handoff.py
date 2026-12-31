@@ -306,16 +306,31 @@ def load_instrument(path: Path, client: Any, *, timeout: float = LOAD_TIMEOUT_SE
     # and a rename before it is lost.
     loaded = _wait_until_loaded(read, lambda state: state.undo != before.undo, started + timeout)
     out: dict[str, Any] = {"ok": True, "index": index, "name": None, "channel_count": index + 1}
+
+    def only_ours(count: int) -> None:
+        if count > index + 1:
+            raise HandoffError(
+                "ambiguous_channel",
+                f"FL Studio now has {count - index} new channels, so {path.name} can be any of them: something else "
+                "added a channel during the load. Find it with channel_all, and don't load it again.",
+                first_new_index=index,
+                channel_count=count,
+            )
+
     if loaded:
         channels = client.call("channels.all").get("channels") or []
         if index >= len(channels):
             raise HandoffError("load_not_confirmed", "The new channel disappeared again. Check channel_all.")
+        only_ours(len(channels))
         ch = channels[index]
         out.update(name=ch.get("name"), channel_count=len(channels))
         fx_track = ch.get("fx_track")
         if type(fx_track) is int and fx_track >= 0:
             out["mixer_track"] = fx_track
     else:
+        state = read()
+        if state is not None:
+            only_ours(state.channels)
         out["still_loading"] = True
         for title in fl_windows._fl_blocking_dialogs({fl.pid}):
             if title not in dialogs:

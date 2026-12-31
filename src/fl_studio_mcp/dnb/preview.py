@@ -10,7 +10,7 @@ from ..audio_synth import _write_wav
 from .analysis import balance, beat_gaps, ear_power, strikes
 from .compare import OWNERS, step_against
 from .dsp import SR, np, to_db
-from .kit import build_kit
+from .kit import build_kit, forget_sounds
 from .mixdown import mixdown, seconds
 from .shelf import folder_name
 from .spec import STEPS, Section, Song
@@ -41,6 +41,7 @@ def preview(song: Song, folder: str | Path, *, part: Song | None = None) -> dict
     name = folder_name(song.title)
     home = Path(folder).expanduser().resolve() / name
     kit = build_kit(song, home / "kit")
+    forget_sounds(home / "kit", [item.path for item in kit])
     mix = mixdown(heard, [item for item in kit if item.sound.name in used])
     path = home / f"{name} preview.wav"
     _write_wav(path, np.clip(mix.audio, -1.0, 1.0), SR, True)

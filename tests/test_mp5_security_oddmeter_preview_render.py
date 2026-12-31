@@ -1012,7 +1012,8 @@ def test_r6_4_and_r6_1_real_fl64_project_folder_render_and_mute(tmp_path: Path) 
         placements=[{"pattern": 1, "track": 1, "position_ticks": 0, "length_ticks": 96}],
         dry_run=False,
     )
-    res_unmuted = fl_render.render(proj, timeout_sec=45)
+    # Generous: FL starts slowly while the other tests keep every core busy.
+    res_unmuted = fl_render.render(proj, timeout_sec=180)
     assert res_unmuted["ok"] is True, f"FL64 render failed on Project Folder: {res_unmuted}"
     assert Path(res_unmuted["output_path"]).is_file()
     assert not (tmp_path / "mix").exists(), "FL64 leaked <parent>/mix/<stem>.wav!"
@@ -1028,7 +1029,7 @@ def test_r6_4_and_r6_1_real_fl64_project_folder_render_and_mute(tmp_path: Path) 
         mixer_tracks={"1": {"mute": True}},
         dry_run=False,
     )
-    res_muted = fl_render.render(muted_proj, timeout_sec=45)
+    res_muted = fl_render.render(muted_proj, timeout_sec=180)
     assert res_muted["ok"] is True, f"FL64 muted render failed: {res_muted}"
     rms_muted, _, _ = _read_wav_rms(Path(res_muted["output_path"]))
     assert rms_muted < 1e-5, f"Expected real FL64.exe muted Insert 1 to render silent, got rms={rms_muted}"

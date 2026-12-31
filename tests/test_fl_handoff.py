@@ -232,6 +232,15 @@ def test_load_instrument_reports_a_plugin_that_is_still_loading(fl):
     assert (result["ok"], result["index"], result["name"], result["still_loading"]) == (True, 2, None, True)
 
 
+@pytest.mark.parametrize("plugin", [1.0, None])
+def test_load_instrument_does_not_guess_between_two_new_channels(fl, plugin):
+    fl.loads_instrument(plugin=plugin)
+    fl.later(0.35, lambda: fl.names.insert(2, "Added by hand"))
+    refused = _refused(lambda: fl_handoff.load_instrument(FST, fl, timeout=5))
+    assert refused.code == "ambiguous_channel" and "channel_all" in refused.hint
+    assert refused.details == {"first_new_index": 2, "channel_count": 4}
+
+
 def test_load_instrument_survives_a_bridge_that_misses_some_calls(fl, monkeypatch):
     fl.loads_instrument()
     real_call = fl.call

@@ -701,7 +701,7 @@ def test_cli_quote_shell_arg_win32_powershell_inert_and_rejects_control_chars(
 
     # On real Windows, verify PowerShell parses every quoted payload verbatim without execution!
     if sys.platform == "win32" and shutil.which("powershell"):
-        ps_cmd = "& { $args | ForEach-Object { '[' + $_ + ']' } } " + " ".join(quoted)
+        ps_cmd = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & { $args | ForEach-Object { '[' + $_ + ']' } } " + " ".join(quoted)
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
             capture_output=True,

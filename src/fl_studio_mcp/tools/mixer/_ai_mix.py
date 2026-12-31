@@ -13,6 +13,7 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from ... import path_guard
+from ._diagnostics import SoloNotRestored
 from ._helpers import _get_live_audio, _guard_optional_path, _pkg, _validate_section_bars
 
 log = logging.getLogger(__name__)
@@ -58,6 +59,21 @@ def _safe_record_reference_match(pkg: Any, result: Any) -> None:
 def _finite_float(val: Any) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
         return float(val)
+    return None
+
+
+def _unusable_masking(report: dict[str, Any], track_a: int, track_b: int) -> dict[str, Any] | None:
+    """Why a masking measurement says nothing about the mix, or None when it can be used."""
+    if report.get("restore_warnings"):
+        warnings = list(report["restore_warnings"])
+        return {"error": str(SoloNotRestored(warnings)), "restore_warnings": warnings}
+    silent = [track for track, key in ((track_a, "silent_a"), (track_b, "silent_b")) if report.get(key)]
+    if silent:
+        return {
+            "error": f"Nothing was heard on Mixer track {' and '.join(map(str, silent))}, so the overlap is unknown.",
+            "hint": "Pick bars where both tracks play (`start_bar`, `end_bar`) and check that FL Studio's sound is captured.",
+            "silent_tracks": silent,
+        }
     return None
 
 
@@ -848,6 +864,16 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             )
             if not masking_before.get("ok"):
                 return masking_before
+            problem = _unusable_masking(masking_before, primary_track, secondary_track)
+            if problem is not None:
+                return {
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "primary_track": primary_track,
+                    "secondary_track": secondary_track,
+                    "applied_eq_cuts": [],
+                    **problem,
+                }
 
             client = pkg.get_client()
             sec_eq = (client.call("mixer.getEQ", track=secondary_track) or {}).get("bands") or []
@@ -882,6 +908,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             masking_after = None
             after_preview: Path | None = None
             overlap_reduction = None
+            unverified: dict[str, Any] | None = None
             try:
                 _prog(0.45, f"Applying {len(plan['eq_cuts'])} unmask EQ cut(s) on track {secondary_track}")
                 client.call("project.saveUndo", name=f"fLMCP unmask {primary_track}/{secondary_track}")
@@ -920,7 +947,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         strict_fl_only=strict_fl_only,
                         retain_preview_slug=f"unmask-after-{primary_track}-{secondary_track}",
                     )
-                    if masking_after.get("ok"):
+                    unverified = _unusable_masking(masking_after, primary_track, secondary_track)
+                    if masking_after.get("ok") and unverified is None:
                         before_ov = float(masking_before.get("overall_overlap") or 0.0)
                         after_ov = float(masking_after.get("overall_overlap") or 0.0)
                         overlap_reduction = round(before_ov - after_ov, 3)
@@ -934,6 +962,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     "applied_eq_cuts": applied_cuts,
                     "sidechain": sidechain_result,
                     "error": str(exc),
+                    **({"restore_warnings": exc.warnings} if isinstance(exc, SoloNotRestored) else {}),
                 }
 
             _prog(1.0, "Auto-unmask complete")
@@ -953,6 +982,9 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 "clashes_before": masking_before.get("clashes"),
                 "clashes_after": masking_after.get("clashes") if masking_after else None,
             }
+            if unverified is not None:
+                unmask_out.update(unverified, ok=False, overall_overlap_after=None, clashes_after=None)
+                unmask_out["error"] = f"The cuts were applied, but not verified. {unverified['error']}"
             if before_preview is not None and after_preview is not None:
                 ab = pkg.session_console.record_ab_audio(
                     before_preview,
@@ -1524,6 +1556,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     backend=backend,
                     device=device,
                 )
+                if isinstance(mask, dict) and mask.get("restore_warnings"):
+                    raise SoloNotRestored(mask["restore_warnings"])
                 if not isinstance(mask, dict) or not mask.get("ok") or mask.get("silent_a"):
                     return {"ok": False, "silent": True}
                 if raw_vocal_wav is None:
@@ -1785,6 +1819,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     backend=backend,
                     device=device,
                 )
+                if isinstance(mask, dict) and mask.get("restore_warnings"):
+                    raise SoloNotRestored(mask["restore_warnings"])
                 if not isinstance(mask, dict) or not mask.get("ok") or mask.get("silent_a") or mask.get("silent_b"):
                     return {"ok": False, "silent": True}
                 mask_db, clash_hz, kick_low, bass_low = _extract_low_end_clash(mask, clm)
@@ -2106,6 +2142,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         eff_k, eff_b, seconds=min(seconds, 2.0), start_bar=start_bar, end_bar=end_bar,
                         backend=backend, device=device,
                     )
+                    if isinstance(mk, dict) and mk.get("restore_warnings"):
+                        raise SoloNotRestored(mk["restore_warnings"])
                     if isinstance(mk, dict) and mk.get("ok") and not mk.get("silent_a") and not mk.get("silent_b"):
                         kb_mask_db, kb_clash_hz, _kl, _bl = _extract_low_end_clash(mk, clm)
                         mk_bands = mk.get("bands") or {}
@@ -2126,6 +2164,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                                 tb["low_mid"] = round(lv, 2)
                             if tb:
                                 per_track[t_id]["bands"] = tb
+                except SoloNotRestored:
+                    raise
                 except Exception:
                     log.debug("Optional kick/bass masking check inside full converge skipped", exc_info=True)
 
@@ -2161,6 +2201,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                                 tb = dict(per_track[t_id].get("bands") or {})
                                 tb.update(t_metrics["bands"])
                                 per_track[t_id]["bands"] = tb
+                except SoloNotRestored:
+                    raise
                 except Exception:
                     log.debug("Optional vocal pocket measurement inside full converge skipped", exc_info=True)
 

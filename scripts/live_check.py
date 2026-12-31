@@ -395,6 +395,14 @@ async def piano_roll(c: Check, channel: int) -> bool:
                                      {"midi": 64, "time_bars": 0.27, "duration_bars": 0.25}],
                               clear_first=True, **pr)
     state = original.get("state") or {}
+    if state and (await c.call("channel_count"))["count"] > 1:
+        other = {"channel": 1 if channel == 0 else 0, "pattern": pattern}  # an open piano roll must follow
+        for again in ("", ", again"):  # asking for the channel it already shows must not move it
+            await c.expect("piano_roll_read", lambda d: _notes(d) == [],
+                           label=f"piano_roll_read (another channel{again})", **other)
+        for again in ("", ", again"):
+            await c.expect("piano_roll_read", lambda d: _notes(d) == _notes(original),
+                           label=f"piano_roll_read (and back{again})", **pr)
     if not state:
         # Clear any queued scratch request so non-Piano-Roll checks below aren't blocked.
         from fl_studio_mcp import file_bridge

@@ -736,6 +736,24 @@ def test_take_keep_honest_fl_applied_and_offline_commit_to_flp(
             ).structured_content
             assert res2["ok"] is True and res2["fl_applied"] is False
 
+            # 3) FL refuses the take, so nothing is committed, and the reply says why
+            class _RefusesSelect(_ConnectedNoop):
+                def call(self, action: str, *a: Any, **k: Any) -> dict[str, Any]:
+                    if action == "patterns.select":
+                        raise RuntimeError("FL is busy")
+                    return {"ok": True}
+
+            monkeypatch.setattr(meta_tools, "get_client", _RefusesSelect)
+            b3 = store.register_batch(kind="compose", takes=[
+                {"label": "v1", "notes": notes, "pattern_index": 4}, {"label": "v2", "notes": notes[:1]},
+            ])
+            before = flp.read_bytes()
+            res3 = (await client.call_tool("fl_project", {"action": "take_keep", "args": {
+                "take_id": b3["takes"][0]["take_id"], "flp_path": str(flp), "commit_to_flp": True,
+            }})).structured_content
+            assert res3["flp_committed"] is False and "did not take" in res3["flp_commit"]["error"]
+            assert res3["discarded"] == [] and flp.read_bytes() == before
+
     run(exercise)
     project_sync.reset_sync_tracker()
 
